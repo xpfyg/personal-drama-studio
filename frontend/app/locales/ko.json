@@ -48,7 +48,9 @@
     "serviceType": {
       "text": "텍스트",
       "image": "이미지",
-      "video": "영상"
+      "video": "영상",
+      "tts": "음성 디자인",
+      "music": "음악 생성"
     }
   },
   "layout": {
@@ -310,7 +312,9 @@
       "meta": {
         "text": "대본 재작성, 캐릭터·장면 추출, 스토리보드 분해 등 Agent 텍스트 기능",
         "image": "캐릭터 이미지, 장면 이미지, 샷 이미지 등 정지 이미지 생성",
-        "video": "샷 영상 직접 생성(기본 Seedance 2.0)"
+        "video": "샷 영상 직접 생성(기본 Seedance 2.0)",
+        "tts": "캐릭터 참조 음성 디자인 및 오디션 합성(Volcengine Seed Audio 1.5 권장)",
+        "music": "장면 분위기별 인스트루멘털 BGM 생성(Volcengine Seed Audio 1.5 권장)"
       }
     },
     "styles": {

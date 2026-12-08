@@ -8,6 +8,7 @@ import { db, schema } from '../db/index.js'
 import { success, badRequest, notFound, now } from '../utils/response.js'
 import { buildSmartEpisodeTimeline } from '../services/clip-qa-probe.js'
 import { generateBgmTrack, listBgmTracks, uploadBgmTrack } from '../services/bgm-library.js'
+import { VolcengineModelNotOpenError } from '../services/volcengine-ark-audio.js'
 import { renderEpisodeTimeline } from '../services/timeline-renderer.js'
 import { recomputeTimelineMasterClock, type EpisodeTimelineSpec, type SubtitlePresetId } from '../services/timeline-types.js'
 import { AudioUploadError } from '../utils/audio-upload.js'
@@ -163,7 +164,7 @@ app.post('/bgm/upload', async (c) => {
   }
 })
 
-// POST /bgm/generate — AI / 程序化生成情绪配乐并自动沉淀入库
+// POST /bgm/generate — 调用真实 AI 音乐模型生成情绪配乐并自动沉淀入库（无本地合成兜底）
 app.post('/bgm/generate', async (c) => {
   const body = await c.req.json().catch(() => ({}))
   try {
@@ -173,9 +174,20 @@ app.post('/bgm/generate', async (c) => {
       prompt: body?.prompt,
       durationSec: body?.duration_sec,
       bpm: body?.bpm,
+      configId: body?.config_id != null ? Number(body.config_id) : undefined,
+      model: typeof body?.model === 'string' ? body.model : undefined,
     })
     return success(c, created)
   } catch (err: any) {
+    if (err instanceof VolcengineModelNotOpenError) {
+      return c.json({
+        code: 400,
+        error_code: err.code,
+        activation_url: err.activationUrl,
+        model: err.model,
+        message: err.message,
+      }, 400)
+    }
     return badRequest(c, err?.message || '生成配乐失败')
   }
 })

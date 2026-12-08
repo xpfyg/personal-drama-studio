@@ -48,7 +48,9 @@
     "serviceType": {
       "text": "Text",
       "image": "Image",
-      "video": "Video"
+      "video": "Video",
+      "tts": "Voice Design",
+      "music": "Music"
     }
   },
   "layout": {
@@ -310,7 +312,9 @@
       "meta": {
         "text": "Text capabilities: script rewriting, asset extraction, storyboard breaking",
         "image": "Static image generation: characters, scenes and shots",
-        "video": "Direct video generation, Seedance 2.0 by default"
+        "video": "Direct video generation, Seedance 2.0 by default",
+        "tts": "Character voice reference design & audition synthesis (Volcengine Seed Audio 1.5 recommended)",
+        "music": "Mood-matched instrumental BGM generation (Volcengine Seed Audio 1.5 recommended)"
       }
     },
     "styles": {

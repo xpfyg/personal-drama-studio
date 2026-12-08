@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { splitDialogueIntoShortClauses, formatAss } from '../src/services/subtitle.js'
 import { recomputeTimelineMasterClock, DEFAULT_DUCKING_CONFIG } from '../src/services/timeline-types.js'
-import { ensureBuiltinBgmLibrary, listBgmTracks, BUILTIN_BGM_SEEDS } from '../src/services/bgm-library.js'
+import { listBgmTracks } from '../src/services/bgm-library.js'
 import { buildSmartEpisodeTimeline } from '../src/services/clip-qa-probe.js'
 import { awaitRenderCompletion, renderEpisodeTimeline } from '../src/services/timeline-renderer.js'
 import { DATA_ROOT } from '../src/utils/paths.js'
@@ -155,17 +155,10 @@ test('recomputeTimelineMasterClock handles split sub-clips of the same storyboar
   assert.equal(spec.subtitles[1].endSec, 7)
 })
 
-test('ensureBuiltinBgmLibrary seeds all 6 mood tracks with valid MP3 files', async () => {
-  await ensureBuiltinBgmLibrary()
+test('listBgmTracks purges legacy synthetic builtin tracks cleanly', async () => {
   const tracks = await listBgmTracks()
   const builtin = tracks.filter(t => t.source === 'builtin')
-  assert.ok(builtin.length >= BUILTIN_BGM_SEEDS.length)
-  for (const seed of BUILTIN_BGM_SEEDS) {
-    const row = builtin.find(b => b.mood === seed.mood)
-    assert.ok(row, `missing builtin BGM for mood=${seed.mood}`)
-    const abs = path.join(DATA_ROOT, row.audioUrl)
-    assert.ok(fs.existsSync(abs) && fs.statSync(abs).size > 10_000, `missing/tiny BGM file: ${abs}`)
-  }
+  assert.equal(builtin.length, 0, 'legacy synthetic builtin BGM tracks should be purged')
 })
 
 test('end-to-end Episode 1 smart timeline probe + FFmpeg NLE render (if Episode 1 clips exist)', async () => {
@@ -173,7 +166,7 @@ test('end-to-end Episode 1 smart timeline probe + FFmpeg NLE render (if Episode 
   if (!ep1) return
   const { timeline, qaReport } = await buildSmartEpisodeTimeline(1, { enableCloudProbe: false })
   assert.ok(timeline.videoClips.length > 0)
-  assert.ok(timeline.bgmClips.length > 0, 'expected multi-scene BGM clips')
+  assert.ok(Array.isArray(timeline.bgmClips), 'expected bgmClips array')
   assert.ok(timeline.totalDurationSec < timeline.rawDurationSec, `expected smart cut (${timeline.totalDurationSec}s) < raw (${timeline.rawDurationSec}s)`)
   assert.equal(qaReport.length, timeline.videoClips.length)
 

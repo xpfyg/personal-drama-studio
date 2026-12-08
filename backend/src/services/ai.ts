@@ -6,7 +6,7 @@ import { eq } from 'drizzle-orm'
 import { logTaskProgress, logTaskWarn } from '../utils/task-logger.js'
 import { joinProviderUrl } from './adapters/url.js'
 
-export type ServiceType = 'text' | 'image' | 'video'
+export type ServiceType = 'text' | 'image' | 'video' | 'tts' | 'music'
 
 export interface AIConfig {
   id?: number
@@ -48,6 +48,8 @@ export const officialProviders: Record<ServiceType, readonly string[]> = {
   text: ['openai', 'gemini', 'anthropic', 'volcengine'],
   image: ['openai', 'gemini', 'volcengine'],
   video: ['volcengine', 'minimax', 'aliyun'],
+  tts: ['volcengine', 'mimo', 'minimax', 'openai'],
+  music: ['volcengine', 'minimax', 'suno', 'openai'],
 }
 
 export function isOfficialProvider(serviceType?: string | null, provider?: string | null): boolean {

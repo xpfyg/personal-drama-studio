@@ -15,7 +15,7 @@ import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { ffmpeg, checkFfmpegSuite } from '../utils/ffmpeg.js'
 import { probeClipStream } from './ffmpeg-merge.js'
 import { extractDialogueFromDescription, splitDialogueIntoShortClauses } from './subtitle.js'
-import { ensureBuiltinBgmLibrary, inferMoodFromSceneText, listBgmTracks } from './bgm-library.js'
+import { inferMoodFromSceneText, listBgmTracks } from './bgm-library.js'
 import { getActiveConfig, getTextProviderBaseUrl } from './ai.js'
 import {
   DEFAULT_DUCKING_CONFIG,
@@ -40,7 +40,7 @@ function round3(n: number): number {
   return Math.round(n * 1000) / 1000
 }
 
-interface SignalProbeResult {
+export interface SignalProbeResult {
   vocalBursts: { start: number; end: number }[]
   freezeWindows: { start: number; end: number }[]
   internalSceneCuts: number[]
@@ -51,7 +51,7 @@ interface SignalProbeResult {
  * - 音频：180Hz-3600Hz 人声带通 + silencedetect 抓出真实人声发声区间
  * - 视频：freezedetect 抓起势/收尾静止帧 + scdet 抓内部硬切镜与结尾碎闪
  */
-async function runFfmpegSignalProbe(absPath: string, durationSec: number, hasAudio: boolean): Promise<SignalProbeResult> {
+export async function runFfmpegSignalProbe(absPath: string, durationSec: number, hasAudio: boolean): Promise<SignalProbeResult> {
   const suite = await checkFfmpegSuite()
   if (!suite.ffmpeg || !fs.existsSync(absPath)) {
     return { vocalBursts: [], freezeWindows: [], internalSceneCuts: [] }
@@ -570,8 +570,6 @@ export async function buildSmartEpisodeTimeline(
   episodeId: number,
   options: { enableCloudProbe?: boolean; subtitlePreset?: SubtitlePresetId } = {},
 ): Promise<{ timeline: EpisodeTimelineSpec; qaReport: ClipQaReportItem[] }> {
-  await ensureBuiltinBgmLibrary()
-
   const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, episodeId))
   if (!ep) throw new Error('剧集不存在')
   const [drama] = await db.select().from(schema.dramas).where(eq(schema.dramas.id, ep.dramaId))

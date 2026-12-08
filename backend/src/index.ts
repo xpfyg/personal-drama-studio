@@ -20,6 +20,7 @@ import prompts from './routes/prompts.js'
 import agent from './routes/agent.js'
 import merge from './routes/merge.js'
 import timeline from './routes/timeline.js'
+import qa from './routes/qa.js'
 import skills from './routes/skills.js'
 import props from './routes/props.js'
 import settings from './routes/settings.js'
@@ -76,6 +77,7 @@ api.route('/prompts', prompts)
 api.route('/agent', agent)
 api.route('/merge', merge)
 api.route('/timeline', timeline)
+api.route('/qa', qa)
 api.route('/skills', skills)
 api.route('/props', props)
 api.route('/storage', storage)

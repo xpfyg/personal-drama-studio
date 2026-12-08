@@ -800,13 +800,17 @@ const serviceTypes = computed(() => [
   { type: 'text', label: t('common.serviceType.text') },
   { type: 'image', label: t('common.serviceType.image') },
   { type: 'video', label: t('common.serviceType.video') },
+  { type: 'tts', label: t('common.serviceType.tts') },
+  { type: 'music', label: t('common.serviceType.music') },
 ])
-const providers = ['gemini', 'openai', 'anthropic', 'volcengine', 'minimax', 'aliyun']
+const providers = ['gemini', 'openai', 'anthropic', 'volcengine', 'minimax', 'aliyun', 'mimo', 'suno']
 const providerSelectOptions = computed(() => providers.map(p => ({ label: p, value: p })))
 const serviceMeta = computed(() => ({
   text: { label: t('common.serviceType.text'), desc: t('settings.ai.meta.text') },
   image: { label: t('common.serviceType.image'), desc: t('settings.ai.meta.image') },
   video: { label: t('common.serviceType.video'), desc: t('settings.ai.meta.video') },
+  tts: { label: t('common.serviceType.tts'), desc: t('settings.ai.meta.tts') },
+  music: { label: t('common.serviceType.music'), desc: t('settings.ai.meta.music') },
 }))
 const providerPresets = {
   text: {
@@ -860,6 +864,50 @@ const providerPresets = {
       models: ['wan3.0-video', 'wan3.0-video-prime'],
     },
   },
+  tts: {
+    volcengine: {
+      label: '火山方舟 · Seed Audio 1.5',
+      baseUrl: 'https://ark.cn-beijing.volces.com',
+      models: ['doubao-seed-audio-1-5-261128'],
+    },
+    mimo: {
+      label: '小米 MiMo VoiceDesign',
+      baseUrl: 'https://api.xiaomimimo.com',
+      models: ['mimo-v2.5-tts-voicedesign'],
+    },
+    minimax: {
+      label: 'MiniMax 音色设计',
+      baseUrl: 'https://api.minimaxi.com',
+      models: ['speech-02-hd', 'speech-02-turbo'],
+    },
+    openai: {
+      label: 'OpenAI Audio TTS',
+      baseUrl: 'https://api.openai.com',
+      models: ['gpt-4o-mini-tts', 'tts-1-hd'],
+    },
+  },
+  music: {
+    volcengine: {
+      label: '火山方舟 · Seed Audio 1.5',
+      baseUrl: 'https://ark.cn-beijing.volces.com',
+      models: ['doubao-seed-audio-1-5-261128'],
+    },
+    minimax: {
+      label: 'MiniMax Music',
+      baseUrl: 'https://api.minimaxi.com',
+      models: ['music-1.5', 'music-01'],
+    },
+    suno: {
+      label: 'Suno 音乐生成',
+      baseUrl: 'https://api.suno.ai',
+      models: ['chirp-v4', 'chirp-v3-5'],
+    },
+    openai: {
+      label: 'OpenAI 兼容音乐端点',
+      baseUrl: 'https://api.openai.com',
+      models: ['gpt-4o-audio-preview'],
+    },
+  },
 }
 const huobaoQuickConfigs = computed(() => {
   const base = huobaoSiteUrl.value
@@ -907,7 +955,7 @@ function visibleModelItemsOf(c) {
 }
 
 const cfgsByType = computed(() => {
-  const grouped = { text: [], image: [], video: [] }
+  const grouped = { text: [], image: [], video: [], tts: [], music: [] }
   for (const c of cfgs.value) {
     if (grouped[c.service_type]) grouped[c.service_type].push(c)
   }
@@ -917,6 +965,8 @@ const activeCountByType = computed(() => ({
   text: cfgsByType.value.text.filter(c => c.is_active).length,
   image: cfgsByType.value.image.filter(c => c.is_active).length,
   video: cfgsByType.value.video.filter(c => c.is_active).length,
+  tts: cfgsByType.value.tts.filter(c => c.is_active).length,
+  music: cfgsByType.value.music.filter(c => c.is_active).length,
 }))
 const defaultModelByType = computed(() => {
   const out = { text: null, image: null, video: null }

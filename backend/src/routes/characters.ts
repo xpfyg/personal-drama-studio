@@ -12,6 +12,8 @@ import { getDramaStylePrompt } from '../services/style-preset.js'
 import { ensureCharacterFinalPrompt, ensureCharacterStylingFinalPrompt } from '../services/final-prompt.js'
 import { buildAnchoredStylingImagePrompt, getStylingsByCharacterIds } from '../services/character-stylings.js'
 import { logTaskError, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
+import { designAndBindCharacterVoice } from '../services/tts-voice.js'
+import { VolcengineModelNotOpenError } from '../services/volcengine-ark-audio.js'
 
 const app = new Hono()
 const CHARACTER_IMAGE_SIZE = '1920x1080'
@@ -42,6 +44,33 @@ app.post('/:id/voice', bodyLimit({ maxSize: AUDIO_MAX_BYTES + 64 * 1024,
     if (uploadedPath) await fs.unlink(getAbsolutePath(uploadedPath)).catch(() => {})
     if (error instanceof AudioUploadError) return badRequest(c, error.message)
     throw error
+  }
+})
+
+// POST /characters/:id/design-voice — 调用已配置的 TTS 音色设计模型（如火山方舟 Seed Audio 1.5 / MiMo）自动合成并绑定参考音色
+app.post('/:id/design-voice', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isSafeInteger(id) || id <= 0) return badRequest(c, '角色编号无效')
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const result = await designAndBindCharacterVoice(id, {
+      voicePrompt: typeof body.voice_prompt === 'string' ? body.voice_prompt : undefined,
+      sampleText: typeof body.sample_text === 'string' ? body.sample_text : undefined,
+      configId: body.config_id != null ? Number(body.config_id) : undefined,
+      model: typeof body.model === 'string' ? body.model : undefined,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    if (err instanceof VolcengineModelNotOpenError) {
+      return c.json({
+        code: 400,
+        error_code: err.code,
+        activation_url: err.activationUrl,
+        model: err.model,
+        message: err.message,
+      }, 400)
+    }
+    return badRequest(c, err?.message || '角色音色设计失败')
   }
 })
 

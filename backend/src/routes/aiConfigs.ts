@@ -109,24 +109,51 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
   }
 
   if (p === 'volcengine') {
-    const path = serviceType === 'video'
+    const isTaskApi = serviceType === 'video' || serviceType === 'tts' || serviceType === 'music'
+    const path = isTaskApi
       ? '/contents/generations/tasks'
       : serviceType === 'text'
         ? '/chat/completions'
         : '/images/generations'
+    const defaultModel = serviceType === 'tts' || serviceType === 'music'
+      ? 'doubao-seed-audio-1-5-261128'
+      : ''
+    const probeModel = m || defaultModel
     return {
       method: 'POST',
       url: joinProviderUrl(baseUrl, '/api/v3', path),
       headers: bearerHeaders(apiKey, true),
-      body: {},
+      body: isTaskApi && probeModel ? { model: probeModel, content: [] } : {},
+    }
+  }
+
+  if (p === 'mimo') {
+    return {
+      method: 'GET',
+      url: joinProviderUrl(baseUrl, '/v1', '/models'),
+      headers: bearerHeaders(apiKey),
+      body: undefined,
+    }
+  }
+
+  if (p === 'suno') {
+    return {
+      method: 'GET',
+      url: joinProviderUrl(baseUrl, '/v1', '/models'),
+      headers: bearerHeaders(apiKey),
+      body: undefined,
     }
   }
 
   if (p === 'minimax') {
-    // MiniMax 仅提供视频服务，空请求体探测鉴权/端点连通性
+    const url = serviceType === 'tts'
+      ? joinProviderUrl(baseUrl, '/v1', '/t2a_v2')
+      : serviceType === 'music'
+        ? joinProviderUrl(baseUrl, '/v1', '/music_generation')
+        : joinProviderUrl(baseUrl, '/v2', '/video_generation')
     return {
       method: 'POST',
-      url: joinProviderUrl(baseUrl, '/v2', '/video_generation'),
+      url,
       headers: bearerHeaders(apiKey, true),
       body: {},
     }
@@ -258,17 +285,21 @@ app.post('/test', async (c) => {
       signal: AbortSignal.timeout(15_000),
     })
     const text = await resp.text()
-    const reachable = [200, 204, 400, 401, 403].includes(resp.status)
+    const isModelNotOpen = resp.status === 404 && /ModelNotOpen/i.test(text)
+    const reachable = isModelNotOpen || [200, 204, 400, 401, 403].includes(resp.status)
     const payload = {
       ok: resp.ok,
       reachable,
+      code: isModelNotOpen ? 'ModelNotOpen' : undefined,
       status: resp.status,
       status_text: resp.statusText,
       method: probe.method,
       url: probeUrl,
-      message: reachable
-        ? (resp.ok ? '端点可访问，认证与路径基本正常' : '端点已响应，请根据状态码判断认证或路径是否正确')
-        : '端点未按预期响应，请检查 Base URL 和代理前缀',
+      message: isModelNotOpen
+        ? '鉴权与端点正常，但当前火山方舟账号尚未开通该模型，请前往火山方舟控制台「开通管理」(https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement) 启用该模型'
+        : reachable
+          ? (resp.ok ? '端点可访问，认证与路径基本正常' : '端点已响应，请根据状态码判断认证或路径是否正确')
+          : '端点未按预期响应，请检查 Base URL 和代理前缀',
       response_preview: text.slice(0, 240),
     }
     if (reachable) {

@@ -4,6 +4,7 @@
   "private": true,
   "description": "个人短剧工作台 — AI 短剧制作与智能精剪系统",
   "scripts": {
+    "pds": "tsx backend/src/cli/pds.ts",
     "dev:backend": "cd backend && npm run dev",
     "dev:frontend": "cd frontend && npm run dev",
     "dev:desktop": "cd desktop && npm run dev",

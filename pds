@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# 固定使用与 better-sqlite3 ABI(137) 匹配的 Node v24.1.0（若本机存在）
+if [ -d "/Users/chihuan/.nvm/versions/node/v24.1.0/bin" ]; then
+  export PATH="/Users/chihuan/.nvm/versions/node/v24.1.0/bin:$PATH"
+fi
+
+exec "$SCRIPT_DIR/backend/node_modules/.bin/tsx" "$SCRIPT_DIR/backend/src/cli/pds.ts" "$@"

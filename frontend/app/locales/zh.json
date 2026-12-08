@@ -48,7 +48,9 @@
     "serviceType": {
       "text": "文本",
       "image": "图片",
-      "video": "视频"
+      "video": "视频",
+      "tts": "音色设计",
+      "music": "音乐生成"
     }
   },
   "layout": {
@@ -310,7 +312,9 @@
       "meta": {
         "text": "剧本改写、角色场景提取、分镜拆解等 Agent 文本能力",
         "image": "角色图、场景图与镜头图等静态图像生成",
-        "video": "镜头视频直出生成，默认 Seedance 2.0"
+        "video": "镜头视频直出生成，默认 Seedance 2.0",
+        "tts": "角色参考音色设计与台词试听合成，推荐火山方舟 Seed Audio 1.5",
+        "music": "剧情情绪纯音乐 BGM 定制生成，推荐火山方舟 Seed Audio 1.5"
       }
     },
     "styles": {
