@@ -1,0 +1,2354 @@
+<template>
+  <Teleport to="body">
+    <div v-if="open" ref="studioRootEl" class="jy-studio" tabindex="-1">
+      <!-- ==================== 顶栏 ==================== -->
+      <header class="jy-header">
+        <div class="jy-header-left">
+          <button type="button" class="jy-btn jy-btn-ghost" @click="requestClose">
+            <ArrowLeft :size="14" />
+            <span>{{ isZh ? '退出剪辑台' : 'Exit' }}</span>
+          </button>
+          <span class="jy-divider" />
+          <div class="jy-brand">
+            <Scissors :size="14" class="jy-accent" />
+            <strong>{{ isZh ? '个人短剧在线剪辑台' : 'Personal Drama NLE' }}</strong>
+            <span v-if="dirty" class="jy-dirty-dot" :title="isZh ? '有未保存的更改' : 'Unsaved changes'" />
+          </div>
+          <div class="jy-history-btns">
+            <button type="button" class="jy-icon-btn" :disabled="!canUndo" :title="isZh ? '撤销 (⌘Z)' : 'Undo'" @click="undo">
+              <Undo2 :size="14" />
+            </button>
+            <button type="button" class="jy-icon-btn" :disabled="!canRedo" :title="isZh ? '重做 (⌘⇧Z)' : 'Redo'" @click="redo">
+              <Redo2 :size="14" />
+            </button>
+          </div>
+        </div>
+
+        <div class="jy-header-center">
+          <span v-if="timeline" class="jy-stat-chip mono">
+            {{ timeline.videoClips.length }} {{ isZh ? '段' : 'clips' }}
+            · {{ formatTimecode(timeline.totalDurationSec, false) }}
+            <template v-if="savedPct > 0">
+              <span class="jy-stat-saved">✂ -{{ savedPct }}%</span>
+            </template>
+          </span>
+          <span v-if="isEditorRunning && agentStepLabel" class="jy-agent-pill">
+            <Loader2 :size="12" class="animate-spin" />
+            {{ agentStepLabel }}
+          </span>
+        </div>
+
+        <div class="jy-header-right">
+          <button
+            type="button"
+            class="jy-btn"
+            :disabled="busy || running"
+            @click="$emit('autoEdit')"
+          >
+            <Loader2 v-if="isEditorRunning" :size="13" class="animate-spin" />
+            <Sparkles v-else :size="13" />
+            <span>{{ isZh ? 'AI 智能重剪' : 'AI Auto-Edit' }}</span>
+          </button>
+          <button
+            type="button"
+            class="jy-btn"
+            :disabled="busy || running"
+            @click="onAnalyze"
+          >
+            <Loader2 v-if="analyzing" :size="13" class="animate-spin" />
+            <Wand2 v-else :size="13" />
+            <span>{{ isZh ? '探针初剪' : 'Probe' }}</span>
+          </button>
+          <button
+            type="button"
+            class="jy-icon-btn"
+            :title="isStudioFullscreen ? (isZh ? '退出沉浸全屏' : 'Exit Fullscreen') : (isZh ? '沉浸全屏' : 'Fullscreen Studio')"
+            @click="toggleStudioFullscreen"
+          >
+            <Minimize2 v-if="isStudioFullscreen" :size="14" />
+            <Maximize2 v-else :size="14" />
+          </button>
+          <button
+            type="button"
+            class="jy-btn"
+            :disabled="!timeline || saving || running"
+            @click="saveDraft"
+          >
+            <Save :size="13" />
+            <span>{{ saving ? (isZh ? '保存中…' : 'Saving…') : (isZh ? '保存' : 'Save') }}</span>
+          </button>
+          <button
+            type="button"
+            class="jy-btn jy-btn-primary"
+            :disabled="!timeline || rendering || running"
+            @click="exportFinalVideo"
+          >
+            <Loader2 v-if="rendering" :size="13" class="animate-spin" />
+            <Download v-else :size="13" />
+            <span>{{ rendering ? (isZh ? '导出中…' : 'Exporting…') : (isZh ? '导出成片' : 'Export MP4') }}</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- ==================== 上半区：三栏剪映工作台 ==================== -->
+      <div class="jy-upper">
+        <!-- 左栏：素材 / 配乐 / 字幕 / 成片 -->
+        <aside class="jy-left">
+          <div class="jy-tabs">
+            <button type="button" :class="['jy-tab', leftTab === 'shots' && 'on']" @click="leftTab = 'shots'">
+              <Film :size="12" /> {{ isZh ? '镜头' : 'Shots' }}
+            </button>
+            <button type="button" :class="['jy-tab', leftTab === 'bgm' && 'on']" @click="leftTab = 'bgm'">
+              <Music :size="12" /> {{ isZh ? '配乐' : 'BGM' }}
+            </button>
+            <button type="button" :class="['jy-tab', leftTab === 'subs' && 'on']" @click="leftTab = 'subs'">
+              <Type :size="12" /> {{ isZh ? '字幕' : 'Subs' }}
+            </button>
+            <button type="button" :class="['jy-tab', leftTab === 'exports' && 'on']" @click="leftTab = 'exports'">
+              <Clapperboard :size="12" /> {{ isZh ? '成片' : 'Exports' }}
+            </button>
+          </div>
+
+          <div class="jy-left-body">
+            <!-- Tab 1: 分镜素材 -->
+            <div v-if="leftTab === 'shots'" class="jy-shot-grid">
+              <div v-for="(sb, idx) in readyStoryboards" :key="sb.id" class="jy-media-card">
+                <div class="jy-media-thumb" @click="jumpToStoryboard(sb.id)">
+                  <img
+                    v-if="posterOf(mediaUrl(sbVideoUrl(sb)))"
+                    :src="posterOf(mediaUrl(sbVideoUrl(sb))) || undefined"
+                    alt=""
+                  />
+                  <span class="jy-media-badge">#{{ String(sb.storyboardNumber || sb.storyboard_number || idx + 1).padStart(2, '0') }}</span>
+                  <span class="jy-media-dur mono">{{ sb.duration || 12 }}s</span>
+                </div>
+                <div class="jy-media-foot">
+                  <span class="truncate">{{ sb.location || sb.title || `镜头 ${idx + 1}` }}</span>
+                  <button type="button" class="jy-mini-add" :title="isZh ? '追加到时间轴末尾' : 'Append clip'" @click="appendStoryboardClip(sb)">
+                    <Plus :size="11" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 2: 情绪配乐库 -->
+            <div v-else-if="leftTab === 'bgm'" class="jy-bgm-drawer">
+              <div class="jy-bgm-gen-box">
+                <div class="jy-bgm-gen-row">
+                  <select v-model="newBgmMood" class="jy-input">
+                    <option value="warm_healing">温情治愈</option>
+                    <option value="conflict_tension">冲突压迫</option>
+                    <option value="dark_suspense">霓虹悬疑</option>
+                    <option value="sad_destiny">悲伤宿命</option>
+                    <option value="quirky_irony">荒诞黑色幽默</option>
+                    <option value="climax_epic">高燃决战</option>
+                  </select>
+                  <button type="button" class="jy-btn jy-btn-xs" :disabled="generatingBgm" @click="handleGenerateBgm">
+                    <Loader2 v-if="generatingBgm" :size="11" class="animate-spin" />
+                    <Sparkles v-else :size="11" />
+                    {{ isZh ? 'AI 生成' : 'AI Gen' }}
+                  </button>
+                  <button type="button" class="jy-btn jy-btn-xs" @click="bgmUploadInput?.click()">
+                    <Upload :size="11" />
+                  </button>
+                  <input ref="bgmUploadInput" type="file" accept=".mp3,.wav,.m4a,.aac" class="jy-hidden" @change="handleUploadBgm" />
+                </div>
+                <input
+                  v-model="newBgmPrompt"
+                  type="text"
+                  class="jy-input"
+                  :placeholder="isZh ? '可选：输入定制配乐氛围描述…' : 'Optional mood prompt…'"
+                />
+              </div>
+
+              <div class="jy-bgm-list">
+                <div v-for="track in bgmTracks" :key="track.id" class="jy-bgm-item">
+                  <button type="button" class="jy-icon-btn sm" @click="togglePreviewTrack(track)">
+                    <Pause v-if="previewingBgmId === track.id" :size="12" />
+                    <Play v-else :size="12" />
+                  </button>
+                  <div class="jy-bgm-info">
+                    <div class="jy-bgm-title truncate">{{ track.title }}</div>
+                    <div class="jy-bgm-meta mono">{{ track.mood }} · {{ Math.round(track.durationSec || track.duration_sec || 36) }}s</div>
+                  </div>
+                  <button type="button" class="jy-mini-add" :title="isZh ? '添加到配乐轨' : 'Add to BGM track'" @click="addBgmToTrack(track)">
+                    <Plus :size="12" />
+                  </button>
+                </div>
+              </div>
+              <audio ref="previewTrackAudioEl" class="jy-hidden" @ended="previewingBgmId = null" />
+            </div>
+
+            <!-- Tab 3: 字幕列表 -->
+            <div v-else-if="leftTab === 'subs'" class="jy-subs-drawer">
+              <div class="jy-subs-top">
+                <button type="button" class="jy-btn jy-btn-xs" @click="addSubtitleAtPlayhead">
+                  <Plus :size="11" /> {{ isZh ? '在当前指针添加字幕' : 'Add at Playhead' }}
+                </button>
+              </div>
+              <div class="jy-subs-list">
+                <div
+                  v-for="sub in timeline?.subtitles || []"
+                  :key="sub.id"
+                  :class="['jy-sub-row', selectedKind === 'subtitle' && selectedId === sub.id && 'on']"
+                  @click="selectAndSeek('subtitle', sub.id, sub.startSec)"
+                >
+                  <span class="jy-sub-time mono">{{ formatTimecode(sub.startSec, false) }}</span>
+                  <span class="jy-sub-text truncate">{{ sub.text }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 4: 历史成片 -->
+            <div v-else class="jy-exports-list">
+              <div v-for="m in exportMerges" :key="m.id" class="jy-export-item">
+                <div class="jy-export-meta">
+                  <strong class="mono">{{ m.duration || 0 }}s</strong>
+                  <span class="jy-dim">{{ m.model === 'timeline-editor-v1' ? (isZh ? 'AI 精剪' : 'Smart Cut') : (isZh ? '原片拼接' : 'Concat') }}</span>
+                </div>
+                <div v-if="m.merged_url || m.mergedUrl" class="jy-export-actions">
+                  <a :href="mediaUrl(m.merged_url || m.mergedUrl)" target="_blank" rel="noopener" class="jy-btn jy-btn-xs">
+                    <Play :size="10" /> {{ isZh ? '打开' : 'Open' }}
+                  </a>
+                  <a :href="mediaUrl(m.merged_url || m.mergedUrl)" download class="jy-btn jy-btn-xs">
+                    <Download :size="10" />
+                  </a>
+                </div>
+              </div>
+              <p v-if="!exportMerges.length" class="jy-dim jy-empty-hint">{{ isZh ? '暂无导出成片' : 'No exports yet' }}</p>
+            </div>
+          </div>
+        </aside>
+
+        <!-- 中栏：实时所见即所得监视器 (Monitor) -->
+        <main class="jy-center">
+          <div ref="monitorStageWrapEl" class="jy-monitor-wrap">
+            <div class="jy-monitor-canvas" :style="{ aspectRatio: monitorCssRatio }">
+              <!-- 双缓冲无缝视频层 -->
+              <video
+                ref="videoAEl"
+                class="jy-video-layer"
+                :class="{ visible: activeSlot === 'A' }"
+                playsinline
+                preload="auto"
+                @ended="onActiveVideoEnded('A')"
+              />
+              <video
+                ref="videoBEl"
+                class="jy-video-layer"
+                :class="{ visible: activeSlot === 'B' }"
+                playsinline
+                preload="auto"
+                @ended="onActiveVideoEnded('B')"
+              />
+
+              <!-- 实时淡黑过渡层（匹配 FFmpeg fade_black） -->
+              <div class="jy-fade-layer" :style="{ opacity: fadeBlackOpacity }" />
+
+              <!-- 1:1 实时动态字幕叠加层（支持画面上双击直接改台词） -->
+              <div
+                v-if="timeline?.burnSubtitles && activeSubtitle"
+                class="jy-sub-overlay"
+                :class="[`preset-${timeline.subtitlePreset || 'comic_cinema'}`, isPortraitRatio ? 'is-portrait' : 'is-landscape']"
+              >
+                <input
+                  v-if="inlineEditingSubId === activeSubtitle.id"
+                  ref="inlineSubInputEl"
+                  v-model="inlineSubDraft"
+                  type="text"
+                  class="jy-inline-sub-input"
+                  @keydown.enter.prevent="commitInlineSubEdit"
+                  @keydown.escape.prevent="inlineEditingSubId = null"
+                  @blur="commitInlineSubEdit"
+                />
+                <div
+                  v-else
+                  class="jy-sub-caption"
+                  :title="isZh ? '双击直接在画面上修改台词' : 'Double-click to edit subtitle'"
+                  @dblclick="startInlineSubEdit(activeSubtitle)"
+                >
+                  <template v-if="timeline.subtitlePreset === 'drama_karaoke'">
+                    <span
+                      v-for="(ch, ci) in activeSubtitleChars"
+                      :key="ci"
+                      :class="['jy-k-char', ci < activeKaraokeCharIndex && 'lit']"
+                    >{{ ch }}</span>
+                  </template>
+                  <template v-else>{{ activeSubtitle.text }}</template>
+                </div>
+              </div>
+
+              <!-- 监视器右上角状态浮标 -->
+              <div class="jy-monitor-hud">
+                <span v-if="activeClipInfo" class="jy-hud-pill mono">
+                  #{{ String(activeClipInfo.clip.storyboardNumber).padStart(2, '0') }}
+                  · {{ activeClipInfo.clip.speed }}x
+                </span>
+                <span v-if="isLiveDucking" class="jy-hud-pill is-duck">
+                  {{ isZh ? 'BGM 闪避中' : 'Ducking' }}
+                </span>
+                <button
+                  type="button"
+                  class="jy-hud-fs-btn"
+                  :title="isMonitorFullscreen ? (isZh ? '退出画面全屏' : 'Exit Fullscreen') : (isZh ? '放大画面全屏预监' : 'Fullscreen Preview')"
+                  @click="toggleMonitorFullscreen"
+                >
+                  <Minimize2 v-if="isMonitorFullscreen" :size="13" />
+                  <Maximize2 v-else :size="13" />
+                </button>
+              </div>
+            </div>
+
+            <!-- 隐藏的实时同步配乐播放器 -->
+            <audio ref="bgmAudioEl" loop preload="auto" class="jy-hidden" />
+          </div>
+
+          <!-- 监视器播控栏 -->
+          <div class="jy-transport">
+            <div class="jy-transport-left mono">
+              <span class="jy-tc-now">{{ formatTimecode(playheadSec, true) }}</span>
+              <span class="jy-tc-sep">/</span>
+              <span class="jy-tc-total">{{ formatTimecode(totalDur, true) }}</span>
+            </div>
+
+            <div class="jy-transport-center">
+              <button type="button" class="jy-icon-btn" :title="isZh ? '回到开头' : 'Start'" @click="seekTo(0)">
+                <SkipBack :size="14" />
+              </button>
+              <button type="button" class="jy-icon-btn" :title="isZh ? '后退 0.1s (←)' : '-0.1s'" @click="nudgePlayhead(-0.1)">
+                <ChevronLeft :size="15" />
+              </button>
+              <button type="button" class="jy-play-btn" :title="isZh ? '播放 / 暂停 (Space)' : 'Play / Pause'" @click="togglePlay">
+                <Pause v-if="isPlaying" :size="16" />
+                <Play v-else :size="16" />
+              </button>
+              <button type="button" class="jy-icon-btn" :title="isZh ? '前进 0.1s (→)' : '+0.1s'" @click="nudgePlayhead(0.1)">
+                <ChevronRight :size="15" />
+              </button>
+              <button type="button" class="jy-icon-btn" :title="isZh ? '跳到下一镜' : 'Next Clip'" @click="jumpAdjacentClip(1)">
+                <SkipForward :size="14" />
+              </button>
+            </div>
+
+            <div class="jy-transport-right">
+              <button type="button" class="jy-icon-btn" :title="muted ? (isZh ? '取消静音' : 'Unmute') : (isZh ? '静音' : 'Mute')" @click="toggleMute">
+                <VolumeX v-if="muted" :size="14" />
+                <Volume2 v-else :size="14" />
+              </button>
+              <button type="button" class="jy-btn jy-btn-xs" @click="toggleMonitorFullscreen">
+                <Maximize2 :size="11" /> {{ isZh ? '全屏预监' : 'Fullscreen' }}
+              </button>
+            </div>
+          </div>
+        </main>
+
+        <!-- 右栏：属性检查器 (Inspector) -->
+        <aside class="jy-right">
+          <!-- 选中视频片段属性 -->
+          <div v-if="selectedVideo" class="jy-insp">
+            <div class="jy-insp-title">
+              <span>{{ isZh ? `视频片段 #${String(selectedVideo.storyboardNumber).padStart(2, '0')}` : `Clip #${selectedVideo.storyboardNumber}` }}</span>
+              <span :class="['jy-verdict-tag', `v-${selectedVideo.qaVerdict || 'usable'}`]">
+                {{ selectedVideo.qaVerdict === 'trimmed_rescued' ? '已智能裁切' : selectedVideo.qaVerdict === 'bad_take' ? '疑似废片' : '可用' }}
+              </span>
+            </div>
+
+            <div v-if="selectedVideo.qaNote" class="jy-qa-box">
+              {{ selectedVideo.qaNote }}
+            </div>
+
+            <div class="jy-field">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '源片裁切区间' : 'Source Range' }}</span>
+                <span class="mono jy-dim">{{ selectedVideo.inSec.toFixed(2) }}s – {{ selectedVideo.outSec.toFixed(2) }}s / {{ selectedVideo.sourceDurationSec.toFixed(1) }}s</span>
+              </div>
+              <div class="jy-source-bar">
+                <div
+                  class="jy-source-active"
+                  :style="{
+                    left: `${(selectedVideo.inSec / selectedVideo.sourceDurationSec) * 100}%`,
+                    width: `${((selectedVideo.outSec - selectedVideo.inSec) / selectedVideo.sourceDurationSec) * 100}%`,
+                  }"
+                />
+              </div>
+              <div class="jy-grid-2">
+                <label class="jy-num-field">
+                  <span>{{ isZh ? '入点(s)' : 'In' }}</span>
+                  <input type="number" step="0.1" min="0" :max="selectedVideo.outSec - 0.3" :value="selectedVideo.inSec" @change="updateSelectedVideoField('inSec', Number(($event.target as HTMLInputElement).value))" />
+                </label>
+                <label class="jy-num-field">
+                  <span>{{ isZh ? '出点(s)' : 'Out' }}</span>
+                  <input type="number" step="0.1" :min="selectedVideo.inSec + 0.3" :max="selectedVideo.sourceDurationSec" :value="selectedVideo.outSec" @change="updateSelectedVideoField('outSec', Number(($event.target as HTMLInputElement).value))" />
+                </label>
+              </div>
+              <div class="jy-grid-2">
+                <button type="button" class="jy-btn jy-btn-xs" @click="setInOutFromPlayhead('in')">[ {{ isZh ? '指针设入点' : 'Set In' }}</button>
+                <button type="button" class="jy-btn jy-btn-xs" @click="setInOutFromPlayhead('out')">{{ isZh ? '指针设出点' : 'Set Out' }} ]</button>
+              </div>
+            </div>
+
+            <div class="jy-field">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '播放倍速' : 'Speed' }}</span>
+                <span class="mono">{{ selectedVideo.speed.toFixed(2) }}x</span>
+              </div>
+              <input type="range" min="0.5" max="2.0" step="0.05" :value="selectedVideo.speed" @input="updateSelectedVideoField('speed', Number(($event.target as HTMLInputElement).value))" />
+              <div class="jy-preset-chips">
+                <button v-for="sp in [0.75, 1.0, 1.15, 1.25, 1.5]" :key="sp" type="button" :class="['jy-chip', Math.abs(selectedVideo.speed - sp) < 0.01 && 'on']" @click="updateSelectedVideoField('speed', sp)">
+                  {{ sp }}x
+                </button>
+              </div>
+            </div>
+
+            <div class="jy-field">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '原声音量' : 'Clip Volume' }}</span>
+                <span class="mono">{{ Math.round((selectedVideo.volume ?? 1) * 100) }}%</span>
+              </div>
+              <input type="range" min="0" max="1.5" step="0.05" :value="selectedVideo.volume ?? 1" @input="updateSelectedVideoField('volume', Number(($event.target as HTMLInputElement).value))" />
+            </div>
+
+            <div class="jy-field">
+              <span>{{ isZh ? '入场转场' : 'Transition In' }}</span>
+              <select class="jy-input" :value="selectedVideo.transitionIn" @change="updateSelectedVideoTransition(($event.target as HTMLSelectElement).value)">
+                <option value="cut">{{ isZh ? '硬切 (Hard Cut)' : 'Hard Cut' }}</option>
+                <option value="fade_black">{{ isZh ? '淡黑呼吸 (0.25s)' : 'Fade Black (0.25s)' }}</option>
+              </select>
+            </div>
+
+            <div class="jy-field">
+              <span>{{ isZh ? '片段操作' : 'Clip Actions' }}</span>
+              <div class="jy-grid-2">
+                <button type="button" class="jy-btn jy-btn-xs" @click="moveSelectedClip(-1)">← {{ isZh ? '前移' : 'Left' }}</button>
+                <button type="button" class="jy-btn jy-btn-xs" @click="moveSelectedClip(1)">{{ isZh ? '后移' : 'Right' }} →</button>
+                <button type="button" class="jy-btn jy-btn-xs" @click="splitAtPlayhead"><Scissors :size="11" /> {{ isZh ? '指针分割' : 'Split' }}</button>
+                <button type="button" class="jy-btn jy-btn-xs jy-btn-danger" @click="deleteSelected"><Trash2 :size="11" /> {{ isZh ? '删除' : 'Delete' }}</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 选中字幕属性 -->
+          <div v-else-if="selectedSubtitle" class="jy-insp">
+            <div class="jy-insp-title">
+              <span>{{ isZh ? '字幕块属性' : 'Subtitle' }}</span>
+              <button type="button" class="jy-btn jy-btn-xs jy-btn-danger" @click="deleteSelected"><Trash2 :size="11" /></button>
+            </div>
+            <div class="jy-field">
+              <span>{{ isZh ? '台词内容' : 'Text' }}</span>
+              <textarea v-model="selectedSubtitle.text" rows="3" class="jy-textarea" @change="markDirty" />
+            </div>
+            <div class="jy-grid-2">
+              <label class="jy-num-field">
+                <span>{{ isZh ? '开始(s)' : 'Start' }}</span>
+                <input type="number" step="0.05" min="0" :value="selectedSubtitle.startSec" @change="updateSubtitleTiming(selectedSubtitle, Number(($event.target as HTMLInputElement).value), selectedSubtitle.endSec)" />
+              </label>
+              <label class="jy-num-field">
+                <span>{{ isZh ? '结束(s)' : 'End' }}</span>
+                <input type="number" step="0.05" min="0.2" :value="selectedSubtitle.endSec" @change="updateSubtitleTiming(selectedSubtitle, selectedSubtitle.startSec, Number(($event.target as HTMLInputElement).value))" />
+              </label>
+            </div>
+            <div class="jy-field">
+              <span>{{ isZh ? '全局字幕样式' : 'Subtitle Style' }}</span>
+              <select v-if="timeline" v-model="timeline.subtitlePreset" class="jy-input" @change="markDirty">
+                <option value="comic_cinema">{{ isZh ? '美漫/电影厚黑描边' : 'Comic / Cinema Outline' }}</option>
+                <option value="drama_karaoke">{{ isZh ? '短剧逐词高光卡拉OK' : 'Short Drama Karaoke' }}</option>
+                <option value="clean_minimal">{{ isZh ? '极简影视白字' : 'Clean Minimal' }}</option>
+              </select>
+              <label v-if="timeline" class="jy-check">
+                <input type="checkbox" v-model="timeline.burnSubtitles" @change="markDirty" />
+                <span>{{ isZh ? '导出时烧录硬字幕' : 'Burn Subtitles' }}</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- 选中 BGM 属性 -->
+          <div v-else-if="selectedBgm" class="jy-insp">
+            <div class="jy-insp-title">
+              <span>{{ isZh ? '配乐段属性' : 'BGM Segment' }}</span>
+              <button type="button" class="jy-btn jy-btn-xs jy-btn-danger" @click="deleteSelected"><Trash2 :size="11" /></button>
+            </div>
+            <div class="jy-field">
+              <span>{{ isZh ? '选择曲目' : 'Track' }}</span>
+              <select class="jy-input" :value="selectedBgm.bgmId" @change="changeSelectedBgmTrack(Number(($event.target as HTMLSelectElement).value))">
+                <option v-for="t in bgmTracks" :key="t.id" :value="t.id">{{ t.title }} ({{ t.mood }})</option>
+              </select>
+            </div>
+            <div class="jy-field">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '配乐音量' : 'Volume' }}</span>
+                <span class="mono">{{ Math.round((selectedBgm.volume ?? 0.3) * 100) }}%</span>
+              </div>
+              <input type="range" min="0" max="1" step="0.02" v-model.number="selectedBgm.volume" @change="markDirty" />
+            </div>
+            <div class="jy-grid-2">
+              <label class="jy-num-field">
+                <span>{{ isZh ? '起点(s)' : 'Start' }}</span>
+                <input type="number" step="0.2" min="0" v-model.number="selectedBgm.timelineStartSec" @change="markDirty" />
+              </label>
+              <label class="jy-num-field">
+                <span>{{ isZh ? '终点(s)' : 'End' }}</span>
+                <input type="number" step="0.2" min="0.5" v-model.number="selectedBgm.timelineEndSec" @change="markDirty" />
+              </label>
+              <label class="jy-num-field">
+                <span>{{ isZh ? '淡入(s)' : 'Fade In' }}</span>
+                <input type="number" step="0.2" min="0" max="5" v-model.number="selectedBgm.fadeInSec" @change="markDirty" />
+              </label>
+              <label class="jy-num-field">
+                <span>{{ isZh ? '淡出(s)' : 'Fade Out' }}</span>
+                <input type="number" step="0.2" min="0" max="5" v-model.number="selectedBgm.fadeOutSec" @change="markDirty" />
+              </label>
+            </div>
+            <label v-if="timeline" class="jy-check">
+              <input type="checkbox" v-model="timeline.ducking.enabled" @change="markDirty" />
+              <span>{{ isZh ? '人声自动闪避 (Ducking)' : 'Voice Ducking' }}</span>
+            </label>
+          </div>
+
+          <!-- 默认全局面板 -->
+          <div v-else class="jy-insp">
+            <div class="jy-insp-title"><span>{{ isZh ? '全局精剪参数' : 'Global Settings' }}</span></div>
+            <template v-if="timeline">
+              <div class="jy-field">
+                <span>{{ isZh ? '字幕样式预设' : 'Subtitle Style' }}</span>
+                <select v-model="timeline.subtitlePreset" class="jy-input" @change="markDirty">
+                  <option value="comic_cinema">{{ isZh ? '美漫/电影厚黑描边' : 'Comic / Cinema Outline' }}</option>
+                  <option value="drama_karaoke">{{ isZh ? '短剧逐词高光卡拉OK' : 'Short Drama Karaoke' }}</option>
+                  <option value="clean_minimal">{{ isZh ? '极简影视白字' : 'Clean Minimal' }}</option>
+                </select>
+                <label class="jy-check">
+                  <input type="checkbox" v-model="timeline.burnSubtitles" @change="markDirty" />
+                  <span>{{ isZh ? '导出时烧录硬字幕' : 'Burn Subtitles' }}</span>
+                </label>
+              </div>
+              <div class="jy-field">
+                <label class="jy-check">
+                  <input type="checkbox" v-model="timeline.ducking.enabled" @change="markDirty" />
+                  <span>{{ isZh ? '开启人声侧链闪避 (Ducking)' : 'Enable Voice Ducking' }}</span>
+                </label>
+                <p class="jy-dim jy-hint-sm">
+                  {{ isZh
+                    ? '点击下方时间轴任意视频、字幕或配乐块即可精调属性；支持直接拖拽红针预览画面、拖片段边缘裁切、按 B 在指针处分割抠废帧。'
+                    : 'Click any track item to inspect. Drag the red playhead to scrub, drag clip edges to trim, press B to split.' }}
+                </p>
+              </div>
+            </template>
+          </div>
+        </aside>
+      </div>
+
+      <!-- ==================== 下半区：多轨交互时间轴 ==================== -->
+      <section class="jy-timeline-deck">
+        <div class="jy-tl-tools">
+          <div class="jy-tl-tools-left">
+            <button type="button" class="jy-btn jy-btn-xs" :disabled="!timeline" :title="isZh ? '在播放指针处分割视频片段 (B)' : 'Split at Playhead (B)'" @click="splitAtPlayhead">
+              <Scissors :size="12" /> {{ isZh ? '分割 (B)' : 'Split' }}
+            </button>
+            <button type="button" class="jy-btn jy-btn-xs" :disabled="!selectedId" :title="isZh ? '删除选中项 (Delete)' : 'Delete'" @click="deleteSelected">
+              <Trash2 :size="12" /> {{ isZh ? '删除' : 'Delete' }}
+            </button>
+            <button type="button" :class="['jy-btn jy-btn-xs', snapEnabled && 'is-active']" @click="snapEnabled = !snapEnabled">
+              <Magnet :size="12" /> {{ isZh ? '磁吸' : 'Snap' }}
+            </button>
+            <button type="button" class="jy-btn jy-btn-xs" :disabled="!timeline" @click="addSubtitleAtPlayhead">
+              <Plus :size="11" /> {{ isZh ? '加字幕' : '+ Sub' }}
+            </button>
+          </div>
+
+          <div class="jy-tl-tools-right">
+            <button type="button" class="jy-btn jy-btn-xs" @click="fitTimelineToWidth">
+              {{ isZh ? '适应窗口' : 'Fit' }}
+            </button>
+            <ZoomOut :size="12" class="jy-dim" />
+            <input type="range" min="6" max="56" step="2" v-model.number="pxPerSec" class="jy-zoom-range" />
+            <ZoomIn :size="12" class="jy-dim" />
+          </div>
+        </div>
+
+        <div ref="timelineScrollEl" class="jy-tl-scroll" @wheel="onTimelineWheel">
+          <div v-if="timeline" class="jy-tl-canvas" :style="{ width: `${canvasWidthPx + TRACK_LABEL_W}px` }">
+            <!-- 时间标尺（点击/拖动直接跟帧 Scrubbing） -->
+            <div class="jy-ruler-row">
+              <div class="jy-lane-head jy-ruler-corner mono">TC</div>
+              <div class="jy-ruler-track" @pointerdown="startPlayheadScrub">
+                <div
+                  v-for="tick in rulerTicks"
+                  :key="tick"
+                  class="jy-ruler-tick mono"
+                  :style="{ left: `${tick * pxPerSec}px` }"
+                >
+                  <span>{{ formatTimecode(tick, false) }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 贯通全轨的红色可拖拽播放指针（Playhead） -->
+            <div
+              class="jy-playhead"
+              :style="{ left: `${TRACK_LABEL_W + playheadSec * pxPerSec}px` }"
+              @pointerdown.stop="startPlayheadScrub"
+            >
+              <div class="jy-playhead-cap" />
+              <div class="jy-playhead-line" />
+            </div>
+
+            <!-- Track 1: V1 视频主轨（缩略图 + 真实 Web Audio 波形 + 左右拖拽裁切把手） -->
+            <div class="jy-lane-row jy-lane-v1">
+              <div class="jy-lane-head">
+                <Film :size="12" />
+                <span>V1</span>
+              </div>
+              <div class="jy-lane-track" @pointerdown="onTrackBgPointerDown">
+                <div
+                  v-for="clip in timeline.videoClips"
+                  :key="clip.id"
+                  :class="['jy-block jy-block-v1', { active: selectedKind === 'video' && selectedId === clip.id, 'is-bad': clip.qaVerdict === 'bad_take' }]"
+                  :style="blockStyle(clip.timelineStartSec, clip.timelineEndSec)"
+                  @pointerdown.stop="onVideoBlockClick($event, clip)"
+                >
+                  <!-- 缩略图铺底 -->
+                  <div
+                    v-if="posterOf(mediaUrl(clip.videoUrl))"
+                    class="jy-v1-thumb-bg"
+                    :style="{ backgroundImage: `url(${posterOf(mediaUrl(clip.videoUrl))})` }"
+                  />
+                  <!-- 真实 Web Audio 波形层 -->
+                  <canvas
+                    class="jy-v1-wave"
+                    :ref="(el) => setWaveCanvasRef(clip.id, el as HTMLCanvasElement | null)"
+                  />
+                  <!-- 顶部信息标签 -->
+                  <div class="jy-v1-meta">
+                    <strong>#{{ String(clip.storyboardNumber).padStart(2, '0') }}</strong>
+                    <span class="mono">{{ (clip.timelineEndSec - clip.timelineStartSec).toFixed(1) }}s</span>
+                    <span v-if="clip.speed !== 1" class="jy-tag-mini">{{ clip.speed }}x</span>
+                    <span v-if="clip.transitionIn === 'fade_black'" class="jy-tag-mini">◐</span>
+                  </div>
+                  <!-- 左右拖拽裁切把手 -->
+                  <div
+                    class="jy-trim-handle is-left"
+                    :title="isZh ? '拖动调整入点' : 'Drag to trim in'"
+                    @pointerdown.stop="startVideoTrim($event, clip, 'in')"
+                  />
+                  <div
+                    class="jy-trim-handle is-right"
+                    :title="isZh ? '拖动调整出点' : 'Drag to trim out'"
+                    @pointerdown.stop="startVideoTrim($event, clip, 'out')"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- Track 2: SUB 台词字幕轨（拖拽平移 + 边缘缩放 + 双击编辑） -->
+            <div class="jy-lane-row jy-lane-sub">
+              <div class="jy-lane-head">
+                <Type :size="12" />
+                <span>SUB</span>
+              </div>
+              <div class="jy-lane-track" @pointerdown="onTrackBgPointerDown">
+                <div
+                  v-for="sub in timeline.subtitles"
+                  :key="sub.id"
+                  :class="['jy-block jy-block-sub', { active: selectedKind === 'subtitle' && selectedId === sub.id }]"
+                  :style="blockStyle(sub.startSec, sub.endSec)"
+                  @pointerdown.stop="startSubtitleDrag($event, sub, 'move')"
+                  @dblclick.stop="startInlineSubEdit(sub)"
+                >
+                  <span class="truncate">{{ sub.text }}</span>
+                  <div class="jy-trim-handle is-left" @pointerdown.stop="startSubtitleDrag($event, sub, 'start')" />
+                  <div class="jy-trim-handle is-right" @pointerdown.stop="startSubtitleDrag($event, sub, 'end')" />
+                </div>
+              </div>
+            </div>
+
+            <!-- Track 3: BGM 情绪配乐轨（拖拽平移 + 边缘缩放 + 淡入淡出视觉斜坡） -->
+            <div class="jy-lane-row jy-lane-bgm">
+              <div class="jy-lane-head">
+                <Music :size="12" />
+                <span>BGM</span>
+              </div>
+              <div class="jy-lane-track" @pointerdown="onTrackBgPointerDown">
+                <div
+                  v-for="bgm in timeline.bgmClips"
+                  :key="bgm.id"
+                  :class="['jy-block jy-block-bgm', { active: selectedKind === 'bgm' && selectedId === bgm.id }]"
+                  :style="blockStyle(bgm.timelineStartSec, bgm.timelineEndSec)"
+                  @pointerdown.stop="startBgmDrag($event, bgm, 'move')"
+                >
+                  <Music :size="10" />
+                  <span class="truncate">{{ bgm.title }}</span>
+                  <span class="jy-bgm-vol mono">{{ Math.round((bgm.volume ?? 0.3) * 100) }}%</span>
+                  <div class="jy-trim-handle is-left" @pointerdown.stop="startBgmDrag($event, bgm, 'start')" />
+                  <div class="jy-trim-handle is-right" @pointerdown.stop="startBgmDrag($event, bgm, 'end')" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </Teleport>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  ArrowLeft, ChevronLeft, ChevronRight, Clapperboard, Download, Film,
+  Loader2, Magnet, Maximize2, Minimize2, Music, Pause, Play, Plus,
+  Redo2, Save, Scissors, SkipBack, SkipForward, Sparkles, Trash2,
+  Type, Undo2, Upload, Volume2, VolumeX, Wand2, ZoomIn, ZoomOut,
+} from 'lucide-vue-next'
+import { useI18n } from 'vue-i18n'
+import { toast } from 'vue-sonner'
+import { timelineAPI } from '~/composables/useApi'
+import { posterOf } from '~/composables/useMedia'
+import { toastError } from '~/composables/useToast'
+import { drawClipWaveform, getCachedWaveformPeaks, loadWaveformPeaks } from '~/composables/useAudioWaveform'
+
+const TRACK_LABEL_W = 54
+
+const props = defineProps<{
+  open: boolean
+  episodeId: number
+  dramaStyle?: string
+  aspectRatio?: string
+  sbs: any[]
+  exportMerges: any[]
+  initialTimeline: any
+  initialBgmTracks: any[]
+  running?: boolean
+  runningType?: string | null
+  agentStepLabel?: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'updated', timeline: any): void
+  (e: 'autoEdit'): void
+  (e: 'rendered'): void
+}>()
+
+const { locale } = useI18n()
+const isZh = computed(() => String(locale.value || 'zh').startsWith('zh'))
+const isEditorRunning = computed(() => Boolean(props.running && props.runningType === 'video_editor'))
+
+const studioRootEl = ref<HTMLElement | null>(null)
+const monitorStageWrapEl = ref<HTMLElement | null>(null)
+const timelineScrollEl = ref<HTMLElement | null>(null)
+const videoAEl = ref<HTMLVideoElement | null>(null)
+const videoBEl = ref<HTMLVideoElement | null>(null)
+const bgmAudioEl = ref<HTMLAudioElement | null>(null)
+const previewTrackAudioEl = ref<HTMLAudioElement | null>(null)
+const bgmUploadInput = ref<HTMLInputElement | null>(null)
+const inlineSubInputEl = ref<HTMLInputElement | null>(null)
+
+const timeline = ref<any>(null)
+const bgmTracks = ref<any[]>([])
+const leftTab = ref<'shots' | 'bgm' | 'subs' | 'exports'>('shots')
+const dirty = ref(false)
+const analyzing = ref(false)
+const saving = ref(false)
+const rendering = ref(false)
+const generatingBgm = ref(false)
+const busy = computed(() => analyzing.value || saving.value || rendering.value || generatingBgm.value)
+
+const newBgmMood = ref('dark_suspense')
+const newBgmPrompt = ref('')
+const previewingBgmId = ref<number | null>(null)
+
+// 撤销/重做栈（40 步）
+const undoStack = ref<string[]>([])
+const redoStack = ref<string[]>([])
+const canUndo = computed(() => undoStack.value.length > 0)
+const canRedo = computed(() => redoStack.value.length > 0)
+
+// 选中状态
+const selectedKind = ref<'video' | 'subtitle' | 'bgm' | null>(null)
+const selectedId = ref<string | null>(null)
+
+// 播放与时间轴状态
+const playheadSec = ref(0)
+const isPlaying = ref(false)
+const muted = ref(false)
+const pxPerSec = ref(16)
+const snapEnabled = ref(true)
+const activeSlot = ref<'A' | 'B'>('A')
+const isStudioFullscreen = ref(false)
+const isMonitorFullscreen = ref(false)
+
+// 画面双击直接编辑字幕
+const inlineEditingSubId = ref<string | null>(null)
+const inlineSubDraft = ref('')
+
+// 波形 Canvas 引用表
+const waveCanvases = new Map<string, HTMLCanvasElement>()
+function setWaveCanvasRef(id: string, el: HTMLCanvasElement | null) {
+  if (el) {
+    waveCanvases.set(id, el)
+    const clip = timeline.value?.videoClips?.find((c: any) => c.id === id)
+    if (clip) renderWaveForClip(clip)
+  } else {
+    waveCanvases.delete(id)
+  }
+}
+
+function mediaUrl(raw?: string | null): string {
+  if (!raw) return ''
+  if (/^https?:\/\//i.test(raw) || raw.startsWith('/')) return raw
+  return `/${raw}`
+}
+
+function sbVideoUrl(sb: any): string {
+  return sb?.video_url || sb?.videoUrl || sb?.composed_video_url || sb?.composedVideoUrl || ''
+}
+
+const readyStoryboards = computed(() => (props.sbs || []).filter(sb => Boolean(sbVideoUrl(sb))))
+
+const isPortraitRatio = computed(() => (props.aspectRatio || '9:16') === '9:16')
+const monitorCssRatio = computed(() => (isPortraitRatio.value ? '9 / 16' : '16 / 9'))
+
+const totalDur = computed(() => Math.max(0.5, Number(timeline.value?.totalDurationSec) || 0))
+const savedPct = computed(() => {
+  const raw = Number(timeline.value?.rawDurationSec) || 0
+  const cut = Number(timeline.value?.totalDurationSec) || 0
+  if (raw <= 0 || cut >= raw) return 0
+  return Math.round(((raw - cut) / raw) * 100)
+})
+
+const canvasWidthPx = computed(() => Math.max(760, Math.ceil((totalDur.value + 5) * pxPerSec.value)))
+
+const rulerTicks = computed(() => {
+  const dur = Math.max(15, Math.ceil(totalDur.value + 2))
+  const step = pxPerSec.value >= 36 ? 1 : pxPerSec.value >= 22 ? 2 : pxPerSec.value >= 12 ? 5 : 10
+  const out: number[] = []
+  for (let t = 0; t <= dur; t += step) out.push(t)
+  return out
+})
+
+const selectedVideo = computed(() =>
+  selectedKind.value === 'video' ? (timeline.value?.videoClips || []).find((c: any) => c.id === selectedId.value) : null,
+)
+const selectedSubtitle = computed(() =>
+  selectedKind.value === 'subtitle' ? (timeline.value?.subtitles || []).find((s: any) => s.id === selectedId.value) : null,
+)
+const selectedBgm = computed(() =>
+  selectedKind.value === 'bgm' ? (timeline.value?.bgmClips || []).find((b: any) => b.id === selectedId.value) : null,
+)
+
+// 当前播放指针命中的视频片段、字幕与配乐
+const activeClipInfo = computed(() => getClipInfoAt(playheadSec.value))
+
+const activeSubtitle = computed(() => {
+  const t = playheadSec.value
+  return (timeline.value?.subtitles || []).find((s: any) => t >= s.startSec && t <= s.endSec) || null
+})
+
+const activeSubtitleChars = computed(() => (activeSubtitle.value ? Array.from(String(activeSubtitle.value.text || '')) : []))
+const activeKaraokeCharIndex = computed(() => {
+  const sub = activeSubtitle.value
+  if (!sub) return 0
+  const frac = Math.max(0, Math.min(1, (playheadSec.value - sub.startSec) / Math.max(0.1, sub.endSec - sub.startSec)))
+  return Math.ceil(frac * activeSubtitleChars.value.length)
+})
+
+const activeBgmClip = computed(() => {
+  const t = playheadSec.value
+  return (timeline.value?.bgmClips || []).find((b: any) => t >= b.timelineStartSec && t <= b.timelineEndSec) || null
+})
+
+const isLiveDucking = computed(() => Boolean(timeline.value?.ducking?.enabled && activeBgmClip.value && activeSubtitle.value))
+
+const fadeBlackOpacity = computed(() => {
+  const info = activeClipInfo.value
+  if (!info || !timeline.value) return 0
+  const { clip, index } = info
+  const localT = playheadSec.value - clip.timelineStartSec
+  const clipDur = clip.timelineEndSec - clip.timelineStartSec
+  if (clip.transitionIn === 'fade_black' && clip.transitionSec > 0.05 && localT < clip.transitionSec) {
+    return Math.max(0, Math.min(1, 1 - localT / clip.transitionSec))
+  }
+  if (index === timeline.value.videoClips.length - 1 && clipDur > 1.2 && clipDur - localT < 0.35) {
+    return Math.max(0, Math.min(1, 1 - (clipDur - localT) / 0.35))
+  }
+  return 0
+})
+
+function getClipInfoAt(t: number): { clip: any; index: number; sourceTime: number } | null {
+  const clips = timeline.value?.videoClips || []
+  if (!clips.length) return null
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i]
+    if (t >= c.timelineStartSec - 0.001 && (t < c.timelineEndSec || i === clips.length - 1)) {
+      const clampedLocal = Math.max(0, Math.min(c.timelineEndSec - c.timelineStartSec, t - c.timelineStartSec))
+      const sourceTime = Math.min(c.outSec, c.inSec + clampedLocal * (c.speed || 1))
+      return { clip: c, index: i, sourceTime }
+    }
+  }
+  const last = clips[clips.length - 1]
+  return { clip: last, index: clips.length - 1, sourceTime: last.outSec }
+}
+
+function formatTimecode(sec: number, withMs = false): string {
+  const s = Math.max(0, Number(sec) || 0)
+  const mm = Math.floor(s / 60)
+  const ss = Math.floor(s % 60)
+  if (!withMs) return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+  const cs = Math.floor((s % 1) * 100)
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(cs).padStart(2, '0')}`
+}
+
+function blockStyle(startSec: number, endSec: number) {
+  const left = Math.max(0, (Number(startSec) || 0) * pxPerSec.value)
+  const width = Math.max(14, ((Number(endSec) || 0) - (Number(startSec) || 0)) * pxPerSec.value - 1.5)
+  return { left: `${left}px`, width: `${width}px` }
+}
+
+// ==================== 本地主时钟重算 & 撤销栈 ====================
+function pushHistory() {
+  if (!timeline.value) return
+  undoStack.value.push(JSON.stringify(timeline.value))
+  if (undoStack.value.length > 40) undoStack.value.shift()
+  redoStack.value = []
+}
+
+function undo() {
+  if (!undoStack.value.length) return
+  if (timeline.value) redoStack.value.push(JSON.stringify(timeline.value))
+  timeline.value = JSON.parse(undoStack.value.pop()!)
+  dirty.value = true
+  redrawAllWaveforms()
+  syncMonitorFrame(playheadSec.value)
+}
+
+function redo() {
+  if (!redoStack.value.length) return
+  if (timeline.value) undoStack.value.push(JSON.stringify(timeline.value))
+  timeline.value = JSON.parse(redoStack.value.pop()!)
+  dirty.value = true
+  redrawAllWaveforms()
+  syncMonitorFrame(playheadSec.value)
+}
+
+function markDirty() {
+  dirty.value = true
+}
+
+function recomputeLocalClock() {
+  if (!timeline.value) return
+  let cursor = 0
+  let rawTotal = 0
+  const seen = new Set<string>()
+  const clipsBySb = new Map<number, any[]>()
+
+  for (const c of timeline.value.videoClips || []) {
+    const srcDur = Math.max(0.5, Number(c.sourceDurationSec) || 5)
+    const key = c.storyboardId ? `sb:${c.storyboardId}` : `url:${c.videoUrl}`
+    if (!seen.has(key)) { seen.add(key); rawTotal += srcDur }
+    c.inSec = Math.round(Math.max(0, Math.min(Number(c.inSec) || 0, srcDur - 0.3)) * 1000) / 1000
+    c.outSec = Math.round(Math.max(c.inSec + 0.3, Math.min(Number(c.outSec) || srcDur, srcDur)) * 1000) / 1000
+    c.speed = Math.round(Math.max(0.5, Math.min(2.0, Number(c.speed) || 1)) * 1000) / 1000
+    const effDur = (c.outSec - c.inSec) / c.speed
+    c.timelineStartSec = Math.round(cursor * 1000) / 1000
+    c.timelineEndSec = Math.round((cursor + effDur) * 1000) / 1000
+    cursor = c.timelineEndSec
+    const list = clipsBySb.get(c.storyboardId) || []
+    list.push(c)
+    clipsBySb.set(c.storyboardId, list)
+  }
+
+  timeline.value.rawDurationSec = Math.round(rawTotal * 1000) / 1000
+  timeline.value.totalDurationSec = Math.round(cursor * 1000) / 1000
+
+  // 重算未手工脱离的关联字幕位置
+  const nextSubs: any[] = []
+  for (const s of timeline.value.subtitles || []) {
+    if (!s.detached && s.storyboardId && typeof s.clipSourceStartSec === 'number' && typeof s.clipSourceEndSec === 'number') {
+      const list = clipsBySb.get(s.storyboardId) || []
+      for (const c of list) {
+        const oStart = Math.max(s.clipSourceStartSec, c.inSec)
+        const oEnd = Math.min(s.clipSourceEndSec, c.outSec)
+        if (oEnd - oStart < 0.12) continue
+        nextSubs.push({
+          ...s,
+          startSec: Math.round((c.timelineStartSec + (oStart - c.inSec) / c.speed) * 1000) / 1000,
+          endSec: Math.round((c.timelineStartSec + (oEnd - c.inSec) / c.speed) * 1000) / 1000,
+        })
+      }
+    } else {
+      nextSubs.push(s)
+    }
+  }
+  timeline.value.subtitles = nextSubs.sort((a, b) => a.startSec - b.startSec)
+  if (playheadSec.value > timeline.value.totalDurationSec) {
+    playheadSec.value = Math.max(0, timeline.value.totalDurationSec - 0.05)
+  }
+  dirty.value = true
+  nextTick(() => redrawAllWaveforms())
+}
+
+// ==================== 波形加载与重绘 ====================
+async function renderWaveForClip(clip: any) {
+  const canvas = waveCanvases.get(clip.id)
+  if (!canvas) return
+  let peaks = getCachedWaveformPeaks(clip.videoUrl)
+  if (!peaks) {
+    peaks = await loadWaveformPeaks(clip.videoUrl, 160)
+  }
+  const latestCanvas = waveCanvases.get(clip.id)
+  if (latestCanvas) {
+    drawClipWaveform(latestCanvas, peaks, clip.inSec, clip.outSec, clip.sourceDurationSec)
+  }
+}
+
+function redrawAllWaveforms() {
+  for (const clip of timeline.value?.videoClips || []) {
+    void renderWaveForClip(clip)
+  }
+}
+
+// ==================== 双缓冲视频监视器与 BGM 实时闪避引擎 ====================
+let rafId: number | null = null
+let lastFrameMs = 0
+let currentClipIdInSlot: { A: string; B: string } = { A: '', B: '' }
+
+function getActiveVideoEl(): HTMLVideoElement | null {
+  return activeSlot.value === 'A' ? videoAEl.value : videoBEl.value
+}
+function getStandbyVideoEl(): HTMLVideoElement | null {
+  return activeSlot.value === 'A' ? videoBEl.value : videoAEl.value
+}
+
+function ensureVideoSrc(el: HTMLVideoElement, slot: 'A' | 'B', clip: any) {
+  const targetUrl = mediaUrl(clip.videoUrl)
+  if (currentClipIdInSlot[slot] !== clip.videoUrl || !el.src.endsWith(targetUrl)) {
+    currentClipIdInSlot[slot] = clip.videoUrl
+    el.src = targetUrl
+    el.load()
+  }
+}
+
+function preloadNextClip(currentIndex: number) {
+  const clips = timeline.value?.videoClips || []
+  const next = clips[currentIndex + 1]
+  const standby = getStandbyVideoEl()
+  const standbySlot: 'A' | 'B' = activeSlot.value === 'A' ? 'B' : 'A'
+  if (!next || !standby) return
+  ensureVideoSrc(standby, standbySlot, next)
+  if (Math.abs(standby.currentTime - next.inSec) > 0.15) {
+    try { standby.currentTime = next.inSec } catch {}
+  }
+}
+
+function syncBgmAudio(playing: boolean) {
+  const el = bgmAudioEl.value
+  if (!el) return
+  const bgm = activeBgmClip.value
+  if (!bgm || muted.value) {
+    if (!el.paused) el.pause()
+    return
+  }
+  const url = mediaUrl(bgm.audioUrl)
+  if (!el.src.endsWith(url)) {
+    el.src = url
+    el.load()
+  }
+  const relT = Math.max(0, playheadSec.value - bgm.timelineStartSec)
+  const segDur = Math.max(0.5, bgm.timelineEndSec - bgm.timelineStartSec)
+  const fadeIn = bgm.fadeInSec > 0 ? Math.min(1, relT / bgm.fadeInSec) : 1
+  const fadeOut = bgm.fadeOutSec > 0 ? Math.min(1, (segDur - relT) / bgm.fadeOutSec) : 1
+  const duckMul = isLiveDucking.value ? 0.28 : 1.0
+  el.volume = Math.max(0, Math.min(1, (bgm.volume ?? 0.3) * fadeIn * fadeOut * duckMul))
+
+  if (playing) {
+    const dur = Number.isFinite(el.duration) && el.duration > 1 ? el.duration : 36
+    const desired = ((bgm.sourceOffsetSec || 0) + relT) % dur
+    if (Math.abs(el.currentTime - desired) > 0.45) {
+      try { el.currentTime = desired } catch {}
+    }
+    if (el.paused) void el.play().catch(() => {})
+  } else if (!el.paused) {
+    el.pause()
+  }
+}
+
+function syncMonitorFrame(targetMasterSec: number, forcePlay = false) {
+  const info = getClipInfoAt(targetMasterSec)
+  if (!info) return
+  const { clip, index, sourceTime } = info
+  const activeEl = getActiveVideoEl()
+  if (!activeEl) return
+
+  ensureVideoSrc(activeEl, activeSlot.value, clip)
+  activeEl.playbackRate = clip.speed || 1
+  activeEl.muted = muted.value
+  activeEl.volume = muted.value ? 0 : Math.max(0, Math.min(1, clip.volume ?? 1))
+
+  const applySeek = () => {
+    if (Math.abs(activeEl.currentTime - sourceTime) > 0.06) {
+      try { activeEl.currentTime = sourceTime } catch {}
+    }
+    if (forcePlay || isPlaying.value) {
+      void activeEl.play().catch(() => {})
+    }
+  }
+
+  if (activeEl.readyState >= 1) {
+    applySeek()
+  } else {
+    activeEl.onloadedmetadata = () => {
+      activeEl.onloadedmetadata = null
+      applySeek()
+    }
+  }
+
+  preloadNextClip(index)
+  syncBgmAudio(forcePlay || isPlaying.value)
+}
+
+function stopPlayback() {
+  isPlaying.value = false
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+  }
+  videoAEl.value?.pause()
+  videoBEl.value?.pause()
+  bgmAudioEl.value?.pause()
+}
+
+function startPlayback() {
+  if (!timeline.value?.videoClips?.length) return
+  if (playheadSec.value >= totalDur.value - 0.08) playheadSec.value = 0
+  isPlaying.value = true
+  lastFrameMs = performance.now()
+  syncMonitorFrame(playheadSec.value, true)
+  const step = (nowMs: number) => {
+    if (!isPlaying.value) return
+    const dt = Math.min(0.1, (nowMs - lastFrameMs) / 1000)
+    lastFrameMs = nowMs
+
+    const prevInfo = getClipInfoAt(playheadSec.value)
+    const nextT = playheadSec.value + dt
+    if (nextT >= totalDur.value) {
+      playheadSec.value = totalDur.value
+      stopPlayback()
+      return
+    }
+    playheadSec.value = Math.round(nextT * 1000) / 1000
+    const curInfo = getClipInfoAt(playheadSec.value)
+
+    if (curInfo && prevInfo && curInfo.clip.id !== prevInfo.clip.id) {
+      // 无缝切换到已预加载的备用槽位
+      const oldEl = getActiveVideoEl()
+      oldEl?.pause()
+      activeSlot.value = activeSlot.value === 'A' ? 'B' : 'A'
+      syncMonitorFrame(playheadSec.value, true)
+    } else if (curInfo) {
+      const el = getActiveVideoEl()
+      if (el && el.readyState >= 2) {
+        if (el.paused) void el.play().catch(() => {})
+        // 若视频播放时钟偏移过大则温和校准
+        if (Math.abs(el.currentTime - curInfo.sourceTime) > 0.25) {
+          try { el.currentTime = curInfo.sourceTime } catch {}
+        }
+      }
+      syncBgmAudio(true)
+    }
+
+    rafId = requestAnimationFrame(step)
+  }
+  rafId = requestAnimationFrame(step)
+}
+
+function togglePlay() {
+  if (isPlaying.value) stopPlayback()
+  else startPlayback()
+}
+
+function onActiveVideoEnded(slot: 'A' | 'B') {
+  if (!isPlaying.value || activeSlot.value !== slot) return
+  const cur = getClipInfoAt(playheadSec.value)
+  if (!cur) return
+  const nextClip = timeline.value?.videoClips?.[cur.index + 1]
+  if (nextClip) {
+    playheadSec.value = nextClip.timelineStartSec
+    activeSlot.value = activeSlot.value === 'A' ? 'B' : 'A'
+    syncMonitorFrame(playheadSec.value, true)
+  } else {
+    stopPlayback()
+  }
+}
+
+function seekTo(sec: number) {
+  playheadSec.value = Math.round(Math.max(0, Math.min(totalDur.value, sec)) * 1000) / 1000
+  syncMonitorFrame(playheadSec.value, isPlaying.value)
+}
+
+function nudgePlayhead(delta: number) {
+  stopPlayback()
+  seekTo(playheadSec.value + delta)
+}
+
+function jumpAdjacentClip(dir: 1 | -1) {
+  const clips = timeline.value?.videoClips || []
+  if (!clips.length) return
+  const cur = getClipInfoAt(playheadSec.value)
+  const idx = Math.max(0, Math.min(clips.length - 1, (cur?.index ?? 0) + dir))
+  seekTo(clips[idx].timelineStartSec + 0.01)
+}
+
+function toggleMute() {
+  muted.value = !muted.value
+  const el = getActiveVideoEl()
+  if (el) el.muted = muted.value
+  syncBgmAudio(isPlaying.value)
+}
+
+// ==================== 全屏切换（剪辑台沉浸全屏 + 画面单独全屏） ====================
+async function toggleStudioFullscreen() {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen()
+    } else if (studioRootEl.value) {
+      await studioRootEl.value.requestFullscreen()
+    }
+  } catch {}
+}
+
+async function toggleMonitorFullscreen() {
+  try {
+    if (document.fullscreenElement === monitorStageWrapEl.value) {
+      await document.exitFullscreen()
+    } else if (monitorStageWrapEl.value) {
+      await monitorStageWrapEl.value.requestFullscreen()
+    }
+  } catch {}
+}
+
+function onFullscreenChange() {
+  isStudioFullscreen.value = document.fullscreenElement === studioRootEl.value
+  isMonitorFullscreen.value = document.fullscreenElement === monitorStageWrapEl.value
+}
+
+// ==================== 时间轴指针拖拽（Scrubbing / Trim / Move） ====================
+function clientXToSec(clientX: number): number {
+  const scroller = timelineScrollEl.value
+  if (!scroller) return 0
+  const rect = scroller.getBoundingClientRect()
+  const x = clientX - rect.left + scroller.scrollLeft - TRACK_LABEL_W
+  return Math.max(0, Math.min(totalDur.value, x / pxPerSec.value))
+}
+
+function snapSec(rawSec: number, ignoreSec?: number): number {
+  if (!snapEnabled.value || !timeline.value) return Math.round(rawSec * 100) / 100
+  const thresholdSec = 7 / pxPerSec.value
+  const anchors = [0, playheadSec.value, totalDur.value]
+  for (const c of timeline.value.videoClips || []) {
+    anchors.push(c.timelineStartSec, c.timelineEndSec)
+  }
+  for (const a of anchors) {
+    if (ignoreSec !== undefined && Math.abs(a - ignoreSec) < 0.01) continue
+    if (Math.abs(rawSec - a) <= thresholdSec) return Math.round(a * 1000) / 1000
+  }
+  return Math.round(rawSec * 100) / 100
+}
+
+function startPlayheadScrub(ev: PointerEvent) {
+  stopPlayback()
+  const update = (e: PointerEvent) => {
+    const t = clientXToSec(e.clientX)
+    playheadSec.value = Math.round(t * 1000) / 1000
+    syncMonitorFrame(playheadSec.value, false)
+  }
+  update(ev)
+  const onMove = (e: PointerEvent) => update(e)
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+
+function onTrackBgPointerDown(ev: PointerEvent) {
+  startPlayheadScrub(ev)
+}
+
+function onVideoBlockClick(ev: PointerEvent, clip: any) {
+  selectedKind.value = 'video'
+  selectedId.value = clip.id
+  startPlayheadScrub(ev)
+}
+
+function startVideoTrim(ev: PointerEvent, clip: any, edge: 'in' | 'out') {
+  stopPlayback()
+  selectedKind.value = 'video'
+  selectedId.value = clip.id
+  pushHistory()
+  const startX = ev.clientX
+  const origIn = clip.inSec
+  const origOut = clip.outSec
+  const speed = clip.speed || 1
+
+  const onMove = (e: PointerEvent) => {
+    const deltaSourceSec = ((e.clientX - startX) / pxPerSec.value) * speed
+    if (edge === 'in') {
+      clip.inSec = Math.max(0, Math.min(origOut - 0.35, origIn + deltaSourceSec))
+    } else {
+      clip.outSec = Math.max(origIn + 0.35, Math.min(clip.sourceDurationSec, origOut + deltaSourceSec))
+    }
+    recomputeLocalClock()
+    // 拖拽边缘时，上方监视器实时跟随显示被裁切的那一帧！
+    const previewT = edge === 'in' ? clip.timelineStartSec + 0.01 : Math.max(clip.timelineStartSec, clip.timelineEndSec - 0.03)
+    playheadSec.value = Math.round(previewT * 1000) / 1000
+    syncMonitorFrame(playheadSec.value, false)
+  }
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+
+function startSubtitleDrag(ev: PointerEvent, sub: any, mode: 'move' | 'start' | 'end') {
+  stopPlayback()
+  selectedKind.value = 'subtitle'
+  selectedId.value = sub.id
+  pushHistory()
+  const startX = ev.clientX
+  const origStart = sub.startSec
+  const origEnd = sub.endSec
+  const dur = origEnd - origStart
+
+  const onMove = (e: PointerEvent) => {
+    const dxSec = (e.clientX - startX) / pxPerSec.value
+    sub.detached = true
+    sub.clipSourceStartSec = undefined
+    sub.clipSourceEndSec = undefined
+    if (mode === 'move') {
+      const nextS = snapSec(Math.max(0, Math.min(totalDur.value - dur, origStart + dxSec)))
+      sub.startSec = nextS
+      sub.endSec = Math.round((nextS + dur) * 1000) / 1000
+    } else if (mode === 'start') {
+      sub.startSec = snapSec(Math.max(0, Math.min(origEnd - 0.25, origStart + dxSec)))
+    } else {
+      sub.endSec = snapSec(Math.max(origStart + 0.25, Math.min(totalDur.value, origEnd + dxSec)))
+    }
+    dirty.value = true
+  }
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+
+function startBgmDrag(ev: PointerEvent, bgm: any, mode: 'move' | 'start' | 'end') {
+  stopPlayback()
+  selectedKind.value = 'bgm'
+  selectedId.value = bgm.id
+  pushHistory()
+  const startX = ev.clientX
+  const origStart = bgm.timelineStartSec
+  const origEnd = bgm.timelineEndSec
+  const dur = origEnd - origStart
+
+  const onMove = (e: PointerEvent) => {
+    const dxSec = (e.clientX - startX) / pxPerSec.value
+    if (mode === 'move') {
+      const nextS = snapSec(Math.max(0, Math.min(totalDur.value - dur, origStart + dxSec)))
+      bgm.timelineStartSec = nextS
+      bgm.timelineEndSec = Math.round((nextS + dur) * 1000) / 1000
+    } else if (mode === 'start') {
+      bgm.timelineStartSec = snapSec(Math.max(0, Math.min(origEnd - 0.5, origStart + dxSec)))
+    } else {
+      bgm.timelineEndSec = snapSec(Math.max(origStart + 0.5, Math.min(totalDur.value, origEnd + dxSec)))
+    }
+    dirty.value = true
+  }
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+
+function onTimelineWheel(ev: WheelEvent) {
+  if (ev.ctrlKey || ev.metaKey) {
+    ev.preventDefault()
+    pxPerSec.value = Math.max(6, Math.min(56, pxPerSec.value + (ev.deltaY < 0 ? 4 : -4)))
+    nextTick(() => redrawAllWaveforms())
+  }
+}
+
+function fitTimelineToWidth() {
+  const scroller = timelineScrollEl.value
+  if (!scroller || totalDur.value <= 0) return
+  const avail = Math.max(400, scroller.clientWidth - TRACK_LABEL_W - 24)
+  pxPerSec.value = Math.max(6, Math.min(56, Math.floor(avail / totalDur.value)))
+  nextTick(() => redrawAllWaveforms())
+}
+
+// ==================== 分割 / 删除 / 调序 / 属性操作 ====================
+function splitAtPlayhead() {
+  if (!timeline.value) return
+  const info = getClipInfoAt(playheadSec.value)
+  if (!info) return
+  const { clip, index, sourceTime } = info
+  if (sourceTime - clip.inSec < 0.35 || clip.outSec - sourceTime < 0.35) {
+    toast.warning(isZh.value ? '请把红针移到片段中间位置再分割' : 'Move playhead inside a clip to split')
+    return
+  }
+  pushHistory()
+  const splitPt = Math.round(sourceTime * 1000) / 1000
+  const partA = { ...clip, id: `${clip.id}-a-${Date.now().toString(36).slice(-3)}`, outSec: splitPt }
+  const partB = {
+    ...clip,
+    id: `${clip.id}-b-${Date.now().toString(36).slice(-3)}`,
+    inSec: splitPt,
+    transitionIn: 'cut',
+    transitionSec: 0,
+  }
+  timeline.value.videoClips.splice(index, 1, partA, partB)
+  recomputeLocalClock()
+  selectedKind.value = 'video'
+  selectedId.value = partB.id
+  toast.success(isZh.value ? `已在 ${formatTimecode(playheadSec.value, true)} 分割为两段` : 'Split clip into 2 segments')
+}
+
+function deleteSelected() {
+  if (!timeline.value || !selectedId.value) return
+  pushHistory()
+  if (selectedKind.value === 'video') {
+    if (timeline.value.videoClips.length <= 1) {
+      toast.warning(isZh.value ? '至少保留 1 段视频' : 'Keep at least 1 clip')
+      undoStack.value.pop()
+      return
+    }
+    timeline.value.videoClips = timeline.value.videoClips.filter((c: any) => c.id !== selectedId.value)
+    recomputeLocalClock()
+  } else if (selectedKind.value === 'subtitle') {
+    timeline.value.subtitles = timeline.value.subtitles.filter((s: any) => s.id !== selectedId.value)
+    dirty.value = true
+  } else if (selectedKind.value === 'bgm') {
+    timeline.value.bgmClips = timeline.value.bgmClips.filter((b: any) => b.id !== selectedId.value)
+    dirty.value = true
+  }
+  selectedKind.value = null
+  selectedId.value = null
+  syncMonitorFrame(playheadSec.value)
+}
+
+function moveSelectedClip(dir: -1 | 1) {
+  if (!selectedVideo.value || !timeline.value) return
+  const list = timeline.value.videoClips
+  const idx = list.findIndex((c: any) => c.id === selectedVideo.value.id)
+  const target = idx + dir
+  if (idx < 0 || target < 0 || target >= list.length) return
+  pushHistory()
+  const [item] = list.splice(idx, 1)
+  list.splice(target, 0, item)
+  recomputeLocalClock()
+  seekTo(item.timelineStartSec + 0.02)
+}
+
+function updateSelectedVideoField(field: 'inSec' | 'outSec' | 'speed' | 'volume', val: number) {
+  if (!selectedVideo.value || !Number.isFinite(val)) return
+  pushHistory()
+  selectedVideo.value[field] = val
+  recomputeLocalClock()
+  syncMonitorFrame(playheadSec.value)
+}
+
+function updateSelectedVideoTransition(val: string) {
+  if (!selectedVideo.value) return
+  pushHistory()
+  selectedVideo.value.transitionIn = val === 'fade_black' ? 'fade_black' : 'cut'
+  selectedVideo.value.transitionSec = val === 'fade_black' ? 0.25 : 0
+  dirty.value = true
+}
+
+function setInOutFromPlayhead(edge: 'in' | 'out') {
+  if (!selectedVideo.value) return
+  const info = getClipInfoAt(playheadSec.value)
+  if (!info || info.clip.id !== selectedVideo.value.id) {
+    toast.warning(isZh.value ? '请先将红针移到该片段范围内' : 'Move playhead inside selected clip')
+    return
+  }
+  updateSelectedVideoField(edge === 'in' ? 'inSec' : 'outSec', Math.round(info.sourceTime * 100) / 100)
+}
+
+function updateSubtitleTiming(sub: any, start: number, end: number) {
+  pushHistory()
+  sub.detached = true
+  sub.clipSourceStartSec = undefined
+  sub.clipSourceEndSec = undefined
+  sub.startSec = Math.max(0, start)
+  sub.endSec = Math.max(sub.startSec + 0.2, end)
+  dirty.value = true
+}
+
+function startInlineSubEdit(sub: any) {
+  stopPlayback()
+  selectedKind.value = 'subtitle'
+  selectedId.value = sub.id
+  inlineEditingSubId.value = sub.id
+  inlineSubDraft.value = sub.text
+  nextTick(() => inlineSubInputEl.value?.focus())
+}
+
+function commitInlineSubEdit() {
+  if (!inlineEditingSubId.value || !timeline.value) return
+  const sub = timeline.value.subtitles.find((s: any) => s.id === inlineEditingSubId.value)
+  if (sub && inlineSubDraft.value.trim()) {
+    pushHistory()
+    sub.text = inlineSubDraft.value.trim()
+    dirty.value = true
+  }
+  inlineEditingSubId.value = null
+}
+
+function addSubtitleAtPlayhead() {
+  if (!timeline.value) return
+  pushHistory()
+  const id = `sub-custom-${Date.now().toString(36)}`
+  const start = Math.round(playheadSec.value * 100) / 100
+  const end = Math.min(totalDur.value, Math.round((start + 2.5) * 100) / 100)
+  timeline.value.subtitles.push({
+    id,
+    text: isZh.value ? '双击输入台词字幕' : 'Double-click to edit',
+    detached: true,
+    startSec: start,
+    endSec: end,
+  })
+  timeline.value.subtitles.sort((a: any, b: any) => a.startSec - b.startSec)
+  selectedKind.value = 'subtitle'
+  selectedId.value = id
+  dirty.value = true
+}
+
+function appendStoryboardClip(sb: any) {
+  if (!timeline.value) return
+  pushHistory()
+  const dur = Number(sb.duration) || 10
+  timeline.value.videoClips.push({
+    id: `clip-sb-${sb.id}-${Date.now().toString(36).slice(-3)}`,
+    storyboardId: sb.id,
+    storyboardNumber: sb.storyboardNumber || sb.storyboard_number || timeline.value.videoClips.length + 1,
+    location: sb.location || '',
+    videoUrl: sbVideoUrl(sb),
+    sourceDurationSec: dur,
+    inSec: 0,
+    outSec: dur,
+    speed: 1,
+    volume: 1,
+    transitionIn: 'cut',
+    transitionSec: 0,
+    timelineStartSec: 0,
+    timelineEndSec: 0,
+    qaVerdict: 'usable',
+  })
+  recomputeLocalClock()
+  toast.success(isZh.value ? '已追加到 V1 轨道末尾' : 'Clip appended')
+}
+
+function jumpToStoryboard(sbId: number) {
+  const clip = timeline.value?.videoClips?.find((c: any) => c.storyboardId === sbId)
+  if (clip) {
+    selectedKind.value = 'video'
+    selectedId.value = clip.id
+    seekTo(clip.timelineStartSec + 0.02)
+  }
+}
+
+function selectAndSeek(kind: 'video' | 'subtitle' | 'bgm', id: string, sec: number) {
+  selectedKind.value = kind
+  selectedId.value = id
+  seekTo(sec + 0.02)
+}
+
+// ==================== BGM 试听、添加、上传与 AI 生成 ====================
+function togglePreviewTrack(track: any) {
+  const el = previewTrackAudioEl.value
+  if (!el) return
+  if (previewingBgmId.value === track.id) {
+    el.pause()
+    previewingBgmId.value = null
+    return
+  }
+  stopPlayback()
+  el.src = mediaUrl(track.audioUrl || track.audio_url)
+  void el.play().catch(() => {})
+  previewingBgmId.value = track.id
+}
+
+function addBgmToTrack(track: any) {
+  if (!timeline.value) return
+  pushHistory()
+  const start = Math.round(playheadSec.value * 100) / 100
+  const end = Math.min(totalDur.value, Math.round((start + Math.min(30, totalDur.value - start)) * 100) / 100)
+  const id = `bgm-${Date.now().toString(36)}`
+  timeline.value.bgmClips.push({
+    id,
+    bgmId: track.id,
+    title: track.title,
+    mood: track.mood,
+    audioUrl: track.audioUrl || track.audio_url,
+    timelineStartSec: start,
+    timelineEndSec: Math.max(start + 1, end),
+    sourceOffsetSec: 0,
+    volume: 0.3,
+    fadeInSec: 1.2,
+    fadeOutSec: 1.5,
+  })
+  selectedKind.value = 'bgm'
+  selectedId.value = id
+  dirty.value = true
+}
+
+function changeSelectedBgmTrack(bgmId: number) {
+  const track = bgmTracks.value.find(t => t.id === bgmId)
+  if (!track || !selectedBgm.value) return
+  pushHistory()
+  selectedBgm.value.bgmId = track.id
+  selectedBgm.value.title = track.title
+  selectedBgm.value.mood = track.mood
+  selectedBgm.value.audioUrl = track.audioUrl || track.audio_url
+  dirty.value = true
+}
+
+async function handleGenerateBgm() {
+  generatingBgm.value = true
+  try {
+    const created = await timelineAPI.generateBgm({
+      mood: newBgmMood.value,
+      prompt: newBgmPrompt.value.trim() || `${newBgmMood.value} cinematic short drama BGM`,
+    })
+    bgmTracks.value = [created, ...bgmTracks.value]
+    newBgmPrompt.value = ''
+    toast.success(isZh.value ? `已生成并入库配乐「${created.title}」` : `Generated ${created.title}`)
+  } catch (e) {
+    toastError(e)
+  } finally {
+    generatingBgm.value = false
+  }
+}
+
+async function handleUploadBgm(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const created = await timelineAPI.uploadBgm(file, { mood: newBgmMood.value })
+    bgmTracks.value = [created, ...bgmTracks.value]
+    toast.success(isZh.value ? `已上传配乐「${created.title}」` : `Uploaded ${created.title}`)
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+// ==================== API 保存、探针与最终导出 ====================
+async function onAnalyze() {
+  if (analyzing.value) return
+  analyzing.value = true
+  stopPlayback()
+  try {
+    const preset = props.dramaStyle === 'comic' || props.dramaStyle === 'noir' ? 'comic_cinema' : 'drama_karaoke'
+    const res = await timelineAPI.analyze(props.episodeId, { subtitle_preset: preset })
+    pushHistory()
+    timeline.value = res.timeline
+    bgmTracks.value = res.bgm_tracks || bgmTracks.value
+    dirty.value = false
+    emit('updated', res.timeline)
+    nextTick(() => {
+      redrawAllWaveforms()
+      seekTo(0)
+    })
+    toast.success(isZh.value ? '探针初剪完成' : 'Probe draft ready')
+  } catch (e) {
+    toastError(e)
+  } finally {
+    analyzing.value = false
+  }
+}
+
+async function saveDraft() {
+  if (!timeline.value || saving.value) return
+  saving.value = true
+  try {
+    const res = await timelineAPI.save(props.episodeId, timeline.value)
+    timeline.value = res.timeline
+    dirty.value = false
+    emit('updated', res.timeline)
+    toast.success(isZh.value ? '精剪草稿已保存' : 'Saved')
+  } catch (e) {
+    toastError(e)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function exportFinalVideo() {
+  if (!timeline.value || rendering.value) return
+  rendering.value = true
+  stopPlayback()
+  try {
+    await timelineAPI.render(props.episodeId, timeline.value)
+    dirty.value = false
+    emit('updated', timeline.value)
+    emit('rendered')
+    toast.success(isZh.value ? '已开始 FFmpeg 精剪渲染，完成后将出现在成片列表' : 'Exporting MP4…')
+  } catch (e) {
+    toastError(e)
+  } finally {
+    rendering.value = false
+  }
+}
+
+function requestClose() {
+  stopPlayback()
+  previewTrackAudioEl.value?.pause()
+  if (document.fullscreenElement) {
+    void document.exitFullscreen().catch(() => {})
+  }
+  emit('close')
+}
+
+// ==================== 全局键盘快捷键 ====================
+function onKeyDown(ev: KeyboardEvent) {
+  if (!props.open) return
+  const tag = (ev.target as HTMLElement)?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+
+  if (ev.code === 'Space') {
+    ev.preventDefault()
+    togglePlay()
+  } else if (ev.key === 'ArrowLeft') {
+    ev.preventDefault()
+    nudgePlayhead(ev.shiftKey ? -1.0 : -0.1)
+  } else if (ev.key === 'ArrowRight') {
+    ev.preventDefault()
+    nudgePlayhead(ev.shiftKey ? 1.0 : 0.1)
+  } else if ((ev.key === 'b' || ev.key === 'B') && !ev.metaKey && !ev.ctrlKey) {
+    ev.preventDefault()
+    splitAtPlayhead()
+  } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
+    if (selectedId.value) {
+      ev.preventDefault()
+      deleteSelected()
+    }
+  } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'z') {
+    ev.preventDefault()
+    if (ev.shiftKey) redo()
+    else undo()
+  } else if (ev.key === 'Escape' && !document.fullscreenElement) {
+    ev.preventDefault()
+    requestClose()
+  }
+}
+
+watch(() => props.open, async (isOpen) => {
+  if (isOpen) {
+    timeline.value = props.initialTimeline ? JSON.parse(JSON.stringify(props.initialTimeline)) : null
+    bgmTracks.value = [...(props.initialBgmTracks || [])]
+    dirty.value = false
+    undoStack.value = []
+    redoStack.value = []
+    playheadSec.value = 0
+    if (!timeline.value && readyStoryboards.value.length) {
+      await onAnalyze()
+    }
+    await nextTick()
+    fitTimelineToWidth()
+    redrawAllWaveforms()
+    syncMonitorFrame(0)
+  } else {
+    stopPlayback()
+  }
+})
+
+watch(() => props.initialTimeline, (val) => {
+  if (props.open && val && !dirty.value) {
+    timeline.value = JSON.parse(JSON.stringify(val))
+    nextTick(() => {
+      redrawAllWaveforms()
+      syncMonitorFrame(playheadSec.value)
+    })
+  }
+})
+
+watch(() => props.initialBgmTracks, (val) => {
+  if (val) bgmTracks.value = [...val]
+})
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeyDown)
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+})
+onBeforeUnmount(() => {
+  stopPlayback()
+  window.removeEventListener('keydown', onKeyDown)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+})
+</script>
+
+<style scoped>
+.jy-studio {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: #0d0f14;
+  color: #e6e9f2;
+  display: flex;
+  flex-direction: column;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif;
+  user-select: none;
+  outline: none;
+}
+.jy-header {
+  height: 48px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  background: #141720;
+  border-bottom: 1px solid #242938;
+  gap: 12px;
+}
+.jy-header-left, .jy-header-center, .jy-header-right, .jy-brand, .jy-history-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.jy-divider { width: 1px; height: 18px; background: #2a3042; }
+.jy-accent { color: #22d3ee; }
+.jy-dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; }
+.jy-stat-chip {
+  font-size: 11.5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #1d2230;
+  border: 1px solid #2c3347;
+  color: #cbd5e1;
+}
+.jy-stat-saved { color: #34d399; margin-left: 6px; font-weight: 600; }
+.jy-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(34, 211, 238, 0.14);
+  color: #67e8f9;
+}
+
+/* 按钮体系 */
+.jy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 7px;
+  border: 1px solid #2d3448;
+  background: #1b202e;
+  color: #e2e8f0;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+  text-decoration: none;
+}
+.jy-btn:hover:not(:disabled) { background: #262d40; border-color: #3f4863; }
+.jy-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.jy-btn-ghost { background: transparent; border-color: transparent; }
+.jy-btn-primary { background: linear-gradient(135deg, #06b6d4, #2563eb); border-color: transparent; color: #fff; font-weight: 600; }
+.jy-btn-primary:hover:not(:disabled) { filter: brightness(1.1); }
+.jy-btn-xs { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
+.jy-btn-xs.is-active { background: rgba(34, 211, 238, 0.18); border-color: #22d3ee; color: #67e8f9; }
+.jy-btn-danger { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+.jy-btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.18); }
+.jy-icon-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+.jy-icon-btn:hover:not(:disabled) { background: #232838; color: #fff; }
+.jy-icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.jy-icon-btn.sm { width: 24px; height: 24px; }
+
+/* 上半区三栏 */
+.jy-upper {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.jy-left {
+  width: 276px;
+  flex-shrink: 0;
+  background: #12151e;
+  border-right: 1px solid #222736;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.jy-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  border-bottom: 1px solid #222736;
+  padding: 4px;
+  gap: 4px;
+}
+.jy-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 4px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+.jy-tab.on { background: #1e2436; color: #f8fafc; font-weight: 600; }
+.jy-left-body { flex: 1; overflow-y: auto; padding: 10px; }
+
+.jy-shot-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.jy-media-card { background: #181c28; border: 1px solid #252b3d; border-radius: 8px; overflow: hidden; }
+.jy-media-thumb { position: relative; aspect-ratio: 16/10; background: #0b0d12; cursor: pointer; overflow: hidden; }
+.jy-media-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.jy-media-badge { position: absolute; top: 4px; left: 4px; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: rgba(0, 0, 0, 0.72); color: #fff; }
+.jy-media-dur { position: absolute; bottom: 4px; right: 4px; font-size: 10px; padding: 1px 4px; border-radius: 4px; background: rgba(0, 0, 0, 0.72); color: #cbd5e1; }
+.jy-media-foot { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px; font-size: 11px; color: #cbd5e1; gap: 4px; }
+.jy-mini-add {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1px solid #2f3850;
+  background: #232a3d;
+  color: #67e8f9;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.jy-mini-add:hover { background: #22d3ee; color: #0b0d12; }
+
+.jy-bgm-drawer, .jy-subs-drawer, .jy-exports-list { display: flex; flex-direction: column; gap: 8px; }
+.jy-bgm-gen-box { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 8px; background: #181c28; border: 1px solid #252b3d; }
+.jy-bgm-gen-row { display: flex; gap: 5px; align-items: center; }
+.jy-bgm-list, .jy-subs-list { display: flex; flex-direction: column; gap: 5px; }
+.jy-bgm-item { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 7px; background: #181c28; border: 1px solid #252b3d; }
+.jy-bgm-info { flex: 1; min-width: 0; }
+.jy-bgm-title { font-size: 11.5px; color: #f1f5f9; }
+.jy-bgm-meta { font-size: 10px; color: #64748b; }
+.jy-sub-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; background: #181c28; border: 1px solid transparent; cursor: pointer; font-size: 11.5px; }
+.jy-sub-row:hover { background: #1f2536; }
+.jy-sub-row.on { border-color: #f59e0b; background: rgba(245, 158, 11, 0.14); }
+.jy-sub-time { font-size: 10px; color: #94a3b8; flex-shrink: 0; }
+.jy-export-item { display: flex; align-items: center; justify-content: space-between; padding: 8px; border-radius: 7px; background: #181c28; border: 1px solid #252b3d; }
+.jy-export-meta, .jy-export-actions { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+
+/* 中栏：实时预览监视器 */
+.jy-center {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0a0c10;
+}
+.jy-monitor-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px 18px 8px;
+  position: relative;
+  background: #0a0c10;
+}
+.jy-monitor-canvas {
+  position: relative;
+  height: 100%;
+  max-width: 100%;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
+  border: 1px solid #202534;
+}
+.jy-video-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: 0;
+  pointer-events: none;
+}
+.jy-video-layer.visible { opacity: 1; }
+.jy-fade-layer {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  pointer-events: none;
+  transition: opacity 0.04s linear;
+}
+.jy-monitor-hud {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  z-index: 4;
+}
+.jy-hud-pill {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.65);
+  color: #e2e8f0;
+  backdrop-filter: blur(4px);
+}
+.jy-hud-pill.is-duck { background: rgba(16, 185, 129, 0.78); color: #fff; font-weight: 600; }
+.jy-hud-fs-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.jy-hud-fs-btn:hover { background: rgba(34, 211, 238, 0.85); color: #000; }
+
+/* 1:1 实时字幕层（匹配 FFmpeg ASS 预设与安全区） */
+.jy-sub-overlay {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  text-align: center;
+  z-index: 3;
+  display: flex;
+  justify-content: center;
+}
+.jy-sub-overlay.is-portrait { bottom: 15.5%; }
+.jy-sub-overlay.is-landscape { bottom: 7%; }
+.jy-sub-caption {
+  display: inline-block;
+  padding: 2px 8px;
+  font-size: clamp(14px, 2.2vh, 24px);
+  line-height: 1.3;
+  font-weight: 700;
+  color: #fff;
+  cursor: text;
+  user-select: text;
+}
+.jy-sub-overlay.preset-comic_cinema .jy-sub-caption {
+  text-shadow:
+    -2px -2px 0 #0d0d0d, 2px -2px 0 #0d0d0d, -2px 2px 0 #0d0d0d, 2px 2px 0 #0d0d0d,
+    0 2px 6px rgba(0, 0, 0, 0.85);
+}
+.jy-sub-overlay.preset-drama_karaoke .jy-sub-caption {
+  font-size: clamp(15px, 2.5vh, 26px);
+  text-shadow:
+    -2px -2px 0 #101010, 2px -2px 0 #101010, -2px 2px 0 #101010, 2px 2px 0 #101010,
+    0 3px 8px rgba(0, 0, 0, 0.9);
+}
+.jy-k-char { color: #ffffff; transition: color 0.06s; }
+.jy-k-char.lit { color: #ffd938; }
+.jy-sub-overlay.preset-clean_minimal .jy-sub-caption {
+  font-weight: 500;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+}
+.jy-inline-sub-input {
+  width: 90%;
+  text-align: center;
+  background: rgba(13, 15, 20, 0.88);
+  color: #fff;
+  border: 1px solid #22d3ee;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 15px;
+  font-weight: 600;
+  outline: none;
+}
+
+.jy-transport {
+  height: 44px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  background: #12151e;
+  border-top: 1px solid #1e2331;
+}
+.jy-transport-left, .jy-transport-center, .jy-transport-right { display: flex; align-items: center; gap: 6px; }
+.jy-tc-now { color: #22d3ee; font-size: 12.5px; font-weight: 600; }
+.jy-tc-sep, .jy-tc-total { color: #64748b; font-size: 11.5px; }
+.jy-play-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: none;
+  background: #f8fafc;
+  color: #0d0f14;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.jy-play-btn:hover { background: #22d3ee; }
+
+/* 右栏：属性面板 */
+.jy-right {
+  width: 288px;
+  flex-shrink: 0;
+  background: #12151e;
+  border-left: 1px solid #222736;
+  overflow-y: auto;
+  padding: 12px;
+}
+.jy-insp { display: flex; flex-direction: column; gap: 12px; }
+.jy-insp-title { display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 700; color: #f8fafc; }
+.jy-verdict-tag { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: rgba(16, 185, 129, 0.16); color: #34d399; }
+.jy-verdict-tag.v-bad_take { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+.jy-qa-box { font-size: 11.5px; line-height: 1.5; padding: 8px; border-radius: 7px; background: rgba(34, 211, 238, 0.08); border: 1px solid rgba(34, 211, 238, 0.22); color: #bae6fd; }
+.jy-field { display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; color: #cbd5e1; }
+.jy-field-row { display: flex; align-items: center; justify-content: space-between; }
+.jy-source-bar { position: relative; height: 8px; border-radius: 4px; background: #1e2433; overflow: hidden; }
+.jy-source-active { position: absolute; top: 0; bottom: 0; background: #22d3ee; border-radius: 4px; }
+.jy-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.jy-num-field { display: flex; flex-direction: column; gap: 3px; font-size: 10.5px; color: #94a3b8; }
+.jy-num-field input, .jy-input, .jy-textarea {
+  width: 100%;
+  background: #1a1f2d;
+  border: 1px solid #2c3347;
+  border-radius: 6px;
+  color: #f1f5f9;
+  padding: 5px 7px;
+  font-size: 11.5px;
+  outline: none;
+}
+.jy-num-field input:focus, .jy-input:focus, .jy-textarea:focus { border-color: #22d3ee; }
+.jy-preset-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+.jy-chip { padding: 2px 7px; font-size: 10.5px; border-radius: 4px; border: 1px solid #2c3347; background: #1a1f2d; color: #94a3b8; cursor: pointer; }
+.jy-chip.on { background: #22d3ee; border-color: #22d3ee; color: #0a0c10; font-weight: 700; }
+.jy-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 11.5px; color: #e2e8f0; }
+
+/* 下半区：多轨时间轴 */
+.jy-timeline-deck {
+  height: 278px;
+  flex-shrink: 0;
+  background: #10131b;
+  border-top: 1px solid #242938;
+  display: flex;
+  flex-direction: column;
+}
+.jy-tl-tools {
+  height: 36px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid #1e2331;
+  background: #141720;
+}
+.jy-tl-tools-left, .jy-tl-tools-right { display: flex; align-items: center; gap: 6px; }
+.jy-zoom-range { width: 96px; accent-color: #22d3ee; }
+
+.jy-tl-scroll {
+  flex: 1;
+  overflow: auto;
+  position: relative;
+}
+.jy-tl-canvas {
+  position: relative;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 14px;
+}
+
+.jy-ruler-row, .jy-lane-row {
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid #1a1f2d;
+}
+.jy-ruler-row { height: 24px; background: #131620; position: sticky; top: 0; z-index: 5; }
+.jy-lane-head {
+  width: 54px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #64748b;
+  background: #131620;
+  border-right: 1px solid #222736;
+  position: sticky;
+  left: 0;
+  z-index: 6;
+}
+.jy-ruler-track { position: relative; flex: 1; cursor: ew-resize; }
+.jy-ruler-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid #2c3347;
+  padding-left: 4px;
+  font-size: 9.5px;
+  color: #64748b;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+/* 红色可拖拽播放指针 */
+.jy-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 14px;
+  margin-left: -7px;
+  z-index: 12;
+  cursor: ew-resize;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.jy-playhead-cap {
+  width: 12px;
+  height: 14px;
+  background: #f43f5e;
+  clip-path: polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%);
+  flex-shrink: 0;
+}
+.jy-playhead-line {
+  width: 2px;
+  flex: 1;
+  background: #f43f5e;
+  box-shadow: 0 0 8px rgba(244, 63, 94, 0.7);
+}
+
+/* 轨道高度 */
+.jy-lane-v1 { height: 74px; }
+.jy-lane-sub { height: 42px; }
+.jy-lane-bgm { height: 44px; }
+.jy-lane-track { position: relative; flex: 1; background: #0e1118; }
+
+.jy-block {
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1.5px solid transparent;
+  cursor: pointer;
+}
+.jy-block.active { border-color: #22d3ee !important; box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.45); z-index: 4; }
+
+.jy-block-v1 {
+  background: #172338;
+  border-color: rgba(56, 189, 248, 0.42);
+}
+.jy-block-v1.is-bad { border-color: #ef4444; background: #2c161b; }
+.jy-v1-thumb-bg {
+  position: absolute;
+  inset: 0;
+  background-repeat: repeat-x;
+  background-size: auto 100%;
+  opacity: 0.34;
+  pointer-events: none;
+}
+.jy-v1-wave {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  height: 28px;
+  pointer-events: none;
+}
+.jy-v1-meta {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  font-size: 10.5px;
+  color: #f8fafc;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+  pointer-events: none;
+}
+.jy-tag-mini { font-size: 9.5px; padding: 0 4px; border-radius: 3px; background: rgba(0, 0, 0, 0.55); color: #67e8f9; }
+
+.jy-block-sub {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.55);
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  font-size: 11px;
+  color: #fef3c7;
+  cursor: grab;
+}
+.jy-block-bgm {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(16, 185, 129, 0.55);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  font-size: 11px;
+  color: #d1fae5;
+  cursor: grab;
+}
+.jy-bgm-vol { margin-left: auto; font-size: 9.5px; opacity: 0.8; }
+
+/* 片段左右拖拽裁切把手 */
+.jy-trim-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: ew-resize;
+  z-index: 5;
+  transition: background 0.12s;
+}
+.jy-trim-handle.is-left { left: 0; }
+.jy-trim-handle.is-right { right: 0; }
+.jy-trim-handle:hover, .jy-block.active .jy-trim-handle {
+  background: rgba(34, 211, 238, 0.72);
+}
+
+.jy-dim { color: #64748b; }
+.jy-hint-sm { font-size: 11px; line-height: 1.5; margin: 4px 0 0; }
+.jy-empty-hint { font-size: 11.5px; text-align: center; padding: 16px 0; }
+.jy-hidden { display: none; }
+</style>
