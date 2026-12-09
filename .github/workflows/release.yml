@@ -295,33 +295,85 @@ jobs:
           if-no-files-found: error
           path: release-assets/latest.json
 
-      - name: Verify cross-repository publish token
+      - name: Verify cross-repository publish token & publish to public GitHub Release
         env:
-          RELEASE_REPO_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          RAW_RELEASE_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          DEFAULT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          if [[ "${RELEASE_REPO}" != "${GITHUB_REPOSITORY}" && -z "${RELEASE_REPO_TOKEN:-}" ]]; then
-            echo "::error::跨仓库发布到公开仓库 ${RELEASE_REPO} 需要配置 Secret RELEASE_REPO_TOKEN。"
-            echo "请在 GitHub 创建一个仅授权 ${RELEASE_REPO} (Contents: Read and write) 的 Fine-Grained PAT，然后执行："
-            echo "  gh secret set RELEASE_REPO_TOKEN --repo ${GITHUB_REPOSITORY}"
-            exit 1
+          set -euo pipefail
+
+          # 清洗可能误带的首尾空白、换行、引号或 Bearer/token 前缀
+          CLEAN_TOKEN="$(printf '%s' "${RAW_RELEASE_TOKEN:-}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' -e 's/^[Bb]earer[[:space:]]\+//' -e 's/^[Tt]oken[[:space:]]\+//')"
+
+          if [[ "${RELEASE_REPO}" != "${GITHUB_REPOSITORY}" ]]; then
+            if [[ -z "${CLEAN_TOKEN}" ]]; then
+              echo "::error::跨仓库发布到公开仓库 ${RELEASE_REPO} 需要配置 Secret RELEASE_REPO_TOKEN。"
+              echo "请在 GitHub 创建一个仅授权 ${RELEASE_REPO} (Contents: Read and write) 的 Fine-Grained PAT，然后执行："
+              echo "  printf '%s' 'github_pat_xxx' | gh secret set RELEASE_REPO_TOKEN --repo ${GITHUB_REPOSITORY}"
+              exit 1
+            fi
+            AUTH_TOKEN="${CLEAN_TOKEN}"
+            HTTP_CODE="$(curl -sS -o /tmp/release-repo-check.json -w '%{http_code}' \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${AUTH_TOKEN}" \
+              "https://api.github.com/repos/${RELEASE_REPO}")"
+            if [[ "${HTTP_CODE}" == "401" ]]; then
+              echo "::error::RELEASE_REPO_TOKEN 鉴权失败（401 Bad credentials）：Token 无效、已过期或粘贴内容有误。"
+              echo "请确认使用以 github_pat_ 或 ghp_ 开头的有效 GitHub PAT，然后重新写入 Secret："
+              echo "  printf '%s' 'github_pat_xxx' | gh secret set RELEASE_REPO_TOKEN --repo ${GITHUB_REPOSITORY}"
+              exit 1
+            fi
+            if [[ "${HTTP_CODE}" != "200" ]]; then
+              echo "::error::无法访问目标发布仓库 ${RELEASE_REPO}（HTTP ${HTTP_CODE}）：$(cat /tmp/release-repo-check.json)"
+              exit 1
+            fi
+            CAN_PUSH="$(node -e "const r = JSON.parse(require('fs').readFileSync('/tmp/release-repo-check.json','utf8')); console.log(Boolean(r.permissions && r.permissions.push))")"
+            if [[ "${CAN_PUSH}" != "true" ]]; then
+              echo "::error::RELEASE_REPO_TOKEN 缺少对 ${RELEASE_REPO} 的写入权限（需要 Contents: Read and write）。"
+              exit 1
+            fi
+            TARGET_REF="main"
+          else
+            AUTH_TOKEN="${CLEAN_TOKEN:-${DEFAULT_GITHUB_TOKEN}}"
+            TARGET_REF="${GITHUB_SHA}"
           fi
 
-      - name: Publish installers & latest.json to public GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          repository: ${{ env.RELEASE_REPO }}
-          token: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: 拓途短剧工作台 ${{ steps.meta.outputs.tag }}
-          draft: false
-          generate_release_notes: false
-          body: |
-            ## 拓途短剧工作台 ${{ steps.meta.outputs.tag }}
+          export GH_TOKEN="${AUTH_TOKEN}"
 
-            - **macOS (Apple Silicon)**：`TuotuDrama-${{ steps.meta.outputs.version }}-arm64.dmg`
-            - **macOS (Intel)**：`TuotuDrama-${{ steps.meta.outputs.version }}.dmg`
-            - **Windows (64-bit)**：`TuotuDrama.Setup.${{ steps.meta.outputs.version }}.exe`
+          cat <<EOF > release-notes.md
+          ## 拓途短剧工作台 ${TAG}
 
-            > 已安装桌面客户端的用户可直接点击右上角「更新」按钮一键升级，无需手动下载。
-          files: |
-            release-assets/*
+          - **macOS (Apple Silicon)**：\`TuotuDrama-${VERSION}-arm64.dmg\`
+          - **macOS (Intel)**：\`TuotuDrama-${VERSION}.dmg\`
+          - **Windows (64-bit)**：\`TuotuDrama.Setup.${VERSION}.exe\`
+
+          > 已安装桌面客户端的用户可直接点击右上角「更新」按钮一键升级，无需手动下载。
+          EOF
+
+          if gh release view "${TAG}" --repo "${RELEASE_REPO}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_REPO}@${TAG} 已存在，更新说明与资产…"
+            gh release edit "${TAG}" --repo "${RELEASE_REPO}" \
+              --title "拓途短剧工作台 ${TAG}" \
+              --notes-file release-notes.md
+          else
+            echo "创建 Release ${RELEASE_REPO}@${TAG} (target=${TARGET_REF})…"
+            gh release create "${TAG}" --repo "${RELEASE_REPO}" \
+              --target "${TARGET_REF}" \
+              --title "拓途短剧工作台 ${TAG}" \
+              --notes-file release-notes.md
+          fi
+
+          # 先上传所有安装包与固定别名，最后上传 latest.json，确保客户端拉到清单时资产已全部就绪
+          shopt -s nullglob
+          BIN_FILES=()
+          for f in release-assets/*; do
+            [[ "$(basename "$f")" == "latest.json" ]] && continue
+            BIN_FILES+=("$f")
+          done
+          if [[ "${#BIN_FILES[@]}" -gt 0 ]]; then
+            gh release upload "${TAG}" "${BIN_FILES[@]}" --repo "${RELEASE_REPO}" --clobber
+          fi
+          gh release upload "${TAG}" release-assets/latest.json --repo "${RELEASE_REPO}" --clobber
+          echo "✓ 已成功发布至 https://github.com/${RELEASE_REPO}/releases/tag/${TAG}"
