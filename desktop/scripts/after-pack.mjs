@@ -47,22 +47,26 @@ export default async function afterPack(context) {
     return
   }
   if (context.electronPlatformName !== 'win32') return
-  if (!fs.existsSync(WIN_BIN)) {
+  const target = path.join(
+    context.appOutDir, 'resources', 'app.asar.unpacked', 'node_modules',
+    'better-sqlite3', 'build', 'Release', 'better_sqlite3.node',
+  )
+  if (!fs.existsSync(target)) throw new Error(`未找到 better_sqlite3.node: ${target}`)
+
+  if (fs.existsSync(WIN_BIN)) {
+    assertWindowsX64(WIN_BIN)
+    fs.copyFileSync(WIN_BIN, target)
+    console.log(`[after-pack] win32 better_sqlite3.node 已替换为 PE 二进制 (${(fs.statSync(target).size / 1024 / 1024).toFixed(1)}MB)`)
+  } else if (process.platform === 'win32') {
+    console.log('[after-pack] Windows 原生构建，保留 electron-builder 产出的 better_sqlite3.node 并进行 PE/ABI 校验')
+  } else {
     throw new Error(
       `缺少 win32 better-sqlite3 预编译: ${WIN_BIN}\n` +
       '下载 https://github.com/WiseLibs/better-sqlite3/releases/download/v12.11.1/' +
       'better-sqlite3-v12.11.1-electron-v136-win32-x64.tar.gz 解出 build/Release/better_sqlite3.node 放入该路径',
     )
   }
-  const target = path.join(
-    context.appOutDir, 'resources', 'app.asar.unpacked', 'node_modules',
-    'better-sqlite3', 'build', 'Release', 'better_sqlite3.node',
-  )
-  if (!fs.existsSync(target)) throw new Error(`未找到待替换的 better_sqlite3.node: ${target}`)
-  assertWindowsX64(WIN_BIN)
-  fs.copyFileSync(WIN_BIN, target)
   // 顺手清掉宿主机平台预编译残留（bindings 不会命中，但白占体积）
   fs.rmSync(path.join(path.dirname(path.dirname(path.dirname(target))), 'bin'), { recursive: true, force: true })
-  console.log(`[after-pack] win32 better_sqlite3.node 已替换为 PE 二进制 (${(fs.statSync(target).size / 1024 / 1024).toFixed(1)}MB)`)
   validateWindowsPackage(resourcesDir, context.packager.info.framework.version)
 }

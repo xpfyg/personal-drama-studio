@@ -20,17 +20,42 @@ export class OpenAIImageAdapter implements ImageProviderAdapter {
 
   buildGenerateRequest(config: AIConfig, record: ImageGenerationRecord): ProviderRequest {
     const model = record.model || config.model || 'gpt-image-2.5-flare'
+    const isSeedream = /^(?:doubao-)?seedream-/i.test(model)
     const isGptImage = model.startsWith('gpt-image-')
     // 兼容 gpt-image-2、gpt-image-2.5-flare/sunburst、gpt-image-2.6-flare/sunburst 等 2.x 系列
     const isGptImage2 = /^gpt-image-2(?:\.|$|-)/.test(model)
-    const size = isGptImage2
+    const size = isSeedream
+      ? this.normalizeSeedreamSize(record.size)
+      : isGptImage2
       ? this.normalizeGptImage2Size(record.size)
       : isGptImage
       ? this.normalizeGptImageSize(record.size)
       : record.size || '1024x1024'
 
-    // 有参考图 → 走 edits（multipart 上传图片文件）；无参考图 → 纯文生图 generations
     const refs = this.parseReferenceImages(record.referenceImages)
+
+    // Seedream 经 OpenAI 兼容网关（如 TokenSatu）走 JSON /v1/images/generations + body.image 参考图
+    if (isSeedream) {
+      const body: any = {
+        model,
+        prompt: record.prompt,
+        size,
+        watermark: false,
+      }
+      if (refs.length === 1) body.image = refs[0]
+      else if (refs.length > 1) body.image = refs
+      return {
+        url: joinProviderUrl(config.baseUrl, '/v1', '/images/generations'),
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${config.apiKey}`,
+        },
+        body,
+      }
+    }
+
+    // 有参考图 → 走 edits（multipart 上传图片文件）；无参考图 → 纯文生图 generations
     if (refs.length) {
       return this.buildEditsRequest(config, model, record.prompt, size, refs)
     }
@@ -105,6 +130,21 @@ export class OpenAIImageAdapter implements ImageProviderAdapter {
       },
       body: form,
     }
+  }
+
+  private normalizeSeedreamSize(size?: string | null): string {
+    const raw = (size || '').trim()
+    if (!raw) return '2K'
+    if (/^(1K|1\.5K|2K|4K)$/i.test(raw)) return raw.toUpperCase()
+    const [w, h] = raw.toLowerCase().split('x').map(Number)
+    if (!w || !h) return '2K'
+    if (w * h < 921600) {
+      const scale = Math.sqrt(1920 * 1080 / (w * h))
+      const nw = Math.round((w * scale) / 16) * 16
+      const nh = Math.round((h * scale) / 16) * 16
+      return `${nw}x${nh}`
+    }
+    return `${w}x${h}`
   }
 
   private normalizeGptImageSize(size?: string | null): string {

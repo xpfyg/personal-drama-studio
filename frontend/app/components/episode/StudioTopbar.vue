@@ -74,6 +74,7 @@
       </div>
 
       <div class="studio-actions">
+        <AppUpdateButton />
         <ThemeToggle />
         <LocaleSwitcher />
         <button class="btn btn-ghost btn-icon btn-sm tour-help-btn" :title="t('tour.helpTitle')" @click="$emit('startTour')">
@@ -92,6 +93,7 @@
 <script setup lang="ts">
 import { ArrowLeft, CircleHelp, Clapperboard, ListTodo } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
+import AppUpdateButton from '~/components/AppUpdateButton.vue'
 import LocaleSwitcher from '~/components/LocaleSwitcher.vue'
 import ThemeToggle from '~/components/ThemeToggle.vue'
 import ModelSelect from '~/components/ModelSelect.vue'

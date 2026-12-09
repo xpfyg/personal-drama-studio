@@ -29,11 +29,21 @@ export interface FiremuxEstimate {
   breakdown: string
 }
 
-const FIREMUX_URL_RE = /^https?:\/\/api\.firemux\.(cn|com)(?:[:/]|$)/i
+const TOKENSATU_URL_RE = /^https?:\/\/(?:www\.)?tokensatu\.cn(?:[:/]|$)/i
+const FIREMUX_URL_RE = /^https?:\/\/(?:api\.firemux\.(?:cn|com)|(?:www\.)?tokensatu\.cn)(?:[:/]|$)/i
 
 const catalog = ref<FiremuxPricingCatalog | null>(null)
 const lowerIndex = ref<Record<string, FiremuxPricingModel>>({})
 let loadPromise: Promise<void> | null = null
+
+export function isTokensatuUrl(url?: string | null): boolean {
+  return !!url && TOKENSATU_URL_RE.test(String(url).trim())
+}
+
+export function isTokensatuConfig(cfg?: { is_tokensatu?: boolean; base_url?: string; baseUrl?: string } | null): boolean {
+  if (!cfg) return false
+  return Boolean(cfg.is_tokensatu) || isTokensatuUrl(cfg.base_url || cfg.baseUrl)
+}
 
 export function isFiremuxUrl(url?: string | null): boolean {
   return !!url && FIREMUX_URL_RE.test(String(url).trim())
@@ -117,7 +127,7 @@ function normalizeBillingRes(model: string, resolution?: string | null): string 
   if (m.startsWith('wan3.0-video')) {
     return r === '480p' ? '480P' : r === '1080p' ? '1080P' : '720P'
   }
-  if (m.startsWith('doubao-seedance-2-5')) {
+  if (/^(?:doubao-)?seedance-(?:2-5|2-0-\d{6})$/i.test(m) || m.startsWith('doubao-seedance-2-5') || m.startsWith('seedance-2-5')) {
     return r === '480p' ? '480p' : r === '1080p' ? '1080p' : '720p'
   }
   return r === '480p' ? '480p' : '720p'
@@ -146,32 +156,39 @@ export function formatFiremuxUnitBadge(model?: string | null): string {
   const spec = getFiremuxModelSpec(model)
   if (!spec) return ''
   const discount = spec.discount_rate || 1
+  const cfg = spec.pricing_config || {}
+  const useCny = cfg.displayCurrency === 'CNY'
+  const rate = Number(cfg.conversionRate) > 1 ? Number(cfg.conversionRate) : (catalog.value?.exchange_rate || 6.8)
+  const fmtUnit = (usdVal: number) => useCny ? formatCny(usdVal * rate) : formatUsd(usdVal)
   if (spec.service_type === 'text') {
     const inp = (spec.input_price ?? 0) * discount
     const out = (spec.output_price ?? 0) * discount
     if (!inp && !out) return ''
+    if (useCny) {
+      const ci = inp * rate
+      const co = out * rate
+      return `¥${ci < 1 ? ci.toFixed(2) : ci.toFixed(1)}/¥${co < 1 ? co.toFixed(2) : co.toFixed(1)} /1M`
+    }
     return `$${inp < 1 ? inp.toFixed(2) : inp.toFixed(1)}/$${out < 1 ? out.toFixed(2) : out.toFixed(1)} /1M`
   }
   if (spec.service_type === 'image') {
-    const cfg = spec.pricing_config || {}
     if (cfg.billingMode === 'matrix_unit' && cfg.prices) {
       const unit = lookupCI(cfg.prices, String(cfg.defaults?.quality || 'medium')) ?? spec.price ?? 0
-      return `${formatUsd(unit * discount)}/张`
+      return `${fmtUnit(unit * discount)}/张`
     }
-    if (spec.price) return `${formatUsd(spec.price * discount)}/张`
+    if (spec.price) return `${fmtUnit(spec.price * discount)}/张`
     return ''
   }
   if (spec.service_type === 'video') {
-    const cfg = spec.pricing_config || {}
     if (spec.billing_type === 'separated' && spec.price_unit === 'token' && spec.output_price) {
       const { width, height } = resolveSeedancePixels('720p', '16:9')
       const tokensPerSec = (width * height * Number(cfg.defaultFps || 24)) / 1024
       const perSec = (tokensPerSec / 1_000_000) * spec.output_price * discount
-      return `~${formatUsd(perSec)}/s`
+      return `~${fmtUnit(perSec)}/s`
     }
     const table = cfg.resolutionPricing || cfg.prices
     const perSec = lookupCI(table, String(cfg.defaultResolution || '720P')) ?? spec.price ?? 0
-    if (perSec > 0) return `${formatUsd(perSec * discount)}/s`
+    if (perSec > 0) return `${fmtUnit(perSec * discount)}/s`
   }
   return ''
 }
@@ -256,6 +273,8 @@ export function useFiremuxPricing() {
     ensureFiremuxPricing,
     isFiremuxConfig,
     isFiremuxUrl,
+    isTokensatuConfig,
+    isTokensatuUrl,
     getFiremuxModelSpec,
     formatFiremuxUnitBadge,
     formatUsd,

@@ -56,6 +56,8 @@ export const episodeAPI = {
   extractStatus: (id: number) => api.get(`/episodes/${id}/extract-status`),
   generateVideoPrompts: (id: number, model?: string, configId?: number, storyboardIds?: number[]) => api.post(`/episodes/${id}/generate-video-prompts`, { model: model || undefined, config_id: configId || undefined, storyboard_ids: storyboardIds?.length ? storyboardIds : undefined }),
   videoPromptsStatus: (id: number) => api.get(`/episodes/${id}/video-prompts-status`),
+  generateStoryboardImages: (id: number, payload: { storyboard_ids?: number[]; model?: string; config_id?: number; auto_rewrite_prompt?: boolean; vision_model?: string; vision_config_id?: number; force?: boolean } = {}) => api.post(`/episodes/${id}/generate-storyboard-images`, payload),
+  storyboardRewriteStatus: (id: number) => api.get<{ episode_id: number; rewriting_storyboard_ids: number[] }>(`/episodes/${id}/storyboard-rewrite-status`),
   snapshots: (id: number, type?: 'script' | 'storyboards') => api.get<any[]>(`/episodes/${id}/snapshots${type ? `?type=${type}` : ''}`),
   createSnapshot: (id: number, type: 'script' | 'storyboards', label?: string) => api.post(`/episodes/${id}/snapshots`, { type, label }),
   restoreSnapshot: (id: number, snapshotId: number) => api.post(`/episodes/${id}/snapshots/${snapshotId}/restore`),
@@ -65,6 +67,8 @@ export const storyboardAPI = {
   create: (data: any) => api.post('/storyboards', data),
   update: (id: number, data: any) => api.put(`/storyboards/${id}`, data),
   del: (id: number) => api.del(`/storyboards/${id}`),
+  generateStoryboardImage: (id: number, payload: { model?: string; config_id?: number; auto_rewrite_prompt?: boolean; vision_model?: string; vision_config_id?: number } = {}) => api.post(`/storyboards/${id}/generate-storyboard-image`, payload),
+  rewriteVideoPrompt: (id: number, payload: { vision_model?: string; vision_config_id?: number; video_model?: string; video_config_id?: number } = {}) => api.post(`/storyboards/${id}/rewrite-video-prompt`, payload),
 }
 
 export const characterAPI = {
@@ -209,6 +213,12 @@ export const skillsAPI = {
   create: (data: { id: string; name: string; description?: string }) => api.post('/skills', data),
   update: (id: string, content: string, lang?: string) => api.put(`/skills/${id}${langQ(lang)}`, { content }),
   del: (id: string) => api.del(`/skills/${id}`),
+  toggle: (id: string, enabled: boolean) => api.post<{ id: string; enabled: boolean }>('/skills/toggle', { id, enabled }),
+  importZip: (file: File) => uploadReq<any>('/skills/import-zip', file),
+  reference: (id: string, path: string) =>
+    api.get<{ skill_id: string; reference_path: string; content: string; truncated: boolean }>(
+      `/skills/reference?id=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`,
+    ),
 }
 
 export const stylePresetAPI = {

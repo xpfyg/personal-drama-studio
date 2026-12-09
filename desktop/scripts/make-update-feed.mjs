@@ -19,17 +19,16 @@ import { fileURLToPath } from 'url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DESKTOP = path.resolve(__dirname, '..')
-const RELEASE = path.join(DESKTOP, 'release')
-
 const argv = process.argv.slice(2)
 function argOf(flag) {
   const i = argv.indexOf(flag)
   return i >= 0 ? argv[i + 1] : undefined
 }
 
+const RELEASE = argOf('--dir') ? path.resolve(argOf('--dir')) : path.join(DESKTOP, 'release')
 const pkg = JSON.parse(fs.readFileSync(path.join(DESKTOP, 'package.json'), 'utf8'))
-const version = pkg.version
-const repo = process.env.GITHUB_REPO || 'chatfire-AI/huobao-drama'
+const version = (argOf('--version') || pkg.version).replace(/^v/, '')
+const repo = process.env.GITHUB_REPO || 'xpfyg/tuotu-drama-releases'
 const baseUrl = argOf('--base-url')
   || process.env.UPDATE_BASE_URL
   || `https://github.com/${repo}/releases/download/v${version}`
@@ -45,26 +44,27 @@ function sha256(file) {
   })
 }
 
-// 平台键（与更新器 process.platform-process.arch 一致）→ 产物文件名
+// 平台键（与更新器 process.platform-process.arch 一致）→ 产物候选文件名（同时兼容空格与点号规范化命名）
 // （electron-builder 的 mac zip 命名带 -mac 后缀）
 const targets = [
-  { key: 'darwin-arm64', file: `HuobaoDrama-${version}-arm64-mac.zip` },
-  { key: 'darwin-x64', file: `HuobaoDrama-${version}-mac.zip` },
-  { key: 'win32-x64', file: `HuobaoDrama Setup ${version}.exe` },
+  { key: 'darwin-arm64', files: [`TuotuDrama-${version}-arm64-mac.zip`] },
+  { key: 'darwin-x64', files: [`TuotuDrama-${version}-mac.zip`] },
+  { key: 'win32-x64', files: [`TuotuDrama Setup ${version}.exe`, `TuotuDrama.Setup.${version}.exe`] },
 ]
 
 const platforms = {}
 const missing = []
 for (const t of targets) {
-  const file = path.join(RELEASE, t.file)
-  if (!fs.existsSync(file)) {
-    missing.push(t.file)
+  const matchedName = t.files.find(name => fs.existsSync(path.join(RELEASE, name)))
+  if (!matchedName) {
+    missing.push(t.files[0])
     continue
   }
+  const file = path.join(RELEASE, matchedName)
   platforms[t.key] = {
     // GitHub 上传资产时会把空格规范化为点号(gh CLI 与 API 均如此,无法保留空格),
     // URL 必须按服务端实际资产名生成,否则下载 404
-    url: `${baseUrl}/${encodeURIComponent(t.file.replace(/ /g, '.'))}`,
+    url: `${baseUrl}/${encodeURIComponent(matchedName.replace(/ /g, '.'))}`,
     sha256: await sha256(file),
     size: fs.statSync(file).size,
   }

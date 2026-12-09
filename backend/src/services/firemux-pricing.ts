@@ -48,8 +48,15 @@ export interface FiremuxCostResult {
 }
 
 export const DEFAULT_CNY_RATE = 6.7
+const TOKENSATU_CNY_RATE = 6.8
 const CACHE_TTL_MS = 30 * 60 * 1000
-const FIREMUX_HOST_RE = /^https?:\/\/api\.firemux\.(cn|com)(?:[:/]|$)/i
+const TOKENSATU_HOST_RE = /^https?:\/\/(?:www\.)?tokensatu\.cn(?:[:/]|$)/i
+const FIREMUX_HOST_RE = /^https?:\/\/(?:api\.firemux\.(?:cn|com)|(?:www\.)?tokensatu\.cn)(?:[:/]|$)/i
+
+export function isTokensatuBaseUrl(baseUrl?: string | null): boolean {
+  if (!baseUrl) return false
+  return TOKENSATU_HOST_RE.test(String(baseUrl).trim())
+}
 
 export function isFiremuxBaseUrl(baseUrl?: string | null): boolean {
   if (!baseUrl) return false
@@ -264,6 +271,25 @@ const FALLBACK_CATALOG: Record<string, FiremuxModelPricing> = {
   'kimi-k3.1-pro': { name: 'kimi-k3.1-pro', fullName: 'Kimi K3.1 Pro', serviceType: 'text', factory: 'moonshot', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 1, price: null, inputPrice: 1.94029851, outputPrice: 10.14925373, pricingConfig: { conversionRate: 6.7 } },
   'qwen3.8-max': { name: 'qwen3.8-max', fullName: 'Qwen 3.8 Max', serviceType: 'text', factory: 'qwen', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 1, price: null, inputPrice: 1.8, outputPrice: 5.3, pricingConfig: null },
   'MiniMax-M3.1-Flash': { name: 'MiniMax-M3.1-Flash', fullName: 'MiniMax M3.1 Flash', serviceType: 'text', factory: 'minimax', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 1, price: null, inputPrice: 0.15, outputPrice: 0.6, pricingConfig: null },
+
+  // === TokenSatu 内部中转已验证模型（兜底快照，汇率 6.8，default 分组 95 折） ===
+  'deepseek-v4-pro-0813': { name: 'deepseek-v4-pro-0813', fullName: 'DeepSeek V4 Pro 0813', serviceType: 'text', factory: 'deepseek', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 1.323529, outputPrice: 3.970588, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'deepseek-v4.1-flash': { name: 'deepseek-v4.1-flash', fullName: 'DeepSeek V4.1 Flash', serviceType: 'text', factory: 'deepseek', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 0.294118, outputPrice: 1.176471, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'deepseek-v4.1-flash-1017': { name: 'deepseek-v4.1-flash-1017', fullName: 'DeepSeek V4.1 Flash 1017', serviceType: 'text', factory: 'deepseek', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 0.294118, outputPrice: 1.176471, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'qwen4-max': { name: 'qwen4-max', fullName: 'Qwen 4 Max', serviceType: 'text', factory: 'qwen', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 1.470588, outputPrice: 4.411765, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'qwen3.8-max-0902': { name: 'qwen3.8-max-0902', fullName: 'Qwen 3.8 Max 0902', serviceType: 'text', factory: 'qwen', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 1.764706, outputPrice: 5.294118, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'qwen3.5-omni-plus': { name: 'qwen3.5-omni-plus', fullName: 'Qwen 3.5 Omni Plus', serviceType: 'text', factory: 'qwen', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 7.794118, outputPrice: 31.323529, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'qwen3.8-omni-flash': { name: 'qwen3.8-omni-flash', fullName: 'Qwen 3.8 Omni Flash', serviceType: 'text', factory: 'qwen', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 0.117647, outputPrice: 0.397059, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'qwen3.7-max-2026-06-08': { name: 'qwen3.7-max-2026-06-08', fullName: 'Qwen 3.7 Max', serviceType: 'text', factory: 'qwen', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 1.764706, outputPrice: 5.294118, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'qwen3.7-plus-2026-05-26': { name: 'qwen3.7-plus-2026-05-26', fullName: 'Qwen 3.7 Plus', serviceType: 'text', factory: 'qwen', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: 0.294118, outputPrice: 1.176471, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+
+  'seedream-5-0-pro-260628': { name: 'seedream-5-0-pro-260628', fullName: 'Seedream 5.0 Pro', serviceType: 'image', factory: 'volcengine', billingType: 'unified', priceUnit: 'image', currency: 'USD', discountRate: 0.95, price: 0.044118, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'seedream-5-0-flash-260915': { name: 'seedream-5-0-flash-260915', fullName: 'Seedream 5.0 Flash', serviceType: 'image', factory: 'volcengine', billingType: 'unified', priceUnit: 'image', currency: 'USD', discountRate: 0.95, price: 0.017647, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+
+  'seedance-2-5-260628': { name: 'seedance-2-5-260628', fullName: 'Seedance 2.5', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 5.441176, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 3.235294 } },
+  'seedance-2-0-fast-260128': { name: 'seedance-2-0-fast-260128', fullName: 'Seedance 2.0 Fast', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 5.441176, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 3.235294 } },
+  'seedance-2-0-260128': { name: 'seedance-2-0-260128', fullName: 'Seedance 2.0', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 6.764706, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 6.764706 } },
+  'seedance-2-0-mini-260615': { name: 'seedance-2-0-mini-260615', fullName: 'Seedance 2.0 Mini', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 3.382353, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 2.058824 } },
 }
 
 interface CatalogCacheEntry {
@@ -294,7 +320,146 @@ function parseJsonSafe(raw: unknown): Record<string, any> | null {
   }
 }
 
+function parseTokensatuPricingRecords(json: any): FiremuxModelPricing[] {
+  const rows = Array.isArray(json?.data) ? json.data : []
+  const groupRatio = Number(json?.group_ratio?.default)
+  const discountRate = Number.isFinite(groupRatio) && groupRatio > 0 ? groupRatio : 0.95
+  const out: FiremuxModelPricing[] = []
+
+  for (const m of rows) {
+    const name = String(m?.model_name || '').trim()
+    if (!name) continue
+    const lower = name.toLowerCase()
+    const expr = String(m?.billing_expr || '')
+
+    if (/seedance/i.test(lower)) {
+      const noneMatch = expr.match(/720p·none["']\s*,\s*u\(["']tokens["']\)\s*\*\s*([\d.]+)/)
+        || expr.match(/480p·none["']\s*,\s*u\(["']tokens["']\)\s*\*\s*([\d.]+)/)
+      const videoMatch = expr.match(/720p·video["']\s*,\s*u\(["']tokens["']\)\s*\*\s*([\d.]+)/)
+        || expr.match(/480p·video["']\s*,\s*u\(["']tokens["']\)\s*\*\s*([\d.]+)/)
+      const outputPrice = noneMatch ? Number(noneMatch[1]) : null
+      const inputVideoOutputPrice = videoMatch ? Number(videoMatch[1]) : outputPrice
+      if (outputPrice !== null && Number.isFinite(outputPrice)) {
+        out.push({
+          name,
+          fullName: name,
+          serviceType: 'video',
+          factory: 'volcengine',
+          billingType: 'separated',
+          priceUnit: 'token',
+          currency: 'USD',
+          discountRate,
+          price: null,
+          inputPrice: null,
+          outputPrice,
+          pricingConfig: {
+            conversionRate: TOKENSATU_CNY_RATE,
+            displayCurrency: 'CNY',
+            defaultResolution: '720p',
+            defaultFps: 24,
+            ...(inputVideoOutputPrice !== null && Number.isFinite(inputVideoOutputPrice) ? { inputVideoOutputPrice } : {}),
+          },
+        })
+      }
+      continue
+    }
+
+    if (/seedream|qwen-image/i.test(lower)) {
+      const exprMatch = expr.match(/images_above_1_5k["']\)\s*\*\s*([\d.]+)/)
+        || expr.match(/images_up_to_1_5k["']\)\s*\*\s*([\d.]+)/)
+      const unit = exprMatch
+        ? Number(exprMatch[1])
+        : (typeof m?.model_price === 'number' && m.model_price > 0 ? m.model_price : null)
+      if (unit !== null && Number.isFinite(unit)) {
+        out.push({
+          name,
+          fullName: name,
+          serviceType: 'image',
+          factory: /seedream/i.test(lower) ? 'volcengine' : 'qwen',
+          billingType: 'unified',
+          priceUnit: 'image',
+          currency: 'USD',
+          discountRate,
+          price: unit,
+          inputPrice: null,
+          outputPrice: null,
+          pricingConfig: { conversionRate: TOKENSATU_CNY_RATE, displayCurrency: 'CNY' },
+        })
+      }
+      continue
+    }
+
+    if (/^wan3\.0-video/i.test(lower)) {
+      const m480 = expr.match(/480P["']\s*,\s*u\(["']seconds["']\)\s*\*\s*([\d.]+)/)
+      const m720 = expr.match(/720P["']\s*,\s*u\(["']seconds["']\)\s*\*\s*([\d.]+)/)
+      const m1080 = expr.match(/1080P["']\s*,\s*u\(["']seconds["']\)\s*\*\s*([\d.]+)/)
+      const p480 = m480 ? Number(m480[1]) : 0.066176470588
+      const p720 = m720 ? Number(m720[1]) : 0.132352941176
+      const p1080 = m1080 ? Number(m1080[1]) : 0.264705882353
+      out.push({
+        name,
+        fullName: name,
+        serviceType: 'video',
+        factory: 'qwen',
+        billingType: 'specs',
+        priceUnit: 'second',
+        currency: 'USD',
+        discountRate,
+        price: p720,
+        inputPrice: null,
+        outputPrice: null,
+        pricingConfig: {
+          conversionRate: TOKENSATU_CNY_RATE,
+          displayCurrency: 'CNY',
+          defaultResolution: '720P',
+          resolutionPricing: { '480P': p480, '720P': p720, '1080P': p1080 },
+        },
+      })
+      continue
+    }
+
+    if (/wan\d|video/i.test(lower)) continue
+
+    const exprIn = expr.match(/\bp\s*\*\s*([\d.]+)/)
+    const exprOut = expr.match(/\bc\s*\*\s*([\d.]+)/)
+    const inputPrice = exprIn ? Number(exprIn[1]) : (typeof m?.official_input_price === 'number' ? m.official_input_price : null)
+    const outputPrice = exprOut ? Number(exprOut[1]) : (typeof m?.official_output_price === 'number' ? m.official_output_price : null)
+    const cachedInputPrice = typeof m?.official_cache_price === 'number' ? m.official_cache_price : undefined
+    if (inputPrice !== null && outputPrice !== null && Number.isFinite(inputPrice) && Number.isFinite(outputPrice)) {
+      out.push({
+        name,
+        fullName: name,
+        serviceType: 'text',
+        factory: /deepseek/i.test(lower) ? 'deepseek' : /qwen/i.test(lower) ? 'qwen' : 'openai',
+        billingType: 'separated',
+        priceUnit: 'token',
+        currency: 'USD',
+        discountRate,
+        price: null,
+        inputPrice,
+        outputPrice,
+        pricingConfig: {
+          conversionRate: TOKENSATU_CNY_RATE,
+          displayCurrency: 'CNY',
+          ...(cachedInputPrice !== undefined ? { cachedInputPrice } : {}),
+        },
+      })
+    }
+  }
+  return out
+}
+
 async function fetchOriginRecords(origin: string): Promise<FiremuxModelPricing[]> {
+  if (isTokensatuBaseUrl(origin)) {
+    const resp = await fetch(`${origin}/api/pricing`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+    const json = await resp.json() as any
+    return parseTokensatuPricingRecords(json)
+  }
+
   const resp = await fetch(`${origin}/sys/model/page?current=1&size=200`, {
     method: 'GET',
     signal: AbortSignal.timeout(5_000),
@@ -341,9 +506,11 @@ export async function getFiremuxCatalog(baseUrl?: string | null, forceRefresh = 
       map.set(k.toLowerCase(), v)
     }
     let liveOk = false
-    const originsToQuery = origin.endsWith('.cn')
-      ? ['https://api.firemux.com', origin]
-      : [origin]
+    const originsToQuery = isTokensatuBaseUrl(origin)
+      ? [origin]
+      : origin.endsWith('.cn')
+        ? ['https://api.firemux.com', origin]
+        : [origin]
 
     for (const target of originsToQuery) {
       try {
@@ -639,7 +806,7 @@ function normalizeBillingVideoResolution(model: string, resolution?: string | nu
     if (r === '1080p') return '1080P'
     return '720P'
   }
-  if (m.startsWith('doubao-seedance-2-5')) {
+  if (/^(?:doubao-)?seedance-(?:2-5|2-0-\d{6})$/i.test(m) || m.startsWith('doubao-seedance-2-5') || m.startsWith('seedance-2-5')) {
     if (r === '480p') return '480p'
     if (r === '1080p') return '1080p'
     return '720p'

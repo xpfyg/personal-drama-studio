@@ -24,6 +24,7 @@ import { probeClipStream } from './ffmpeg-merge.js'
 import { runFfmpegSignalProbe } from './clip-qa-probe.js'
 import { extractDialogueFromDescription } from './subtitle.js'
 import { getStylingsByCharacterIds } from './character-stylings.js'
+import { estimateDialogueSpeechSeconds, resolveEpisodeVideoCapability } from './video-model-capabilities.js'
 
 const CJK_FONT_STACK = '"PingFang SC", "Hiragino Sans GB", "Heiti SC", "Noto Sans CJK SC", sans-serif'
 
@@ -710,6 +711,252 @@ export async function inspectEpisodeVideos(
       salvageable_by_trim: shotReports.filter(s => s.verdict === 'salvageable_by_trim').length,
       hard_fail_regenerate: shotReports.filter(s => s.verdict === 'hard_fail_regenerate').length,
       missing: shotReports.filter(s => s.verdict === 'missing').length,
+    },
+    contact_sheets: contactSheets,
+    shots: shotReports,
+  }
+}
+
+export interface StoryboardSheetQAReport {
+  episode_id: number
+  drama_id: number
+  video_model: string
+  duration_stats: {
+    min_sec: number
+    max_sec: number
+    unique_durations: number[]
+    uniform_warning: boolean
+  }
+  summary: {
+    total: number
+    ready: number
+    missing: number
+    failed: number
+    with_storyboard_anchor: number
+  }
+  contact_sheets: Array<{ page: number; path: string; url: string; shot_numbers: number[] }>
+  shots: Array<{
+    storyboard_id: number
+    storyboard_number: number
+    duration_sec: number
+    speech_sec: number
+    sub_shot_count: number
+    composed_image_url: string | null
+    composed_image_path: string | null
+    image_signal: ImageSignalCheck
+    has_storyboard_anchor_in_video_prompt: boolean
+    video_prompt_length: number
+    verdict: 'ready_needs_visual_review' | 'missing' | 'fail'
+    issues: string[]
+  }>
+}
+
+/**
+ * 分镜故事板多模态质检与高清对比联排图（供人工与主控 Agent 在生视频前审阅故事板质量）
+ */
+export async function inspectEpisodeStoryboards(
+  episodeId: number,
+  opts: { storyboardIds?: number[]; shotsPerSheet?: number } = {},
+): Promise<StoryboardSheetQAReport> {
+  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, episodeId))
+  if (!ep) throw new Error(`剧集 #${episodeId} 不存在`)
+
+  const videoCap = await resolveEpisodeVideoCapability(episodeId)
+  const allSbs = (await db.select().from(schema.storyboards)
+    .where(eq(schema.storyboards.episodeId, episodeId))
+    .orderBy(schema.storyboards.storyboardNumber))
+    .filter(sb => !sb.deletedAt)
+
+  const targetSbs = opts.storyboardIds?.length
+    ? allSbs.filter(sb => opts.storyboardIds!.includes(sb.id) || opts.storyboardIds!.includes(sb.storyboardNumber))
+    : allSbs
+
+  const allChars = await db.select().from(schema.characters)
+    .where(and(eq(schema.characters.dramaId, ep.dramaId), isNull(schema.characters.deletedAt)))
+  const allScenes = await db.select().from(schema.scenes)
+    .where(and(eq(schema.scenes.dramaId, ep.dramaId), isNull(schema.scenes.deletedAt)))
+  const charById = new Map(allChars.map(c => [c.id, c]))
+  const sceneById = new Map(allScenes.map(s => [s.id, s]))
+
+  const qaDir = path.join(DATA_ROOT, 'static', 'qa')
+  await fsp.mkdir(qaDir, { recursive: true })
+
+  const shotReports: StoryboardSheetQAReport['shots'] = []
+  const renderJobs: Array<{
+    sbNum: number
+    title: string
+    badge: string
+    badgeColor: string
+    subline: string
+    refAbsPaths: Array<{ path: string | null; label: string }>
+    sheetAbsPath: string | null
+  }> = []
+
+  for (const sb of targetSbs) {
+    const absSheet = toAbsMediaPath(sb.composedImage)
+    const imgSig = await checkImageSignals(absSheet)
+    const est = estimateDialogueSpeechSeconds(sb.description)
+    const issues = [...imgSig.issues]
+    const dur = Number(sb.duration || 0)
+    if (dur < videoCap.minDurationSec || dur > videoCap.maxDurationSec) {
+      issues.push(`时长 ${dur}s 超出当前模型区间 (${videoCap.minDurationSec}-${videoCap.maxDurationSec}s)`)
+    }
+    if (est.speechSec > 0 && dur < Math.ceil(est.speechSec + 1.0)) {
+      issues.push(`台词估算 ${est.speechSec}s，当前时长 ${dur}s 偏紧`)
+    }
+    const vp = String(sb.videoPrompt || '').trim()
+    const hasAnchor = /@(?:图片1)?(?:故事板|Storyboard)/i.test(vp)
+
+    const verdict: StoryboardSheetQAReport['shots'][number]['verdict'] =
+      imgSig.verdict === 'missing' ? 'missing' : (imgSig.verdict === 'fail' ? 'fail' : 'ready_needs_visual_review')
+
+    shotReports.push({
+      storyboard_id: sb.id,
+      storyboard_number: sb.storyboardNumber,
+      duration_sec: dur,
+      speech_sec: est.speechSec,
+      sub_shot_count: est.subShotCount,
+      composed_image_url: sb.composedImage || null,
+      composed_image_path: absSheet,
+      image_signal: imgSig,
+      has_storyboard_anchor_in_video_prompt: hasAnchor,
+      video_prompt_length: vp.length,
+      verdict,
+      issues,
+    })
+
+    const charLinks = await db.select().from(schema.storyboardCharacters)
+      .where(eq(schema.storyboardCharacters.storyboardId, sb.id))
+    const stylingsMap = await getStylingsByCharacterIds(charLinks.map(l => l.characterId))
+    const refAbsPaths: Array<{ path: string | null; label: string }> = []
+    if (sb.sceneId) {
+      const sc = sceneById.get(sb.sceneId)
+      if (sc?.imageUrl) refAbsPaths.push({ path: toAbsMediaPath(sc.imageUrl), label: `场景: ${truncateText(sc.location, 14)}` })
+    }
+    for (const link of charLinks) {
+      if (refAbsPaths.length >= 2) break
+      const ch = charById.get(link.characterId)
+      if (!ch) continue
+      const st = link.stylingId ? (stylingsMap.get(ch.id) || []).find(s => s.id === link.stylingId) : null
+      const url = st?.imageUrl || ch.imageUrl
+      if (url) refAbsPaths.push({ path: toAbsMediaPath(url), label: `角色: ${truncateText(ch.name, 14)}` })
+    }
+
+    const badge = verdict === 'missing' ? 'MISSING' : verdict === 'fail' ? 'FAIL' : (hasAnchor ? 'SB+VLM OK' : 'SB READY')
+    const badgeColor = verdict === 'missing' ? '#64748b' : verdict === 'fail' ? '#dc2626' : (hasAnchor ? '#059669' : '#2563eb')
+    renderJobs.push({
+      sbNum: sb.storyboardNumber,
+      title: `分镜 #${String(sb.storyboardNumber).padStart(2, '0')} · ${dur}s · ${est.subShotCount}子镜 · 提示词 ${vp.length}字`,
+      badge,
+      badgeColor,
+      subline: truncateText(vp || sb.description || '', 118),
+      refAbsPaths,
+      sheetAbsPath: absSheet,
+    })
+  }
+
+  const durations = shotReports.map(s => s.duration_sec).filter(d => d > 0)
+  const uniqueDurations = [...new Set(durations)].sort((a, b) => a - b)
+  const durFreq = new Map<number, number>()
+  for (const d of durations) durFreq.set(d, (durFreq.get(d) || 0) + 1)
+  const maxDurFreq = durations.length ? Math.max(...durFreq.values()) : 0
+  const uniformWarning = durations.length >= 4 && maxDurFreq / durations.length >= 0.7
+
+  const shotsPerSheet = Math.max(1, Math.min(6, opts.shotsPerSheet || 4))
+  const totalPages = Math.max(1, Math.ceil(renderJobs.length / shotsPerSheet))
+  const contactSheets: StoryboardSheetQAReport['contact_sheets'] = []
+
+  const padX = 24
+  const gapX = 16
+  const refW = 360
+  const sheetW = 1620
+  const rowBannerH = 52
+  const cellH = 420
+  const rowH = rowBannerH + cellH + 12
+  const pageHeaderH = 68
+  const rowGapY = 18
+  const canvasW = padX * 2 + refW * 2 + sheetW + gapX * 2 // 2420px
+
+  for (let p = 0; p < totalPages; p++) {
+    const pageJobs = renderJobs.slice(p * shotsPerSheet, (p + 1) * shotsPerSheet)
+    if (!pageJobs.length) continue
+    const canvasH = pageHeaderH + rowGapY + pageJobs.length * (rowH + rowGapY)
+    const relUrl = `static/qa/episode_${episodeId}_storyboards_sheet_${p + 1}.jpg`
+    const absPath = path.join(DATA_ROOT, relUrl)
+
+    const composites: sharp.OverlayOptions[] = [
+      {
+        input: makeBannerSvg(
+          canvasW,
+          pageHeaderH,
+          `Episode #${episodeId} 分镜故事板多模态质检图（第 ${p + 1}/${totalPages} 页 · 镜头 #${pageJobs[0].sbNum}~#${pageJobs[pageJobs.length - 1].sbNum}）`,
+          'BOARD QA',
+          '#0284c7',
+          '审片要点：核对右侧多格故事板的角色/场景一致性、是否无文字气泡、景别切镜演进是否清晰，确认无误后再投入视频生成',
+        ),
+        top: 0,
+        left: 0,
+      },
+    ]
+
+    for (let r = 0; r < pageJobs.length; r++) {
+      const job = pageJobs[r]
+      const rowTop = pageHeaderH + rowGapY + r * (rowH + rowGapY)
+      composites.push({
+        input: makeBannerSvg(canvasW - padX * 2, rowBannerH, job.title, job.badge, job.badgeColor, job.subline),
+        top: rowTop,
+        left: padX,
+      })
+
+      for (let i = 0; i < 2; i++) {
+        const ref = job.refAbsPaths[i]
+        const buf = await renderCellBuffer(ref?.path || null, refW, cellH, i === 0 ? '无场景参考图' : '无角色参考图')
+        const overlaid = await sharp(buf)
+          .composite([{ input: makeFrameOverlaySvg(refW, cellH, ref?.label || `参考 ${i + 1}`, true), top: 0, left: 0 }])
+          .jpeg({ quality: 88 })
+          .toBuffer()
+        composites.push({ input: overlaid, top: rowTop + rowBannerH + 4, left: padX + i * (refW + gapX) })
+      }
+
+      const sheetBuf = await renderCellBuffer(job.sheetAbsPath, sheetW, cellH, '尚未生成多格分镜故事板')
+      const sheetOverlaid = await sharp(sheetBuf)
+        .composite([{ input: makeFrameOverlaySvg(sheetW, cellH, `分镜 #${job.sbNum} 多格故事板`, false), top: 0, left: 0 }])
+        .jpeg({ quality: 90 })
+        .toBuffer()
+      composites.push({ input: sheetOverlaid, top: rowTop + rowBannerH + 4, left: padX + 2 * (refW + gapX) })
+    }
+
+    await sharp({
+      create: { width: canvasW, height: canvasH, channels: 3, background: { r: 10, g: 14, b: 23 } },
+    })
+      .composite(composites)
+      .jpeg({ quality: 90 })
+      .toFile(absPath)
+
+    contactSheets.push({
+      page: p + 1,
+      path: absPath,
+      url: relUrl,
+      shot_numbers: pageJobs.map(j => j.sbNum),
+    })
+  }
+
+  return {
+    episode_id: episodeId,
+    drama_id: ep.dramaId,
+    video_model: videoCap.label,
+    duration_stats: {
+      min_sec: durations.length ? Math.min(...durations) : 0,
+      max_sec: durations.length ? Math.max(...durations) : 0,
+      unique_durations: uniqueDurations,
+      uniform_warning: uniformWarning,
+    },
+    summary: {
+      total: shotReports.length,
+      ready: shotReports.filter(s => s.verdict === 'ready_needs_visual_review').length,
+      missing: shotReports.filter(s => s.verdict === 'missing').length,
+      failed: shotReports.filter(s => s.verdict === 'fail').length,
+      with_storyboard_anchor: shotReports.filter(s => s.has_storyboard_anchor_in_video_prompt).length,
     },
     contact_sheets: contactSheets,
     shots: shotReports,

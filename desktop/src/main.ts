@@ -44,16 +44,23 @@ let fatalReported = false
 let backendStartupTail = ''
 
 // userData 显式按模式区分：打包版 / dev 版互不干扰（数据库、上传文件、单实例锁均隔离），
-// 不依赖 package.json 命名（打包后与 dev 同名会导致单实例锁误杀）
-const userDataDir = path.join(
+// 不依赖 package.json 命名（打包后与 dev 同名会导致单实例锁误杀）；若旧目录 HuobaoDrama* 已存在且新目录不存在则自动复用
+const preferredUserDataDir = path.join(
+  app.getPath('appData'),
+  app.isPackaged ? 'TuotuDrama' : 'TuotuDrama-Dev',
+)
+const legacyUserDataDir = path.join(
   app.getPath('appData'),
   app.isPackaged ? 'HuobaoDrama' : 'HuobaoDrama-Dev',
 )
+const userDataDir = !fs.existsSync(preferredUserDataDir) && fs.existsSync(legacyUserDataDir)
+  ? legacyUserDataDir
+  : preferredUserDataDir
 try {
   fs.mkdirSync(userDataDir, { recursive: true })
   app.setPath('userData', userDataDir)
 } catch (error) {
-  dialog.showErrorBox('个人短剧工作台启动失败', `无法准备用户目录：${userDataDir}\n${(error as Error).message}`)
+  dialog.showErrorBox('拓途短剧工作台启动失败', `无法准备用户目录：${userDataDir}\n${(error as Error).message}`)
   app.exit(1)
 }
 
@@ -66,7 +73,7 @@ function failStartup(error: unknown) {
   const message = redactStartupLog(error instanceof Error ? error.message : error)
   startupLog.write(`fatal: ${error instanceof Error ? error.stack : error}`)
   showMainWindow()
-  dialog.showErrorBox('个人短剧工作台启动失败', `${message}\n\n启动日志：${startupLog.file}\n请将此日志发给技术支持，无需删除项目数据。`)
+  dialog.showErrorBox('拓途短剧工作台启动失败', `${message}\n\n启动日志：${startupLog.file}\n请将此日志发给技术支持，无需删除项目数据。`)
   app.quit()
 }
 process.on('uncaughtException', failStartup)
@@ -254,7 +261,7 @@ function createWindow(appDistDir = __dirname) {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
-    title: '个人短剧工作台',
+    title: '拓途短剧工作台',
     show: true,
     backgroundColor: '#f6f7fb',
     webPreferences: {

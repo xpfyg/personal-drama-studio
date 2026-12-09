@@ -14,6 +14,7 @@ import { useI18n } from 'vue-i18n'
 import MigrateOverlay from '~/components/MigrateOverlay.vue'
 import AuthLockOverlay from '~/components/AuthLockOverlay.vue'
 import { useDesktopBridge } from '~/composables/useDesktopBridge'
+import { useAppUpdater } from '~/composables/useAppUpdater'
 import { useMigrateState } from '~/composables/useMigrateState'
 import { useTheme } from '~/composables/useTheme'
 
@@ -24,6 +25,7 @@ const { resolvedTheme } = useTheme()
 useHead(() => ({ title: t('app.title') }))
 
 const bridge = useDesktopBridge()
+const { refreshUpdateState, updateState } = useAppUpdater()
 const { state, begin, update, end } = useMigrateState()
 
 onMounted(() => {
@@ -43,11 +45,12 @@ onMounted(() => {
     update(p)
   })
 
-  // 启动静默检查更新（主进程 20s 后自检一次，这里稍后取结果提示一次）
+  // 启动静默检查更新（主进程 20s 后自检一次，这里稍后同步状态并提示一次）
   setTimeout(async () => {
     try {
-      const s = await bridge.getUpdateState()
-      if (s?.status === 'available') {
+      await refreshUpdateState()
+      const s = updateState.value
+      if (s?.status === 'available' && s.latestVersion) {
         toast.info(t('app.updateAvailable', { version: s.latestVersion }), { duration: 8000 })
       }
     } catch { /* 静默 */ }

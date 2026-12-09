@@ -1,8 +1,8 @@
 {
-  "name": "personal-drama-studio",
+  "name": "tuotu-drama-studio",
   "version": "1.0.0",
   "private": true,
-  "description": "个人短剧工作台 — AI 短剧制作与智能精剪系统",
+  "description": "拓途短剧工作台 — AI 短剧制作与智能精剪系统",
   "scripts": {
     "pds": "tsx backend/src/cli/pds.ts",
     "dev:backend": "cd backend && npm run dev",

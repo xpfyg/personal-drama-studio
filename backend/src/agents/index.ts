@@ -16,7 +16,8 @@ import { extractTools } from './tools/extract-tools.js'
 import { storyboardTools } from './tools/storyboard-tools.js'
 import { imagePromptTools } from './tools/image-prompt-tools.js'
 import { editorTools } from './tools/editor-tools.js'
-import { loadAgentSkills, skillWorkspaces } from './skills.js'
+import { skillTools } from './tools/skill-tools.js'
+import { buildEnabledLibraryCatalogPrompt, loadAgentSkills, skillWorkspaces } from './skills.js'
 import { loadAgentPromptFile, loadBasePromptFile } from './prompts.js'
 import { buildLanguageDirective } from './language.js'
 import { getContentLanguageFromRC } from './context.js'
@@ -228,8 +229,12 @@ function createThinkingOffFetch(providerName: string, baseURL: string): typeof f
           }
           init = { ...init, body: JSON.stringify(body) }
         } else if (Array.isArray(body?.messages)) {
-          // OpenAI 兼容格式
-          Object.assign(body, openaiPatch)
+          // OpenAI 兼容格式；DeepSeek / Qwen 渠道拒绝 reasoning_effort: 'none'，改由 thinking/enable_thinking 关闭思考
+          const modelStr = String(body?.model || '')
+          const patch = /deepseek|qwen/i.test(modelStr) && openaiPatch.reasoning_effort === 'none'
+            ? Object.fromEntries(Object.entries(openaiPatch).filter(([k]) => k !== 'reasoning_effort'))
+            : openaiPatch
+          Object.assign(body, patch)
           init = { ...init, body: JSON.stringify(body) }
         }
       }
@@ -361,18 +366,19 @@ async function getModel(fileModel: string | undefined, modelOverride?: string, t
 }
 
 const AGENT_TOOLS: Record<string, Record<string, any>> = {
-  script_rewriter: scriptTools,
-  extractor: extractTools,
-  storyboard_breaker: storyboardTools,
+  script_rewriter: { ...scriptTools, ...skillTools },
+  extractor: { ...extractTools, ...skillTools },
+  storyboard_breaker: { ...storyboardTools, ...skillTools },
   prompt_generator: {
     ...imagePromptTools,
     readStoryboardContext: storyboardTools.readStoryboardContext,
     updateStoryboard: storyboardTools.updateStoryboard,
+    ...skillTools,
   },
-  video_editor: editorTools,
+  video_editor: { ...editorTools, ...skillTools },
 }
 
-/** instructions 按请求解析：prompt 文件（或默认）+ 技能全文拼接 + 目标语言指令块
+/** instructions 按请求解析：prompt 文件（或默认）+ 技能全文拼接 + 已开启全局扩展技能目录 + 目标语言指令块
  *  prompt/skill 文本随内容语言切换语言变体（<type>.<lang>.md / SKILL.<lang>.md），缺失回退中文版 */
 function buildInstructions(type: string) {
   return async ({ requestContext }: { requestContext?: RequestContext }) => {
@@ -381,9 +387,10 @@ function buildInstructions(type: string) {
     const promptFile = await loadAgentPromptFile(type, lang)
     const baseInstructions = promptFile?.instructions || defaults.instructions
     const skillInstructions = await loadAgentSkills(type, lang)
+    const enabledLibraryCatalog = await buildEnabledLibraryCatalogPrompt(lang)
     const languageDirective = buildLanguageDirective(lang)
     const voiceInstructions = getVoiceReferenceInstructions(type, lang)
-    return [baseInstructions, skillInstructions, voiceInstructions, languageDirective]
+    return [baseInstructions, skillInstructions, enabledLibraryCatalog, voiceInstructions, languageDirective]
       .filter(Boolean)
       .join('\n\n')
   }

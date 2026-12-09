@@ -1,0 +1,313 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { OpenAIVideoAdapter } from '../src/services/adapters/openai-video.js'
+import { OpenAIImageAdapter } from '../src/services/adapters/openai-image.js'
+import { getVideoAdapter } from '../src/services/adapters/registry.js'
+import { isOfficialProvider } from '../src/services/ai.js'
+import { resolveSameOriginAuthHeaders } from '../src/services/video-download.js'
+import { prepareReferenceAudio } from '../src/services/reference-audio.js'
+import {
+  isFiremuxBaseUrl,
+  isTokensatuBaseUrl,
+  calculateFiremuxTextCost,
+  calculateFiremuxImageCost,
+  calculateFiremuxVideoCost,
+} from '../src/services/firemux-pricing.js'
+import {
+  inferDiscoveredModelType,
+  evaluateOpenAIModelProbe,
+} from '../src/routes/aiConfigs.js'
+
+const tokensatuCfg = (model: string) => ({
+  id: 8,
+  provider: 'openai',
+  baseUrl: 'https://tokensatu.cn',
+  apiKey: 'sk-test-tokensatu-1234',
+  model,
+})
+
+test('OpenAIVideoAdapter is registered for openai video configs and builds /v1/videos requests', () => {
+  assert.equal(isOfficialProvider('video', 'openai'), true)
+  const adapter = getVideoAdapter('openai')
+  assert.ok(adapter instanceof OpenAIVideoAdapter)
+
+  // Seedance 2.5 supports up to 30s & 1080p, sends top-level prompt + metadata.content
+  const req25 = adapter.buildGenerateRequest(tokensatuCfg('seedance-2-5-260628'), {
+    id: 1,
+    model: 'seedance-2-5-260628',
+    prompt: '主角推开雨夜木门走进客栈',
+    duration: 28,
+    resolution: '1080p',
+    aspectRatio: '9:16',
+    referenceImageUrls: JSON.stringify(['data:image/jpeg;base64,AAA', 'data:image/jpeg;base64,BBB']),
+    referenceVideoUrls: JSON.stringify(['https://cdn.example.com/clip.mp4']),
+    referenceAudioUrls: JSON.stringify(['data:audio/wav;base64,CCC']),
+    generateAudio: 1,
+  })
+
+  assert.equal(req25.url, 'https://tokensatu.cn/v1/videos')
+  assert.equal(req25.method, 'POST')
+  assert.equal(req25.headers.Authorization, 'Bearer sk-test-tokensatu-1234')
+  assert.equal(req25.body.model, 'seedance-2-5-260628')
+  assert.equal(req25.body.prompt, '主角推开雨夜木门走进客栈')
+  assert.equal(req25.body.duration, 28)
+  assert.equal(req25.body.resolution, '1080p')
+  assert.equal(req25.body.aspect_ratio, '9:16')
+  assert.equal(req25.body.metadata.generate_audio, true)
+  assert.equal(req25.body.metadata.watermark, false)
+  assert.equal(req25.body.metadata.content.length, 5)
+  assert.deepEqual(
+    req25.body.metadata.content.map((item: any) => item.role || item.type),
+    ['text', 'reference_image', 'reference_image', 'reference_video', 'reference_audio'],
+  )
+
+  // Seedance 2.0-fast / mini clamp to 15s & 720p; 2.0-260128 keeps 1080p
+  const reqFast = adapter.buildGenerateRequest(tokensatuCfg('seedance-2-0-fast-260128'), {
+    id: 2,
+    model: 'seedance-2-0-fast-260128',
+    prompt: '快切镜头',
+    duration: 25,
+    resolution: '1080p',
+  })
+  assert.equal(reqFast.body.duration, 15)
+  assert.equal(reqFast.body.resolution, '720p')
+
+  const reqStd = adapter.buildGenerateRequest(tokensatuCfg('seedance-2-0-260128'), {
+    id: 3,
+    model: 'seedance-2-0-260128',
+    prompt: '高清镜头',
+    duration: 25,
+    resolution: '1080p',
+    firstFrameUrl: 'data:image/png;base64,FIRST',
+    lastFrameUrl: 'data:image/png;base64,LAST',
+  })
+  assert.equal(reqStd.body.duration, 15)
+  assert.equal(reqStd.body.resolution, '1080p')
+  assert.deepEqual(
+    reqStd.body.metadata.content.map((item: any) => item.role || item.type),
+    ['text', 'first_frame', 'last_frame'],
+  )
+})
+
+test('OpenAIVideoAdapter resolves /v1/videos/{taskId}/content when completed without video_url', () => {
+  const adapter = new OpenAIVideoAdapter()
+  const cfg = tokensatuCfg('seedance-2-5-260628')
+
+  const submitted = adapter.parseGenerateResponse({
+    id: 'task_abc123',
+    object: 'video',
+    model: 'seedance-2-5-260628',
+    status: 'queued',
+    progress: 0,
+  })
+  assert.deepEqual(submitted, { isAsync: true, taskId: 'task_abc123' })
+
+  const pollReq = adapter.buildPollRequest(cfg, 'task_abc123')
+  assert.equal(pollReq.url, 'https://tokensatu.cn/v1/videos/task_abc123')
+  assert.equal(pollReq.method, 'GET')
+
+  const inProgress = adapter.parsePollResponse({ id: 'task_abc123', status: 'in_progress', progress: 50 }, cfg, 'task_abc123')
+  assert.equal(inProgress.status, 'processing')
+
+  const completed = adapter.parsePollResponse({ id: 'task_abc123', status: 'completed', progress: 100 }, cfg, 'task_abc123')
+  assert.equal(completed.status, 'completed')
+  assert.equal(completed.videoUrl, 'https://tokensatu.cn/v1/videos/task_abc123/content')
+
+  const failed = adapter.parsePollResponse({ id: 'task_abc123', status: 'failed', error: { code: 'Safety', message: 'blocked' } }, cfg, 'task_abc123')
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.error, '[Safety] blocked')
+})
+
+test('OpenAIImageAdapter routes Seedream models to JSON /v1/images/generations with body.image', () => {
+  const adapter = new OpenAIImageAdapter()
+  const cfg = tokensatuCfg('seedream-5-0-pro-260628')
+
+  const singleRef = adapter.buildGenerateRequest(cfg, {
+    id: 1,
+    model: 'seedream-5-0-pro-260628',
+    prompt: '角色转身特写',
+    size: '512x512',
+    referenceImages: JSON.stringify(['data:image/jpeg;base64,ONE']),
+  })
+  assert.equal(singleRef.url, 'https://tokensatu.cn/v1/images/generations')
+  assert.equal(singleRef.headers['Content-Type'], 'application/json')
+  assert.equal(singleRef.body.image, 'data:image/jpeg;base64,ONE')
+  assert.equal(singleRef.body.watermark, false)
+  assert.equal(singleRef.body.response_format, undefined)
+  const [w, h] = String(singleRef.body.size).split('x').map(Number)
+  assert.ok(w * h >= 921600, `expected Seedream pixel floor >= 921600, got ${singleRef.body.size}`)
+
+  const multiRef = adapter.buildGenerateRequest(cfg, {
+    id: 2,
+    model: 'seedream-5-0-flash-260915',
+    prompt: '双人合照',
+    size: '1080x1920',
+    referenceImages: JSON.stringify(['data:image/jpeg;base64,ONE', 'data:image/jpeg;base64,TWO']),
+  })
+  assert.deepEqual(multiRef.body.image, ['data:image/jpeg;base64,ONE', 'data:image/jpeg;base64,TWO'])
+  assert.equal(multiRef.body.size, '1080x1920')
+
+  // Regression guard: gpt-image-* with reference images still uses multipart /v1/images/edits
+  const gptEdit = adapter.buildGenerateRequest(cfg, {
+    id: 3,
+    model: 'gpt-image-2.5-flare',
+    prompt: 'edit',
+    size: '1024x1024',
+    referenceImages: JSON.stringify(['data:image/png;base64,iVBORw0KGgo=']),
+  })
+  assert.equal(gptEdit.url, 'https://tokensatu.cn/v1/images/edits')
+  assert.ok(gptEdit.body instanceof FormData)
+})
+
+test('resolveSameOriginAuthHeaders attaches Bearer only for same-origin gateway downloads', () => {
+  const sameOrigin = resolveSameOriginAuthHeaders(
+    'https://tokensatu.cn/v1/videos/task_123/content',
+    'https://tokensatu.cn',
+    'sk-secret-key',
+  )
+  assert.deepEqual(sameOrigin, { Authorization: 'Bearer sk-secret-key' })
+
+  const externalTos = resolveSameOriginAuthHeaders(
+    'https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/video.mp4?X-Tos-Signature=abc',
+    'https://tokensatu.cn',
+    'sk-secret-key',
+  )
+  assert.equal(externalTos, undefined)
+})
+
+test('TokenSatu relay recognition and RMB pricing calculations work for text, image, and video', async () => {
+  assert.equal(isTokensatuBaseUrl('https://tokensatu.cn'), true)
+  assert.equal(isTokensatuBaseUrl('https://api.firemux.com'), false)
+  assert.equal(isFiremuxBaseUrl('https://tokensatu.cn'), true)
+
+  const textCost = await calculateFiremuxTextCost({
+    baseUrl: 'https://tokensatu.cn',
+    model: 'qwen4-max',
+    inputTokens: 100_000,
+    outputTokens: 10_000,
+  })
+  assert.ok(textCost && textCost.cost_cny > 0)
+  assert.equal(textCost.exchange_rate, 6.8)
+
+  const imageCost = await calculateFiremuxImageCost({
+    baseUrl: 'https://tokensatu.cn',
+    model: 'seedream-5-0-pro-260628',
+    count: 1,
+  })
+  assert.ok(imageCost && imageCost.cost_cny > 0.2 && imageCost.cost_cny < 0.35)
+
+  const videoCost = await calculateFiremuxVideoCost({
+    baseUrl: 'https://tokensatu.cn',
+    model: 'seedance-2-5-260628',
+    duration: 5,
+    resolution: '720p',
+    aspectRatio: '16:9',
+  })
+  assert.ok(videoCost && videoCost.billing_mode === 'video_token' && videoCost.cost_cny > 0)
+})
+
+test('OpenAIVideoAdapter routes Wan 3.0 to omni-reference metadata.input.media without body.images', () => {
+  const adapter = new OpenAIVideoAdapter()
+  const cfg = tokensatuCfg('wan3.0-video-prime')
+
+  const req = adapter.buildGenerateRequest(cfg, {
+    id: 10,
+    model: 'wan3.0-video-prime',
+    prompt: '@图片1场景中，@图片2主角用主角（音色参考音频1）说话',
+    referenceMode: 'reference',
+    referenceImageUrls: JSON.stringify([
+      'data:image/jpeg;base64,SCENE',
+      'data:image/jpeg;base64,CHAR1',
+      'data:image/jpeg;base64,CHAR2',
+    ]),
+    referenceVideoUrls: JSON.stringify(['https://cdn.example.com/ref.mp4']),
+    referenceAudioUrls: JSON.stringify(['https://cdn.example.com/voice.wav']),
+    imageUrl: 'data:image/jpeg;base64,EXTRA',
+    duration: 8,
+    resolution: '1080p',
+    aspectRatio: '9:16',
+    generateAudio: 1,
+  })
+
+  assert.equal(req.url, 'https://tokensatu.cn/v1/videos')
+  assert.equal(req.body.model, 'wan3.0-video-prime')
+  assert.equal(req.body.images, undefined, 'must not send top-level images so alibaba plugin never falls back to first/last frame')
+  assert.equal(req.body.prompt, '图1场景中，图2主角用主角（音频1）说话')
+  assert.equal(req.body.resolution, '1080P')
+  assert.equal(req.body.duration, 8)
+  assert.equal(req.body.aspect_ratio, '9:16')
+  assert.equal(req.body.metadata.input.prompt, '图1场景中，图2主角用主角（音频1）说话')
+  assert.deepEqual(req.body.metadata.input.media, [
+    { type: 'reference_image', url: 'data:image/jpeg;base64,SCENE' },
+    { type: 'reference_image', url: 'data:image/jpeg;base64,CHAR1' },
+    { type: 'reference_image', url: 'data:image/jpeg;base64,CHAR2' },
+    { type: 'reference_image', url: 'data:image/jpeg;base64,EXTRA' },
+    { type: 'reference_video', url: 'https://cdn.example.com/ref.mp4' },
+    { type: 'reference_audio', url: 'https://cdn.example.com/voice.wav' },
+  ])
+  assert.deepEqual(req.body.metadata.parameters, {
+    resolution: '1080P',
+    ratio: '9:16',
+    duration: 8,
+    audio: true,
+    prompt_extend: true,
+    watermark: false,
+  })
+
+  // Supports up to 10 reference images for Wan 3.0
+  const tenImages = Array.from({ length: 10 }, (_, i) => `https://cdn.example.com/img${i + 1}.jpg`)
+  const req10 = adapter.buildGenerateRequest(cfg, {
+    id: 11,
+    model: 'wan3.0-video',
+    prompt: '群像镜头',
+    referenceImageUrls: JSON.stringify(tenImages),
+  })
+  assert.equal(req10.body.metadata.input.media.length, 10)
+  assert.ok(req10.body.metadata.input.media.every((m: any) => m.type === 'reference_image'))
+})
+
+test('Wan 3.0 under openai provider requires public/relay audio instead of inline data URL', async () => {
+  const prevPublic = process.env.PUBLIC_BASE_URL
+  delete process.env.PUBLIC_BASE_URL
+  try {
+    await assert.rejects(
+      () => prepareReferenceAudio(['static/uploads/nonexistent.wav'], 'openai', 'wan3.0-video'),
+      /需要公网音色地址/,
+    )
+    // Seedance under openai still allows inline audio (fails on missing file, not public URL requirement)
+    await assert.rejects(
+      () => prepareReferenceAudio(['static/uploads/nonexistent.wav'], 'openai', 'seedance-2-5-260628'),
+      /角色音色文件不存在/,
+    )
+  } finally {
+    if (prevPublic !== undefined) process.env.PUBLIC_BASE_URL = prevPublic
+  }
+})
+
+test('inferDiscoveredModelType and evaluateOpenAIModelProbe classify models and detect unavailable channels', () => {
+  assert.equal(inferDiscoveredModelType('happywan-prime', { tags: '视频生成' }), 'video')
+  assert.equal(inferDiscoveredModelType('happywan-prime'), 'video')
+  assert.equal(inferDiscoveredModelType('seedance-2-5-260628', { billing_usage_schema: { resolution: {}, video_input: {} } }), 'video')
+  assert.equal(inferDiscoveredModelType('seedream-5-0-pro-260628', { billing_usage_schema: { images_above_1_5k: {} } }), 'image')
+  assert.equal(inferDiscoveredModelType('qwen-image-3.0', { supported_endpoint_types: ['image-generation', 'openai'] }), 'image')
+  assert.equal(inferDiscoveredModelType('deepseek-v4-pro'), 'text')
+
+  const ok400 = evaluateOpenAIModelProbe(400, '{"error":{"message":"prompt is required"}}', false)
+  assert.equal(ok400.available, true)
+
+  const noChannel503 = evaluateOpenAIModelProbe(
+    503,
+    '{"error":{"code":"model_not_found","message":"No available channel for model happywan-prime under group default"}}',
+    false,
+  )
+  assert.equal(noChannel503.available, false)
+  assert.equal(noChannel503.code, 'ChannelUnavailable')
+
+  const arrears400 = evaluateOpenAIModelProbe(
+    400,
+    '{"error":{"code":"Arrearage","message":"Access denied, overdue-payment"}}',
+    false,
+  )
+  assert.equal(arrears400.available, false)
+  assert.equal(arrears400.code, 'UpstreamUnavailable')
+})

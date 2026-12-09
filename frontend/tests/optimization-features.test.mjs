@@ -63,3 +63,18 @@ test('character styling cards integrate across asset modal, storyboard shot sele
     assert.ok(parsed?.episode?.styling?.anchorReady, `${lang}.json should define episode.styling.anchorReady`)
   }
 })
+
+test('Tuotu Office relay has a dedicated brand panel separated from custom AI configs and grouped in ModelSelect', () => {
+  const settings = read('../app/pages/settings.vue')
+  const modelSelect = read('../app/components/ModelSelect.vue')
+  const episode = read('../app/views/drama/episode.vue')
+
+  assert.match(settings, /tuotu-brand-panel/)
+  assert.match(settings, /拓途办公/)
+  assert.match(settings, /customCfgs = computed\(\(\) => cfgs\.value\.filter\(c => !isTokensatuConfig\(c\)\)\)/)
+  assert.match(settings, /customByType\(st\.type\)/)
+  assert.match(modelSelect, /hasTuotuOptions/)
+  assert.match(modelSelect, /拓途办公 · 企业首选/)
+  assert.match(modelSelect, /自定义 \/ 第三方直连/)
+  assert.match(episode, /isTuotu:\s*tuotu/)
+})

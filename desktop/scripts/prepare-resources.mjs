@@ -10,7 +10,11 @@ import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { createRequire } from 'module'
+import { createGunzip } from 'node:zlib'
+import { pipeline } from 'node:stream/promises'
+import { Readable } from 'node:stream'
 import { prepareMacMedia } from './prepare-mac-media.mjs'
+import { assertWindowsX64 } from './validate-windows-package.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DESKTOP = path.resolve(__dirname, '..')
@@ -55,16 +59,59 @@ if (process.platform === 'darwin') await prepareMacMedia(DESKTOP, RES)
 const binWin = path.join(RES, 'bin-win-x64')
 fs.mkdirSync(binWin, { recursive: true })
 
-// 3b. Windows 二进制（打 win 包用；不打 win 包时缺失不报错，仅提示）
+// 3b. Windows 二进制（原生 Windows CI 或 PREPARE_WIN_MEDIA=1 时自动准备；非 win 宿主且未要求时缺失仅警告）
 const winBinDir = path.join(DESKTOP, 'build', 'win-bin')
-const ffmpegWin = path.join(winBinDir, 'ffmpeg.exe')
-const ffprobeWinSrc = path.join(path.dirname(req.resolve('ffprobe-static/package.json')), 'bin', 'win32', 'x64', 'ffprobe.exe')
-if (!fs.existsSync(ffmpegWin)) {
-  console.warn('提示: 缺少 build/win-bin/ffmpeg.exe，Windows 包将无法内置 ffmpeg。' +
-    '获取: https://github.com/eugeneware/ffmpeg-static/releases/download/b6.0/ffmpeg-win32-x64')
+const ffmpegWinCache = path.join(winBinDir, 'ffmpeg.exe')
+const ffprobeWinCache = path.join(winBinDir, 'ffprobe.exe')
+const needWinMedia = process.platform === 'win32' || process.env.PREPARE_WIN_MEDIA === '1'
+const ffmpegReleaseTag = req('ffmpeg-static/package.json')['ffmpeg-static']['binary-release-tag']
+
+async function downloadWinMediaBinary(toolName, destPath) {
+  fs.mkdirSync(path.dirname(destPath), { recursive: true })
+  const tempPath = `${destPath}.part`
+  const url = `https://github.com/eugeneware/ffmpeg-static/releases/download/${ffmpegReleaseTag}/${toolName}-win32-x64.gz`
+  console.log(`[media] downloading ${toolName}.exe for win32-x64 (${ffmpegReleaseTag})`)
+  try {
+    const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(300_000) })
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} downloading ${url}`)
+    await pipeline(Readable.fromWeb(res.body), createGunzip(), fs.createWriteStream(tempPath))
+    assertWindowsX64(tempPath)
+    fs.renameSync(tempPath, destPath)
+  } finally {
+    fs.rmSync(tempPath, { force: true })
+  }
 }
-if (fs.existsSync(ffmpegWin) && fs.existsSync(ffprobeWinSrc)) {
-  fs.copyFileSync(ffmpegWin, path.join(binWin, 'ffmpeg.exe'))
+
+let ffmpegWinSrc = fs.existsSync(ffmpegWinCache) ? ffmpegWinCache : ''
+if (!ffmpegWinSrc && process.platform === 'win32') {
+  try {
+    const nativeFfmpeg = req('ffmpeg-static')
+    if (nativeFfmpeg && fs.existsSync(nativeFfmpeg)) ffmpegWinSrc = nativeFfmpeg
+  } catch { /* ignore */ }
+}
+if (!ffmpegWinSrc && needWinMedia) {
+  await downloadWinMediaBinary('ffmpeg', ffmpegWinCache)
+  ffmpegWinSrc = ffmpegWinCache
+}
+
+let ffprobeWinSrc = path.join(path.dirname(req.resolve('ffprobe-static/package.json')), 'bin', 'win32', 'x64', 'ffprobe.exe')
+if (!fs.existsSync(ffprobeWinSrc)) {
+  if (fs.existsSync(ffprobeWinCache)) {
+    ffprobeWinSrc = ffprobeWinCache
+  } else if (needWinMedia) {
+    await downloadWinMediaBinary('ffprobe', ffprobeWinCache)
+    ffprobeWinSrc = ffprobeWinCache
+  }
+}
+
+if (!ffmpegWinSrc) {
+  console.warn('提示: 缺少 build/win-bin/ffmpeg.exe，Windows 包将无法内置 ffmpeg。' +
+    `可设置 PREPARE_WIN_MEDIA=1 自动下载或手动获取: https://github.com/eugeneware/ffmpeg-static/releases/download/${ffmpegReleaseTag}/ffmpeg-win32-x64.gz`)
+}
+if (ffmpegWinSrc && fs.existsSync(ffmpegWinSrc) && fs.existsSync(ffprobeWinSrc)) {
+  assertWindowsX64(ffmpegWinSrc)
+  assertWindowsX64(ffprobeWinSrc)
+  fs.copyFileSync(ffmpegWinSrc, path.join(binWin, 'ffmpeg.exe'))
   fs.copyFileSync(ffprobeWinSrc, path.join(binWin, 'ffprobe.exe'))
   console.log('resources/bin-win-x64 ✓')
 }

@@ -11,7 +11,7 @@
           <span class="jy-divider" />
           <div class="jy-brand">
             <Scissors :size="14" class="jy-accent" />
-            <strong>{{ isZh ? '个人短剧在线剪辑台' : 'Personal Drama NLE' }}</strong>
+            <strong>{{ isZh ? '拓途短剧在线剪辑台' : 'Tuotu Drama NLE' }}</strong>
             <span v-if="dirty" class="jy-dirty-dot" :title="isZh ? '有未保存的更改' : 'Unsaved changes'" />
           </div>
           <div class="jy-history-btns">

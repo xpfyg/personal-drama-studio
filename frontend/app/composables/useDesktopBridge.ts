@@ -9,6 +9,7 @@ export interface UpdateState {
   latestVersion?: string
   notes?: string
   error?: string
+  releaseUrl?: string
   downloadProgress?: number
   downloadedFile?: string
 }

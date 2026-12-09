@@ -21,9 +21,9 @@ function makeResources(root: string): string {
 }
 
 test('ASCII detection only accepts paths safe for native runtime loading', () => {
-  assert.equal(isAsciiPath('C:\\Program Files\\HuobaoDrama'), true)
-  assert.equal(isAsciiPath('C:\\用户\\HuobaoDrama'), false)
-  assert.equal(isAsciiPath('D:\\应用\\HuobaoDrama'), false)
+  assert.equal(isAsciiPath('C:\\Program Files\\TuotuDrama'), true)
+  assert.equal(isAsciiPath('C:\\用户\\TuotuDrama'), false)
+  assert.equal(isAsciiPath('D:\\应用\\TuotuDrama'), false)
   assert.equal(isAsciiPath(''), false)
 })
 
@@ -65,21 +65,21 @@ test('a Chinese user profile falls back to PUBLIC or per-identity ProgramData AS
     const staged = await resolveRuntimeResources(resources, {
       platform: 'win32',
       version: '1.0.0',
-      userDataDir: path.join(root, '中文用户', 'HuobaoDrama'),
+      userDataDir: path.join(root, '中文用户', 'TuotuDrama'),
       publicDir,
       programDataDir: programData,
     })
     assert.equal(isAsciiPath(staged), true)
-    assert.ok(staged.startsWith(path.join(publicDir, 'HuobaoDrama-runtime-')))
+    assert.ok(staged.startsWith(path.join(publicDir, 'TuotuDrama-runtime-')))
 
     const stagedProgramData = await resolveRuntimeResources(resources, {
       platform: 'win32',
       version: '1.0.0',
-      userDataDir: path.join(root, '中文用户', 'HuobaoDrama'),
+      userDataDir: path.join(root, '中文用户', 'TuotuDrama'),
       programDataDir: programData,
     })
     assert.equal(isAsciiPath(stagedProgramData), true)
-    assert.ok(stagedProgramData.startsWith(path.join(programData, 'HuobaoDrama-runtime-')))
+    assert.ok(stagedProgramData.startsWith(path.join(programData, 'TuotuDrama-runtime-')))
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

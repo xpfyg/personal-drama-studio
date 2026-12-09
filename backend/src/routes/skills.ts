@@ -4,7 +4,15 @@
  */
 import { Hono } from 'hono'
 import { success, badRequest } from '../utils/response.js'
-import { refreshSkillWorkspaces, skillsManagerWorkspace } from '../agents/skills.js'
+import {
+  isSkillEnabled,
+  parseSkillRichMeta,
+  readSkillReferenceFile,
+  refreshSkillWorkspaces,
+  setSkillEnabled,
+  skillsManagerWorkspace,
+} from '../agents/skills.js'
+import { importSkillZipFromBuffer, importSkillZipFromFile } from '../services/skill-importer.js'
 
 const app = new Hono()
 const fsm = () => skillsManagerWorkspace.filesystem!
@@ -55,10 +63,12 @@ function parseYamlScalar(raw: string): string {
   return s.replace(/^["']|["']$/g, '')
 }
 
-// GET /skills?lang= — List all skills (经 workspace.skills 原生发现)
+// GET /skills?lang=&only_enabled=&scope= — List all skills (经 workspace.skills 原生发现 + 开关状态/触发词/参考子文档富元数据)
 // lang 非 zh 且变体存在时，名称/描述取自语言变体 frontmatter（缺失则回退基础版）
 app.get('/', async (c) => {
   const lang = normalizeLang(c.req.query('lang'))
+  const onlyEnabled = c.req.query('only_enabled') === '1' || c.req.query('only_enabled') === 'true'
+  const scopeFilter = c.req.query('scope')
   const metas = await skillsManagerWorkspace.skills?.list() || []
   const out = []
   for (const meta of metas) {
@@ -81,9 +91,83 @@ app.get('/', async (c) => {
       else if (parsedName && !metaTitle) name = parsedName
       if (parsedDesc) description = parsedDesc
     }
-    out.push({ id, name, description })
+    const rich = parseSkillRichMeta(id, name, description, lang)
+    if (onlyEnabled && !rich.enabled) continue
+    if ((scopeFilter === 'library' || scopeFilter === 'agent') && rich.scope !== scopeFilter) continue
+    out.push(rich)
   }
   return success(c, out)
+})
+
+// ===== 固定具名路由必须注册在 /* 通配路由之前 =====
+
+// GET /skills/reference?id=<skillId>&path=<refRelPath> — 读取技能目录内参考文档（供设置页预览与 CLI 查阅）
+app.get('/reference', async (c) => {
+  const rawId = String(c.req.query('id') || '')
+  const refPath = String(c.req.query('path') || '')
+  const id = parseSkillId(rawId)
+  if (!id) return badRequest(c, 'Skill ID 无效')
+  if (!refPath.trim()) return badRequest(c, '缺少参考文档路径 path')
+  try {
+    const res = readSkillReferenceFile(id, refPath, { allowDisabled: true })
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '读取参考文档失败')
+  }
+})
+
+// POST / PATCH /skills/toggle — 切换任意技能的开启/关闭状态
+async function handleToggleSkill(c: any) {
+  const body = await c.req.json().catch(() => ({}))
+  const id = parseSkillId(String(body?.id || ''))
+  if (!id) return badRequest(c, 'Skill ID 无效')
+  if (typeof body?.enabled !== 'boolean') return badRequest(c, 'enabled 必须为布尔值')
+  if (!await fsm().exists(skillFile(id))) return badRequest(c, '技能不存在')
+
+  const enabled = setSkillEnabled(id, body.enabled)
+  await refreshSkillWorkspaces()
+  return success(c, { id, enabled })
+}
+app.post('/toggle', handleToggleSkill)
+app.patch('/toggle', handleToggleSkill)
+
+// POST /skills/import-zip — 支持 multipart/form-data 上传 .zip 或 JSON 指定本地绝对路径导入到 skills/library/<slug>
+app.post('/import-zip', async (c) => {
+  const ct = String(c.req.header('content-type') || '').toLowerCase()
+  try {
+    if (ct.includes('multipart/form-data')) {
+      const form = await c.req.parseBody()
+      const file = form.file
+      if (!file || typeof file === 'string' || typeof (file as any).arrayBuffer !== 'function') {
+        return badRequest(c, '请上传有效的 .zip 技能包文件（字段名 file）')
+      }
+      const f = file as File
+      if (f.name && !f.name.toLowerCase().endsWith('.zip')) {
+        return badRequest(c, '仅支持导入 .zip 格式的技能压缩包')
+      }
+      const buf = Buffer.from(await f.arrayBuffer())
+      if (!buf.length) return badRequest(c, '上传的 .zip 文件为空')
+      const enabled = form.enabled === 'false' || form.enabled === '0' ? false : true
+      const overwrite = form.overwrite === 'false' || form.overwrite === '0' ? false : true
+      const result = await importSkillZipFromBuffer(buf, {
+        fileName: f.name || 'skill.zip',
+        enabled,
+        overwrite,
+      })
+      return success(c, result)
+    }
+
+    const body = await c.req.json().catch(() => ({}))
+    const filePath = String(body?.file_path || '').trim()
+    if (!filePath) return badRequest(c, '请提供 file_path 或通过 multipart/form-data 上传 .zip 文件')
+    const result = await importSkillZipFromFile(filePath, {
+      enabled: body?.enabled !== false,
+      overwrite: body?.overwrite !== false,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '导入 Skill 压缩包失败')
+  }
 })
 
 // GET /skills/:id?lang= — Get skill content (raw, 含 frontmatter 供编辑)
@@ -95,7 +179,7 @@ app.get('/*', async (c) => {
   if (!await fsm().exists(skillFile(id))) return badRequest(c, '技能不存在')
   const variantExists = lang !== 'zh' && await fsm().exists(skillFile(id, lang))
   const content = await fsm().readFile(skillFile(id, variantExists ? lang : undefined), { encoding: 'utf-8' })
-  return success(c, { id, lang, content, is_default: lang !== 'zh' && !variantExists })
+  return success(c, { id, lang, content, enabled: isSkillEnabled(id), is_default: lang !== 'zh' && !variantExists })
 })
 
 // PUT /skills/:id?lang= — Update skill content（lang 非 zh 写语言变体；基础版变更需刷新并校验，防改坏 frontmatter 导致技能隐身）
@@ -201,6 +285,7 @@ app.delete('/*', async (c) => {
   } else {
     await fsm().rmdir(`skills/${id}`, { recursive: true })
   }
+  setSkillEnabled(id, true)
   await refreshSkillWorkspaces()
   return success(c)
 })

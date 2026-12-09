@@ -211,7 +211,7 @@ async function tryVisualContactSheetQa(
     const model = cfg.model || ''
     const isVisionCapable =
       provider === 'gemini' ||
-      /gpt-4o|gpt-4\.1|vision|vl|gemini|claude-3|claude-sonnet|claude-4/i.test(model)
+      /gpt-4o|gpt-4\.1|vision|vl|gemini|claude-3|claude-sonnet|claude-4|qwen(?:3\.[5-9]|4)|omni/i.test(model)
     if (!isVisionCapable) return null
 
     const tempDir = path.join(STORAGE_ROOT, 'temp')

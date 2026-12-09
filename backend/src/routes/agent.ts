@@ -4,7 +4,7 @@
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { validAgentTypes } from '../agents/index.js'
-import { buildAgentRequestContext } from '../agents/context.js'
+import { buildAgentRequestContext, getInvokedSkillsFromRC } from '../agents/context.js'
 import { loadBasePromptFile } from '../agents/prompts.js'
 import { mastra } from '../mastra/index.js'
 import { getConfigById, getTextConfig } from '../services/ai.js'
@@ -103,6 +103,9 @@ export function describeAgentToolStep(toolName: string | null): string {
       return 'saving_timeline'
     case 'render_episode_timeline':
       return 'rendering_final_cut'
+    case 'activate_enabled_skill':
+    case 'read_skill_reference':
+      return 'activating_skill'
     default:
       return toolName || 'working'
   }
@@ -132,6 +135,8 @@ app.post('/:type/stream', async (c) => {
     dramaId: drama_id,
     modelOverride: body.model || undefined,
     textConfigId: body.config_id || undefined,
+    videoModel: body.video_model || undefined,
+    videoConfigId: body.video_config_id ? Number(body.video_config_id) : undefined,
   })
 
   logTaskStart('AgentStream', agentType, {
@@ -191,6 +196,7 @@ app.post('/:type/stream', async (c) => {
               toolName,
               step: describeAgentToolStep(toolName),
               shotCount: Array.isArray(args?.storyboards) ? args.storyboards.length : undefined,
+              skillId: typeof args?.skill_id === 'string' ? args.skill_id : undefined,
             }),
           })
         } else if (chunkType === 'tool-result') {
@@ -226,10 +232,12 @@ app.post('/:type/stream', async (c) => {
         : { inputTokens: stepInputTokens, outputTokens: stepOutputTokens, cachedInputTokens: stepCachedTokens }
       const cost = await computeAgentFiremuxCost(agentType, body.model || undefined, body.config_id || undefined, effectiveUsage)
 
+      const invokedSkills = getInvokedSkillsFromRC(requestContext)
       const elapsed = ((performance.now() - startTime) / 1000).toFixed(1)
       logTaskSuccess('AgentStream', agentType, {
         elapsedSeconds: elapsed,
         tools: collectedCalls.map(tc => tc.toolName),
+        ...(invokedSkills.length ? { invokedSkills } : {}),
         ...(cost ? { costUsd: cost.cost_usd, costCny: cost.cost_cny, tokens: cost.usage?.total_tokens } : {}),
       })
 
@@ -240,6 +248,7 @@ app.post('/:type/stream', async (c) => {
           text: fullText,
           toolCalls: collectedCalls,
           toolResults: collectedResults,
+          invokedSkills,
           elapsedSeconds: elapsed,
           ...(cost ? { cost } : {}),
         }),
@@ -291,6 +300,8 @@ app.post('/:type/chat', async (c) => {
     dramaId: drama_id,
     modelOverride: body.model || undefined,
     textConfigId: body.config_id || undefined,
+    videoModel: body.video_model || undefined,
+    videoConfigId: body.video_config_id ? Number(body.video_config_id) : undefined,
   })
 
   const startTime = performance.now()
@@ -328,11 +339,13 @@ app.post('/:type/chat', async (c) => {
     })
     logTaskPayload('Agent', `${agentType} tool-results`, normalizedToolResults)
 
+    const invokedSkills = getInvokedSkillsFromRC(requestContext)
     return success(c, {
       type: 'done',
       text: result.text || '',
       toolCalls: normalizedToolCalls,
       toolResults: normalizedToolResults,
+      invokedSkills,
       ...(cost ? { cost } : {}),
     })
   } catch (err: any) {

@@ -517,6 +517,13 @@
                         tabindex="-1"
                       />
                       <img
+                        v-else-if="getStoryboardSheetUrl(task.storyboard)"
+                        :src="thumbOf(assetImageSrc({ imageUrl: getStoryboardSheetUrl(task.storyboard) }))"
+                        class="shot-rail-fallback-img"
+                        loading="lazy"
+                        alt=""
+                      />
+                      <img
                         v-else-if="getStoryboardScene(task.storyboard)?.image_url || getStoryboardScene(task.storyboard)?.imageUrl"
                         :src="thumbOf(assetImageSrc(getStoryboardScene(task.storyboard)))"
                         class="shot-rail-fallback-img"
@@ -524,11 +531,14 @@
                         alt=""
                       />
                       <div v-else class="shot-rail-empty">
-                        <Loader2 v-if="videoTaskState(task.storyboard) === 'pending'" :size="12" class="animate-spin" />
+                        <Loader2 v-if="videoTaskState(task.storyboard) === 'pending' || isPendingStoryboardSheet(task.storyboard.id)" :size="12" class="animate-spin" />
                         <Film v-else :size="12" :stroke-width="1.5" />
                       </div>
                       <span v-if="hasVid(task.storyboard)" class="shot-rail-play-badge" aria-hidden="true">
                         <Play :size="7" />
+                      </span>
+                      <span v-else-if="getStoryboardSheetUrl(task.storyboard)" class="shot-rail-sb-badge">
+                        {{ locale.startsWith('zh') ? '故事板' : 'SB' }}
                       </span>
                     </div>
 
@@ -597,6 +607,29 @@
                       ~{{ batchDockEstimate.label }}
                     </span>
                   </div>
+                  <button
+                    type="button"
+                    class="btn shot-batch-sb-btn"
+                    :disabled="!sbs.length || storyboardBatchRunning"
+                    :title="locale.startsWith('zh') ? '先批量生成多格分镜故事板，成图后自动由视觉模型看图重写高密度视频提示词' : 'Generate multi-panel storyboard sheets and auto-rewrite video prompts via vision model'"
+                    @click="batchStoryboardSheets"
+                  >
+                    <Loader2 v-if="storyboardBatchRunning || pendingStoryboardIds.length || rewritingStoryboardIds.length" :size="12" class="animate-spin" />
+                    <Sparkles v-else :size="12" />
+                    <span>
+                      <template v-if="pendingStoryboardIds.length || rewritingStoryboardIds.length">
+                        {{ locale.startsWith('zh')
+                          ? `故事板处理中 (${pendingStoryboardIds.length}绘/${rewritingStoryboardIds.length}写词)`
+                          : `Boards (${pendingStoryboardIds.length} draw / ${rewritingStoryboardIds.length} VLM)` }}
+                      </template>
+                      <template v-else-if="selectedVideoSbIds.length">
+                        {{ locale.startsWith('zh') ? `批量故事板+精写词 (${selectedVideoSbIds.length} 镜)` : `Storyboards + VLM (${selectedVideoSbIds.length})` }}
+                      </template>
+                      <template v-else>
+                        {{ locale.startsWith('zh') ? `批量故事板+精写词 (${missingStoryboardCount || sbs.length})` : `Storyboards + VLM (${missingStoryboardCount || sbs.length})` }}
+                      </template>
+                    </span>
+                  </button>
                   <div class="shot-batch-actions">
                     <button
                       type="button"
@@ -655,6 +688,83 @@
                     <label class="field ws-desc-field is-atmo">
                       <span class="field-label">{{ t('episode.sb.atmosphere') }}</span>
                       <textarea :value="selectedSb.atmosphere || ''" class="textarea ws-desc-textarea" rows="3" @blur="updateField(selectedSb, 'atmosphere', $event.target.value)" :placeholder="t('episode.sb.atmospherePlaceholder')" />
+                    </label>
+                  </div>
+                </section>
+
+                <!-- 1.5 Compact Multi-Panel Storyboard Sheet Card -->
+                <section class="ws-card ws-storyboard-card">
+                  <header class="nle-inspector-tabs">
+                    <div class="nle-card-heading">
+                      <span class="video-inspector-label">{{ locale.startsWith('zh') ? '分镜故事板（多格视觉蓝图）' : 'Storyboard Sheet' }}</span>
+                      <span v-if="isRewritingStoryboard(selectedSb.id)" class="tag tag-accent">
+                        {{ locale.startsWith('zh') ? '视觉模型看图精写中…' : 'VLM rewriting…' }}
+                      </span>
+                      <span v-else-if="getStoryboardSheetUrl(selectedSb)" class="tag mono">
+                        {{ locale.startsWith('zh') ? '已就绪 · 图1 @故事板' : 'Ready · Ref #1 @Storyboard' }}
+                      </span>
+                    </div>
+                    <div class="ws-storyboard-actions">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="isPendingStoryboardSheet(selectedSb.id)"
+                        @click="genStoryboardSheet(selectedSb, true)"
+                      >
+                        <Loader2 v-if="isPendingStoryboardSheet(selectedSb.id)" :size="11" class="animate-spin" />
+                        <span>
+                          {{ getStoryboardSheetUrl(selectedSb)
+                            ? (locale.startsWith('zh') ? '重画故事板+更新词' : 'Redraw + Rewrite')
+                            : (locale.startsWith('zh') ? '生成故事板+精写词' : 'Draw Sheet + VLM') }}
+                        </span>
+                      </button>
+                      <button
+                        v-if="getStoryboardSheetUrl(selectedSb)"
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="isRewritingStoryboard(selectedSb.id) || videoPromptGeneratingIds.includes(selectedSb.id)"
+                        @click="rewritePromptFromStoryboard(selectedSb)"
+                      >
+                        <Loader2 v-if="isRewritingStoryboard(selectedSb.id) || videoPromptGeneratingIds.includes(selectedSb.id)" :size="11" class="animate-spin" />
+                        <Sparkles v-else :size="11" />
+                        <span>{{ locale.startsWith('zh') ? '看图重写视频词' : 'VLM Rewrite' }}</span>
+                      </button>
+                    </div>
+                  </header>
+                  <div class="ws-storyboard-body">
+                    <div
+                      class="ws-storyboard-thumb-wrap"
+                      @click="getStoryboardSheetUrl(selectedSb) ? openImageViewer(assetImageSrc({ imageUrl: getStoryboardSheetUrl(selectedSb) }), locale.startsWith('zh') ? `分镜 #${selectedVideoTaskNumber} 故事板` : `Shot #${selectedVideoTaskNumber} Storyboard Sheet`) : genStoryboardSheet(selectedSb, true)"
+                    >
+                      <img
+                        v-if="getStoryboardSheetUrl(selectedSb)"
+                        :src="thumbOf(assetImageSrc({ imageUrl: getStoryboardSheetUrl(selectedSb) }))"
+                        :alt="locale.startsWith('zh') ? '分镜故事板' : 'Storyboard Sheet'"
+                        loading="lazy"
+                        @error="thumbFallback($event, assetImageSrc({ imageUrl: getStoryboardSheetUrl(selectedSb) }))"
+                      />
+                      <div v-else class="ws-storyboard-thumb-empty">
+                        <Loader2 v-if="isPendingStoryboardSheet(selectedSb.id)" :size="18" class="animate-spin" />
+                        <Sparkles v-else :size="16" />
+                        <span>
+                          {{ isPendingStoryboardSheet(selectedSb.id)
+                            ? (locale.startsWith('zh') ? '正在绘制多格故事板…' : 'Drawing storyboard…')
+                            : (locale.startsWith('zh') ? '点击先画本镜故事板' : 'Click to draw sheet') }}
+                        </span>
+                      </div>
+                      <span v-if="getStoryboardSheetUrl(selectedSb)" class="ws-storyboard-badge-pill">
+                        {{ locale.startsWith('zh') ? '点击放大' : 'Zoom' }}
+                      </span>
+                    </div>
+                    <label class="field ws-desc-field is-main">
+                      <span class="field-label">{{ locale.startsWith('zh') ? '故事板绘画提示词 (image_prompt)' : 'Storyboard Sheet Prompt (image_prompt)' }}</span>
+                      <textarea
+                        :value="selectedSb.image_prompt || selectedSb.imagePrompt || ''"
+                        class="textarea ws-desc-textarea"
+                        rows="3"
+                        :placeholder="locale.startsWith('zh') ? '描述这几秒的 2~4 格连续镜头画面（景别、人物走位、表情、光影，无文字气泡）；留空将自动从分镜描述合成' : 'Describe 2-4 sequential panels (framing, blocking, expression, lighting, no speech bubbles); auto-synthesized if empty'"
+                        @blur="updateField(selectedSb, 'image_prompt', $event.target.value)"
+                      />
                     </label>
                   </div>
                 </section>
@@ -775,6 +885,7 @@
                           </span>
 
                           <button
+                            v-if="slot.kind !== 'storyboard'"
                             type="button"
                             class="prompt-ref-del-btn"
                             :title="t('episode.ref.clickRemove')"
@@ -952,6 +1063,22 @@
                       playsinline
                       class="nle-monitor-video"
                     />
+                    <div
+                      v-else-if="getStoryboardSheetUrl(selectedSb) && videoTaskState(selectedSb) !== 'failed' && videoTaskState(selectedSb) !== 'pending'"
+                      class="ws-storyboard-stage-wrap"
+                      @click="openImageViewer(assetImageSrc({ imageUrl: getStoryboardSheetUrl(selectedSb) }), locale.startsWith('zh') ? `分镜 #${selectedVideoTaskNumber} 故事板` : `Shot #${selectedVideoTaskNumber} Storyboard Sheet`)"
+                    >
+                      <img
+                        :src="assetImageSrc({ imageUrl: getStoryboardSheetUrl(selectedSb) })"
+                        class="ws-storyboard-stage-img"
+                        :alt="locale.startsWith('zh') ? '分镜故事板预览' : 'Storyboard Sheet Preview'"
+                      />
+                      <span class="ws-storyboard-stage-pill">
+                        {{ isRewritingStoryboard(selectedSb.id)
+                          ? (locale.startsWith('zh') ? '视觉模型正在看故事板精写视频提示词…' : 'VLM rewriting video prompt from storyboard…')
+                          : (locale.startsWith('zh') ? '分镜故事板预览 · 点击放大 · 可直接生成视频' : 'Storyboard Sheet Preview · Click to zoom') }}
+                      </span>
+                    </div>
                     <div v-else class="nle-monitor-empty">
                       <div class="nle-monitor-empty-icon">
                         <Loader2 v-if="videoTaskState(selectedSb) === 'pending'" :size="20" class="animate-spin" />
@@ -1056,6 +1183,19 @@
                         />
                         <span class="video-param-unit">{{ t('episode.inspector.durationUnit') }}</span>
                       </div>
+
+                      <button
+                        v-if="!getStoryboardSheetUrl(selectedSb)"
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="videoTaskState(selectedSb) === 'pending' || isPendingStoryboardSheet(selectedSb.id) || isRewritingStoryboard(selectedSb.id)"
+                        :title="locale.startsWith('zh') ? '自动依次完成：绘制多格故事板 → 视觉模型看图精写视频词 → 提交生成视频' : 'Auto-run: Storyboard Sheet → VLM Prompt Rewrite → Video'"
+                        @click="fullChainGenVid(selectedSb)"
+                      >
+                        <Loader2 v-if="isPendingStoryboardSheet(selectedSb.id) || isRewritingStoryboard(selectedSb.id)" :size="12" class="animate-spin" />
+                        <Sparkles v-else :size="12" />
+                        {{ locale.startsWith('zh') ? '故事板→视频' : 'Sheet→Video' }}
+                      </button>
 
                       <button
                         class="btn btn-primary ws-gen-primary-btn"
@@ -1410,6 +1550,7 @@ const { running: rn, runningType: rt, stepLabel: agentStepLabel, abort: abortAge
 const {
   ensureFiremuxPricing,
   isFiremuxConfig,
+  isTokensatuConfig,
   formatFiremuxUnitBadge,
   formatCostPair,
   estimateFiremuxVideoCost,
@@ -2367,7 +2508,8 @@ const RESOLUTION_DISPLAY = {
 const resolutionProvider = computed(() => {
   const provider = selectedVideoConfig.value?.provider || 'volcengine'
   const activeModel = (effectiveVideoModelLabel.value || '').toLowerCase()
-  if (provider === 'volcengine' && activeModel.startsWith('doubao-seedance-2-5')) return 'volcengine-25'
+  if (provider === 'aliyun' || activeModel.startsWith('wan3.0-video')) return 'aliyun'
+  if ((provider === 'volcengine' || provider === 'openai') && /^(?:doubao-)?seedance-(?:2-5|2-0-\d{6})/.test(activeModel)) return 'volcengine-25'
   if (provider === 'minimax' && /^minimax-h3-(max|highspeed|lite)/i.test(activeModel)) return 'minimax-max'
   return RESOLUTION_TIERS[provider] ? provider : 'volcengine'
 })
@@ -2416,12 +2558,14 @@ function collectModelOptions(cfgs) {
       const key = `${c.provider}/${m}`
       if (seen.has(key)) continue
       seen.add(key)
+      const tuotu = isTokensatuConfig(c)
       out.push({
         key,
         model: m,
         provider: c.provider,
         configId: c.id,
-        configName: c.name || c.provider,
+        isTuotu: tuotu,
+        configName: tuotu ? '拓途办公' : (c.name || c.provider),
         priceBadge: isFiremuxConfig(c) ? formatFiremuxUnitBadge(m) : '',
       })
     }
@@ -3112,6 +3256,156 @@ async function syncExtractStatus() {
   } catch {}
 }
 
+// ─── 分镜故事板（Storyboard Sheet）+ VLM 视觉重写提示词状态与操作 ──────────
+const pendingStoryboardIds = ref([])
+const rewritingStoryboardIds = ref([])
+const storyboardBatchRunning = ref(false)
+
+function getStoryboardSheetUrl(sb) {
+  return String(sb?.composed_image || sb?.composedImage || '').trim()
+}
+function isPendingStoryboardSheet(sbId) {
+  return pendingStoryboardIds.value.includes(sbId)
+}
+function isRewritingStoryboard(sbId) {
+  return rewritingStoryboardIds.value.includes(sbId)
+}
+const missingStoryboardCount = computed(() => sbs.value.filter(sb => !getStoryboardSheetUrl(sb)).length)
+
+async function pollStoryboardRewriteStatus(targetSbIds = [], attempts = 60) {
+  if (!epId.value) return
+  for (let i = 0; i < attempts; i++) {
+    await sleep(2000)
+    try {
+      const st = await episodeAPI.storyboardRewriteStatus(epId.value)
+      const active = Array.isArray(st?.rewriting_storyboard_ids) ? st.rewriting_storyboard_ids : []
+      rewritingStoryboardIds.value = active
+      await refresh()
+      const stillRunning = targetSbIds.length
+        ? targetSbIds.some(id => active.includes(id))
+        : active.length > 0
+      if (!stillRunning) return
+    } catch {}
+  }
+  rewritingStoryboardIds.value = []
+}
+
+async function waitForStoryboardSheetTask(taskId, sbId, attempts = 90) {
+  for (let i = 0; i < attempts; i++) {
+    await sleep(2500)
+    try {
+      const task = await taskAPI.get(taskId)
+      if (task?.status === 'completed') {
+        pendingStoryboardIds.value = pendingStoryboardIds.value.filter(id => id !== sbId)
+        await refresh()
+        return true
+      }
+      if (task?.status === 'failed') {
+        pendingStoryboardIds.value = pendingStoryboardIds.value.filter(id => id !== sbId)
+        throw new Error(task.error_msg || task.errorMsg || '故事板绘制失败')
+      }
+    } catch (e) {
+      if (i === attempts - 1) throw e
+    }
+  }
+  pendingStoryboardIds.value = pendingStoryboardIds.value.filter(id => id !== sbId)
+  return false
+}
+
+async function genStoryboardSheet(sb, autoRewrite = true) {
+  if (!sb || isPendingStoryboardSheet(sb.id)) return false
+  pendingStoryboardIds.value.push(sb.id)
+  try {
+    const res = await storyboardAPI.generateStoryboardImage(sb.id, {
+      model: bareModelName(imageModel.value) || undefined,
+      config_id: ownerConfigId(imageModelOptions.value, imageModel.value),
+      auto_rewrite_prompt: autoRewrite,
+    })
+    toast.success(locale.value.startsWith('zh')
+      ? (autoRewrite ? '已提交分镜故事板，成图后将自动看图精写视频提示词' : '已提交分镜故事板生成')
+      : (autoRewrite ? 'Storyboard sheet submitted; VLM prompt rewrite will follow automatically' : 'Storyboard sheet submitted'))
+    const ok = await waitForStoryboardSheetTask(res.task_id, sb.id)
+    if (ok && autoRewrite) {
+      await pollStoryboardRewriteStatus([sb.id], 45)
+      toast.success(locale.value.startsWith('zh') ? '分镜故事板与高密度视频提示词已更新' : 'Storyboard sheet & high-density video prompt updated')
+    }
+    return ok
+  } catch (e) {
+    pendingStoryboardIds.value = pendingStoryboardIds.value.filter(id => id !== sb.id)
+    toastError(e)
+    return false
+  }
+}
+
+async function rewritePromptFromStoryboard(sb) {
+  if (!sb || isRewritingStoryboard(sb.id)) return
+  rewritingStoryboardIds.value = [...new Set([...rewritingStoryboardIds.value, sb.id])]
+  try {
+    const res = await storyboardAPI.rewriteVideoPrompt(sb.id, {
+      video_model: bareModelName(videoModel.value) || undefined,
+      video_config_id: ownerConfigId(videoModelOptions.value, videoModel.value),
+    })
+    await refresh()
+    const matchedNames = Array.isArray(res?.matched_skills)
+      ? res.matched_skills.map(s => s?.name || s?.id).filter(Boolean)
+      : []
+    const skillNote = matchedNames.length
+      ? (locale.value.startsWith('zh') ? ` · 已融入技能：${matchedNames.join('、')}` : ` · Skills: ${matchedNames.join(', ')}`)
+      : ''
+    toast.success(locale.value.startsWith('zh')
+      ? `已基于故事板精写视频提示词（${res?.used_vision ? `视觉模型 ${res.vision_model}` : res?.vision_model || '文本模型'}）${skillNote}`
+      : `Video prompt rewritten (${res?.used_vision ? `VLM ${res.vision_model}` : res?.vision_model || 'text'})${skillNote}`)
+  } catch (e) {
+    toastError(e)
+  } finally {
+    rewritingStoryboardIds.value = rewritingStoryboardIds.value.filter(id => id !== sb.id)
+  }
+}
+
+async function batchStoryboardSheets() {
+  if (!epId.value || storyboardBatchRunning.value) return
+  const ids = selectedVideoSbIds.value.length ? [...selectedVideoSbIds.value] : undefined
+  storyboardBatchRunning.value = true
+  try {
+    const res = await episodeAPI.generateStoryboardImages(epId.value, {
+      storyboard_ids: ids,
+      model: bareModelName(imageModel.value) || undefined,
+      config_id: ownerConfigId(imageModelOptions.value, imageModel.value),
+      auto_rewrite_prompt: true,
+    })
+    const submittedSbIds = res?.storyboard_ids || []
+    const taskIds = res?.task_ids || []
+    if (!taskIds.length) {
+      toast.info(locale.value.startsWith('zh') ? '所有分镜均已生成故事板（可勾选特定分镜重画）' : 'All shots already have storyboard sheets')
+      return
+    }
+    pendingStoryboardIds.value = [...new Set([...pendingStoryboardIds.value, ...submittedSbIds])]
+    toast.success(locale.value.startsWith('zh')
+      ? `已提交 ${taskIds.length} 镜多格故事板，成图后将自动由视觉模型精写视频提示词`
+      : `Submitted ${taskIds.length} storyboard sheets; VLM prompt rewrite will run automatically`)
+    await Promise.allSettled(taskIds.map((tid, idx) => waitForStoryboardSheetTask(tid, submittedSbIds[idx])))
+    await pollStoryboardRewriteStatus(submittedSbIds, 90)
+    await refresh()
+    toast.success(locale.value.startsWith('zh') ? '批量故事板与看图重写视频提示词已完成' : 'Batch storyboard sheets & VLM prompt rewrites finished')
+  } catch (e) {
+    toastError(e)
+  } finally {
+    storyboardBatchRunning.value = false
+  }
+}
+
+async function fullChainGenVid(sb) {
+  if (!sb) return
+  if (!getStoryboardSheetUrl(sb)) {
+    const ok = await genStoryboardSheet(sb, true)
+    if (!ok) return
+    await refresh()
+    const fresh = sbs.value.find(item => item.id === sb.id) || sb
+    return genVid(fresh)
+  }
+  return genVid(sb)
+}
+
 // ─── 批量视频提示词：后端异步逐分镜生成，前端轮询进度 ──────────
 const videoPromptBatch = ref({ running: false, total: 0, completed: 0 })
 // 单个视频提示词生成：按分镜 ID 跟踪，允许不同分镜并行生成（不走全局 rn 锁）
@@ -3186,8 +3480,8 @@ function doBreakdown() {
   const propList = propItems.value.length
     ? propItems.value.map(p => `${p.name}(ID:${p.id})`).join('、')
     : '（当前集还没有道具）'
-  runAgent('storyboard_breaker', `请基于当前集剧本拆分分镜，并为每个分镜段落同时生成 video_prompt（视频生成提示词）。
-本次视频模型：${effectiveVideoModelLabel.value}，请按该模型的特性与时长限制生成 video_prompt。
+  runAgent('storyboard_breaker', `请基于当前集剧本拆分分镜，按当前视频模型能力与镜头信息量动态设定每个分镜的合理时长（告别全员 9 秒），并为每个分镜同步生成多格分镜故事板绘画提示词 (image_prompt) 与高信息密度视频提示词 (video_prompt)。
+本次视频模型：${effectiveVideoModelLabel.value}，请调用 read_storyboard_context 读取 video_model_capability 后严格按模型时长区间与呼吸感节奏拆分。
 
 当前集已有角色：${charList}
 当前集已有场景：${sceneList}
@@ -3197,7 +3491,10 @@ function doBreakdown() {
 - 每个镜头必须根据剧本内容，从上述当前集已有角色中选出出场的角色绑定 character_ids（ID 必须来自上述列表；有角色出场就必须绑定，不要遗漏）
 - 每个镜头尽量匹配上述已有场景填写 scene_id（ID 必须来自上述列表），不要凭空创造新场景
 - 每个镜头出现关键道具（被使用、交接、特写或在画面中明显可见）时，从上述当前集已有道具中绑定 prop_ids（ID 必须来自上述列表）；没有道具出现可传空数组
-- 只有纯环境空镜头才可以不绑定角色`, dramaId, epId.value, onBreakdownDone, chatModelOverride(), chatConfigId(), () => { void refresh() })
+- 只有纯环境空镜头才可以不绑定角色`, dramaId, epId.value, onBreakdownDone, chatModelOverride(), chatConfigId(), () => { void refresh() }, {
+    video_model: bareModelName(videoModel.value) || undefined,
+    video_config_id: ownerConfigId(videoModelOptions.value, videoModel.value),
+  })
 }
 
 /** 拆分完成后刷新并自动补齐缺失的视频提示词（兜住 Agent 漏写/截断） */
@@ -3207,9 +3504,12 @@ async function onBreakdownDone() {
   if (missing.length) batchVideoPrompts()
 }
 
-// 按需为单个分镜生成视频提示词：由 prompt_generator 读取分镜字段生成并保存到 video_prompt
+// 按需为单个分镜生成视频提示词：已有故事板时直接走多模态视觉模型看图重写；无故事板时走动态时间轴高密度生成
 async function genVideoPrompt(sb) {
   if (!sb || videoPromptGeneratingIds.value.includes(sb.id)) return
+  if (getStoryboardSheetUrl(sb)) {
+    return rewritePromptFromStoryboard(sb)
+  }
   const idx = sbs.value.indexOf(sb) + 1
   const cfg = selectedVideoConfig.value
   const label = cfg ? `${cfg.name} (${cfg.provider})` : '默认'
@@ -3218,15 +3518,17 @@ async function genVideoPrompt(sb) {
   videoPromptGeneratingIds.value.push(sb.id)
   try {
     await api.post(`/agent/prompt_generator/chat`, {
-      message: `请为分镜 #${idx}(ID:${sb.id})生成视频提示词(video_prompt)。视频模型:${label},请根据该模型的特性和时长限制生成。
+      message: `请为分镜 #${idx}(ID:${sb.id})生成高信息密度视频提示词(video_prompt)。视频模型:${label},请根据该模型的特性和时长限制生成。
 
-该分镜信息:时长 ${sb.duration || 10}s;场景:${getSceneName(sb) || '未绑定'};角色:${charNames};道具:${propNames}。
+该分镜信息:时长 ${sb.duration || 8}s;场景:${getSceneName(sb) || '未绑定'};角色:${charNames};道具:${propNames}。
 
-请先调用 read_storyboard_context 获取该分镜的画面描述(含【镜头N】子镜头与台词/旁白)、氛围及时长,据此生成 video_prompt(按 3 秒分段换行、用 @角色名/@场景名/@道具名 引用参考素材；段落内允许多镜头切镜,但不跨场景,切镜点对齐 description 的【镜头N】结构),然后调用 update_storyboard 保存到分镜 ID:${sb.id}。只更新 video_prompt 字段,不要改动其他字段,不要重新拆分整集。`,
+请先调用 read_storyboard_context 获取该分镜的画面描述(含子镜头与台词/旁白)、氛围、image_prompt 及时长,据此生成高密度 video_prompt(按真实子镜头动作与台词权重分配精确动态时间轴如 [0s-2s]/[2s-5.5s]，禁止死板按3秒切分；用 @角色名/@场景名/@道具名 引用参考素材；仅对 has_voice:true 的已绑定角色使用 #角色名，严禁出现其他 # 符号),然后调用 update_storyboard 保存到分镜 ID:${sb.id}。只更新 video_prompt 字段,不要改动其他字段,不要重新拆分整集。`,
       drama_id: dramaId,
       episode_id: epId.value,
       model: chatModelOverride() || undefined,
       config_id: chatConfigId() || undefined,
+      video_model: bareModelName(videoModel.value) || undefined,
+      video_config_id: ownerConfigId(videoModelOptions.value, videoModel.value),
     })
     toast.success(t('episode.sb.promptGenerated', { n: idx }))
     await refresh()
@@ -3605,6 +3907,8 @@ function getShotReferenceImages(sb) {
     if (!value || refs.includes(value) || refs.length >= refImageLimit.value) return
     refs.push(value)
   }
+  const sheetUrl = getStoryboardSheetUrl(sb)
+  if (sheetUrl) pushRef(sheetUrl)
   const scene = getStoryboardScene(sb)
   pushRef(scene?.image_url || scene?.imageUrl)
   for (const char of getStoryboardCharacters(sb)) {
@@ -3780,10 +4084,26 @@ const refBindableAssets = computed(() => {
   return sb ? shotBindableAssets(sb) : []
 })
 
-/** 本镜已生效参考槽位（按生成时实际传入顺序：场景 → 角色 → 道具，并附带 @图片N 序号） */
+/** 本镜已生效参考槽位（按生成时实际传入顺序：故事板 → 场景 → 角色 → 道具，并附带 @图片N 序号） */
 const boundRefSlots = computed(() => {
+  const sb = selectedSb.value
+  const sheetUrl = getStoryboardSheetUrl(sb)
+  const storyboardSlot = sheetUrl && sb ? [{
+    key: `storyboard-${sb.id}`,
+    id: sb.id,
+    kind: 'storyboard',
+    typeLabel: locale.value.startsWith('zh') ? '分镜故事板' : 'Storyboard Sheet',
+    short: 'SB',
+    name: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
+    displayName: locale.value.startsWith('zh') ? '分镜故事板' : 'Storyboard',
+    mentionValue: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
+    imageUrl: sheetUrl,
+    ready: true,
+    bound: true,
+  }] : []
   const bound = refBindableAssets.value.filter(a => a.bound)
   const ordered = [
+    ...storyboardSlot,
     ...bound.filter(a => a.kind === 'scene'),
     ...bound.filter(a => a.kind === 'character'),
     ...bound.filter(a => a.kind === 'prop'),
@@ -4054,18 +4374,33 @@ const mentionOptions = computed(() => {
       image: thumbOf(assetImageSrc(p)),
     }))
 
-  return [...charOpts, ...voiceOpts, ...sceneOpts, ...propOpts]
+  const sheetUrl = getStoryboardSheetUrl(sb)
+  const storyboardOpts = sheetUrl ? [{
+    label: locale.value.startsWith('zh') ? '分镜故事板 (@故事板)' : 'Storyboard Sheet (@Storyboard)',
+    value: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
+    kind: 'storyboard',
+    assetKind: 'storyboard',
+    assetId: sb.id,
+    unbound: false,
+    unboundLabel,
+    group: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
+    image: thumbOf(assetImageSrc({ imageUrl: sheetUrl })),
+  }] : []
+
+  return [...storyboardOpts, ...charOpts, ...voiceOpts, ...sceneOpts, ...propOpts]
 })
 
-// 按参考图顺序（场景图在前、角色图居中、道具图在后）为 @名字 建立索引映射，供视频提示词引用替换
+// 按参考图顺序（故事板图在前、场景图其次、角色图居中、道具图在后）为 @名字 建立索引映射，供视频提示词引用替换
 function getShotReferenceIndexMap(sb) {
   const ordered = []
   const seen = new Set()
-  const push = (name, url) => {
+  const push = (names, url) => {
     if (!url || seen.has(url) || ordered.length >= refImageLimit.value) return
     seen.add(url)
-    ordered.push({ name, imageUrl: url })
+    ordered.push({ names: Array.isArray(names) ? names : [names], imageUrl: url })
   }
+  const sheetUrl = getStoryboardSheetUrl(sb)
+  if (sheetUrl) push(['故事板', 'Storyboard'], sheetUrl)
   const scene = getStoryboardScene(sb)
   push(scene?.location || '', scene?.image_url || scene?.imageUrl)
   for (const char of getStoryboardCharacters(sb)) {
@@ -4075,7 +4410,11 @@ function getShotReferenceIndexMap(sb) {
     push(prop.name || '', prop?.image_url || prop?.imageUrl)
   }
   const nameToIndex = {}
-  ordered.forEach((a, i) => { if (a.name && !(a.name in nameToIndex)) nameToIndex[a.name] = i + 1 })
+  ordered.forEach((a, i) => {
+    for (const name of a.names) {
+      if (name && !(name in nameToIndex)) nameToIndex[name] = i + 1
+    }
+  })
   return nameToIndex
 }
 

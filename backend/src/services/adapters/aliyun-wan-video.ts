@@ -96,14 +96,21 @@ export class AliyunWanVideoAdapter implements VideoProviderAdapter {
       throw new Error(`Wan 3.0 仅支持 wan3.0-video-prime 或 wan3.0-video，当前: ${model}`)
     }
 
-    // 官方对超过 20000 字符的部分自动截断；同时将项目内部 @图片N 标记转为官方的 图N 引用。
-    const prompt = cleanUrl(record.prompt).replace(/@图片(\d+)/g, '图$1').slice(0, PROMPT_MAX_CHARS)
+    // 官方对超过 20000 字符的部分自动截断；同时将项目内部 @图片N / 音色参考音频N 标记转为官方的 图N / 音频N 引用。
+    const prompt = cleanUrl(record.prompt)
+      .replace(/@图片(\d+)/g, '图$1')
+      .replace(/音色参考音频(\d+)/g, '音频$1')
+      .slice(0, PROMPT_MAX_CHARS)
 
     const refImages = parseUrlArray(record.referenceImageUrls)
     const refVideos = parseUrlArray(record.referenceVideoUrls)
     const refAudios = parseUrlArray(record.referenceAudioUrls)
-    const firstFrame = cleanUrl(record.firstFrameUrl || record.imageUrl)
+    const firstFrame = cleanUrl(record.firstFrameUrl)
     const lastFrame = cleanUrl(record.lastFrameUrl)
+    const singleImage = cleanUrl(record.imageUrl)
+    if (!firstFrame && singleImage && !refImages.includes(singleImage)) {
+      refImages.push(singleImage)
+    }
     const file = cleanUrl(record.referenceFileUrl)
     const link = cleanUrl(record.referenceLinkUrl)
 

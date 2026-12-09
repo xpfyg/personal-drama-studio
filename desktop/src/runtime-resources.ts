@@ -109,11 +109,11 @@ function renameWithRetry(rawFs: typeof fs, from: string, to: string, attempts = 
 function candidateBases(options: RuntimeOptions, shortId: string): string[] {
   const raw = [
     path.join(options.userDataDir, 'runtime'),
-    options.localAppDataDir ? path.join(options.localAppDataDir, 'HuobaoDrama', 'runtime') : '',
+    options.localAppDataDir ? path.join(options.localAppDataDir, 'TuotuDrama', 'runtime') : '',
     // C:\Users\Public 在所有 Windows 版本上均为纯 ASCII 且对普通非管理员账户默认可写
-    options.publicDir ? path.join(options.publicDir, `HuobaoDrama-runtime-${shortId}`) : '',
+    options.publicDir ? path.join(options.publicDir, `TuotuDrama-runtime-${shortId}`) : '',
     // ProgramData 按身份哈希分目录，避免管理员与普通账户共用同一父目录引发 ACL 权限冲突
-    options.programDataDir ? path.join(options.programDataDir, `HuobaoDrama-runtime-${shortId}`) : '',
+    options.programDataDir ? path.join(options.programDataDir, `TuotuDrama-runtime-${shortId}`) : '',
   ]
   return [...new Set(raw.filter(isAsciiPath))]
 }

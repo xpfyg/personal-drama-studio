@@ -32,6 +32,7 @@
       </nav>
 
       <div class="topbar-right">
+        <AppUpdateButton />
         <ThemeToggle />
         <LocaleSwitcher />
       </div>
@@ -53,6 +54,7 @@
 <script setup>
 import { Clapperboard, LayoutGrid, Settings, TriangleAlert } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
+import AppUpdateButton from '~/components/AppUpdateButton.vue'
 import { aiConfigAPI } from '~/composables/useApi'
 
 const { t, locale } = useI18n()

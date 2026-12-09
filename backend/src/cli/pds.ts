@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * 个人短剧工作台 CLI（pds）
+ * 拓途短剧工作台 CLI（pds）
  * 面向 Agent 与终端用户的全流程接管入口，直连本地后端 /api/v1/*（保持与 Web UI 队列及状态 100% 同步）。
  */
 import 'dotenv/config'
@@ -186,7 +186,8 @@ function parseNumberList(raw?: string): number[] | undefined {
 }
 
 async function getEpisodeContext(client: StudioClient, episodeId: number) {
-  const dramas = await client.request<any[]>('GET', '/dramas')
+  const raw = await client.request<any>('GET', '/dramas')
+  const dramas: any[] = Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : [])
   for (const d of dramas) {
     const detail = await client.request<any>('GET', `/dramas/${d.id}`)
     const eps = Array.isArray(detail?.episodes) ? detail.episodes : []
@@ -220,10 +221,13 @@ async function handleDoctor(client: StudioClient) {
         provider: active.provider,
         base_url: active.base_url,
         model,
+        verify_model: true,
       }, 20_000)
       probes[stype] = {
         configured: true,
         config_id: active.id,
+        config_name: active.name,
+        is_tokensatu: Boolean(active.is_tokensatu),
         provider: active.provider,
         model,
         ok: Boolean(testRes?.ok || (testRes?.status === 400 && testRes?.reachable)),
@@ -235,6 +239,8 @@ async function handleDoctor(client: StudioClient) {
       probes[stype] = {
         configured: true,
         config_id: active.id,
+        config_name: active.name,
+        is_tokensatu: Boolean(active.is_tokensatu),
         provider: active.provider,
         model,
         ok: false,
@@ -249,6 +255,63 @@ async function handleDoctor(client: StudioClient) {
     bgm_library_count: bgmTracks.length,
     legacy_builtin_bgm_count: bgmTracks.filter((b: any) => b.source === 'builtin').length,
     services: probes,
+  }
+}
+
+async function handleModelsDiscover(client: StudioClient, flags: Record<string, string | boolean>) {
+  const serviceType = flagStr(flags, 'type')
+  const configId = flagNum(flags, 'config')
+  const deep = flagBool(flags, 'deep')
+  const onlyAvailable = flagBool(flags, 'only-available')
+  const verify = flagBool(flags, 'verify') || deep || onlyAvailable
+
+  const data = await client.request<any>('POST', '/ai-configs/models', {
+    ...(configId ? { config_id: configId } : {}),
+    ...(serviceType ? { service_type: serviceType } : {}),
+    verify,
+    deep,
+  }, 120_000)
+
+  if (onlyAvailable && Array.isArray(data?.models)) {
+    data.models = data.models.filter((m: any) => m.available !== false)
+  }
+  return data
+}
+
+async function handleConfigSetDefault(client: StudioClient, flags: Record<string, string | boolean>) {
+  const serviceType = flagStr(flags, 'type')
+  const model = flagStr(flags, 'model')?.trim()
+  const configId = flagNum(flags, 'config')
+  if (!serviceType || !model) {
+    throw new Error('请指定 --type <text|image|video|tts|music> 与 --model <modelId>')
+  }
+
+  const allConfigs = await client.request<any[]>('GET', `/ai-configs?service_type=${encodeURIComponent(serviceType)}`)
+  const target = configId
+    ? allConfigs.find(c => Number(c.id) === configId)
+    : allConfigs.filter(c => c.is_active).sort((a, b) => (b.priority || 0) - (a.priority || 0))[0]
+      || allConfigs.sort((a, b) => (b.priority || 0) - (a.priority || 0))[0]
+  if (!target) throw new Error(`未找到 ${serviceType} 类型的 AI 服务配置`)
+
+  const existingModels: string[] = Array.isArray(target.model) ? target.model : []
+  const nextModels = [model, ...existingModels.filter(m => m !== model)]
+  const maxPriority = Math.max(0, ...allConfigs.map(c => Number(c.priority || 0)))
+  const nextPriority = Number(target.priority || 0) < maxPriority ? maxPriority + 1 : Number(target.priority || 0)
+
+  await client.request('PUT', `/ai-configs/${target.id}`, {
+    model: nextModels,
+    priority: nextPriority,
+    is_active: true,
+  })
+
+  return {
+    service_type: serviceType,
+    config_id: target.id,
+    config_name: target.name,
+    provider: target.provider,
+    default_model: model,
+    priority: nextPriority,
+    models: nextModels,
   }
 }
 
@@ -313,24 +376,95 @@ async function handleAssetsGenerate(client: StudioClient, episodeId: number, fla
   }
 }
 
+async function handleVoiceList(client: StudioClient, flags: Record<string, string | boolean>) {
+  const dramaId = flagNum(flags, 'drama')
+  const episodeId = flagNum(flags, 'episode')
+  if (!dramaId && !episodeId) throw new Error('请指定 --drama <id> 或 --episode <id>')
+
+  let chars: any[] = []
+  if (episodeId) {
+    chars = await client.request<any[]>('GET', `/episodes/${episodeId}/characters`)
+  } else if (dramaId) {
+    const detail = await client.request<any>('GET', `/dramas/${dramaId}`)
+    chars = Array.isArray(detail?.characters) ? detail.characters : []
+  }
+
+  const items = chars.map((ch: any) => ({
+    id: ch.id,
+    drama_id: ch.drama_id,
+    name: ch.name,
+    role: ch.role || '',
+    has_voice: Boolean(ch.voice_audio_url),
+    voice_audio_url: ch.voice_audio_url || null,
+    voice_audio_name: ch.voice_audio_name || null,
+  }))
+
+  return {
+    ...(dramaId ? { drama_id: dramaId } : {}),
+    ...(episodeId ? { episode_id: episodeId } : {}),
+    total: items.length,
+    bound_count: items.filter(i => i.has_voice).length,
+    missing_count: items.filter(i => !i.has_voice).length,
+    characters: items,
+  }
+}
+
+async function handleVoiceBind(client: StudioClient, flags: Record<string, string | boolean>) {
+  const charId = flagNum(flags, 'character')
+  const filePath = flagStr(flags, 'file')
+  if (!charId || !filePath) throw new Error('请指定 --character <id> 与 --file <本地音频路径>')
+  if (!fs.existsSync(filePath)) throw new Error(`音频文件不存在: ${filePath}`)
+
+  const buf = fs.readFileSync(filePath)
+  const ext = path.extname(filePath).toLowerCase()
+  const mime = ext === '.wav' ? 'audio/wav' : ext === '.m4a' ? 'audio/mp4' : ext === '.aac' ? 'audio/aac' : 'audio/mpeg'
+  const fd = new FormData()
+  fd.append('file', new Blob([buf], { type: mime }), path.basename(filePath))
+
+  const url = `${client.baseUrl}/api/v1/characters/${charId}/voice`
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: client.headers(false),
+    body: fd,
+    signal: AbortSignal.timeout(60_000),
+  })
+  const text = await resp.text()
+  let json: any = null
+  try { json = JSON.parse(text) } catch {}
+  if (!resp.ok) {
+    throw new ApiError(json?.message || text.slice(0, 240) || `HTTP ${resp.status}`, resp.status, json)
+  }
+  return { character_id: charId, ...(json?.data || json) }
+}
+
 async function handleVoiceDesign(client: StudioClient, flags: Record<string, string | boolean>) {
   const charId = flagNum(flags, 'character')
   const episodeId = flagNum(flags, 'episode')
+  const dramaId = flagNum(flags, 'drama')
   const onlyMissing = flagBool(flags, 'only-missing')
   const voicePrompt = flagStr(flags, 'prompt')
   const sampleText = flagStr(flags, 'text')
   const model = flagStr(flags, 'model')
+  const configId = flagNum(flags, 'config')
 
   if (charId) {
     return client.request<any>('POST', `/characters/${charId}/design-voice`, {
       voice_prompt: voicePrompt,
       sample_text: sampleText,
       model,
+      ...(configId ? { config_id: configId } : {}),
     }, 180_000)
   }
-  if (!episodeId) throw new Error('请指定 --character <id> 或 --episode <id>')
+  if (!episodeId && !dramaId) throw new Error('请指定 --character <id>、--episode <id> 或 --drama <id>')
 
-  const chars = await client.request<any[]>('GET', `/episodes/${episodeId}/characters`)
+  let chars: any[] = []
+  if (episodeId) {
+    chars = await client.request<any[]>('GET', `/episodes/${episodeId}/characters`)
+  } else if (dramaId) {
+    const detail = await client.request<any>('GET', `/dramas/${dramaId}`)
+    chars = Array.isArray(detail?.characters) ? detail.characters : []
+  }
+
   const results: any[] = []
   const errors: any[] = []
   for (const ch of chars) {
@@ -340,6 +474,7 @@ async function handleVoiceDesign(client: StudioClient, flags: Record<string, str
         voice_prompt: voicePrompt,
         sample_text: sampleText,
         model,
+        ...(configId ? { config_id: configId } : {}),
       }, 180_000)
       results.push(r)
     } catch (err: any) {
@@ -353,7 +488,21 @@ async function handleVoiceDesign(client: StudioClient, flags: Record<string, str
       if (err?.errorCode === 'ModelNotOpen') break
     }
   }
-  return { episode_id: episodeId, designed: results, errors }
+  if (errors.length > 0 && results.length === 0) {
+    const first = errors[0]
+    const err = new ApiError(
+      `角色音色设计失败（${first.name}: ${first.error}）`,
+      400,
+      { error_code: first.error_code, activation_url: first.activation_url },
+    )
+    throw err
+  }
+  return {
+    ...(dramaId ? { drama_id: dramaId } : {}),
+    ...(episodeId ? { episode_id: episodeId } : {}),
+    designed: results,
+    errors,
+  }
 }
 
 async function handleShotsGenerate(
@@ -367,6 +516,8 @@ async function handleShotsGenerate(
   const retryMax = flagNum(flags, 'retry-max') ?? (mediaType === 'video' ? 2 : 3)
   const force = flagBool(flags, 'force')
   const wait = flagBool(flags, 'wait')
+  const overrideModel = flagStr(flags, 'model')
+  const overrideConfigId = flagNum(flags, 'config')
 
   const { drama, episode } = await getEpisodeContext(client, episodeId)
   const [sbs, taskBundle] = await Promise.all([
@@ -405,28 +556,63 @@ async function handleShotsGenerate(
         drama_id: drama.id,
         storyboard_id: sb.id,
         prompt: sb.image_prompt || sb.description || '',
-        config_id: episode.image_config_id ?? undefined,
+        ...(overrideModel ? { model: overrideModel } : {}),
+        config_id: overrideConfigId ?? episode.image_config_id ?? undefined,
       })
       if (res?.id) submittedTaskIds.push(Number(res.id))
     } else {
       const refImages: string[] = []
-      if (sb.first_frame_image) refImages.push(sb.first_frame_image)
-      else if (sb.composed_image) refImages.push(sb.composed_image)
-      for (const ch of sb.characters || []) {
-        if (ch.effective_image_url && !refImages.includes(ch.effective_image_url)) {
-          refImages.push(ch.effective_image_url)
+      const refIndexByName: Record<string, number> = {}
+      const pushRef = (url?: string | null, name?: string | null) => {
+        const cleanUrl = String(url || '').trim()
+        if (!cleanUrl || refImages.length >= 9) return
+        let idx = refImages.indexOf(cleanUrl)
+        if (idx === -1) {
+          refImages.push(cleanUrl)
+          idx = refImages.length - 1
+        }
+        const cleanName = String(name || '').trim()
+        if (cleanName && !refIndexByName[cleanName]) {
+          refIndexByName[cleanName] = idx + 1
         }
       }
+      if (sb.first_frame_image) {
+        pushRef(sb.first_frame_image, '故事板')
+        if (refIndexByName['故事板']) refIndexByName['Storyboard'] = refIndexByName['故事板']
+      } else if (sb.composed_image) {
+        pushRef(sb.composed_image, '故事板')
+        if (refIndexByName['故事板']) refIndexByName['Storyboard'] = refIndexByName['故事板']
+      }
+      const boundScene = (drama.scenes || []).find((s: any) => Number(s.id) === Number(sb.scene_id))
+      if (boundScene?.image_url) pushRef(boundScene.image_url, boundScene.location)
+      for (const ch of sb.characters || []) {
+        pushRef(ch.effective_image_url || ch.image_url, ch.name)
+      }
+      for (const pr of sb.props || []) {
+        pushRef(pr.image_url, pr.name)
+      }
+
+      let resolvedPrompt = String(sb.video_prompt || sb.description || '')
+      const assetNames = Object.keys(refIndexByName).sort((a, b) => b.length - a.length)
+      for (const name of assetNames) {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const re = new RegExp(`@(?!图片\\d+)${escaped}`, 'g')
+        resolvedPrompt = resolvedPrompt.replace(re, `@图片${refIndexByName[name]}${name}`)
+      }
+
       const res = await client.request<any>('POST', '/tasks', {
         type: 'video',
         drama_id: drama.id,
         storyboard_id: sb.id,
-        prompt: sb.video_prompt || sb.description || '',
+        prompt: resolvedPrompt,
+        ...(overrideModel ? { model: overrideModel } : {}),
         reference_image_urls: refImages.slice(0, 9),
         duration: sb.duration || 5,
+        aspect_ratio: drama.aspect_ratio || '9:16',
         resolution: episode.resolution || '720p',
         generate_audio: true,
-        config_id: episode.video_config_id ?? undefined,
+        ...(attempts > 0 || force ? { force_new: true } : {}),
+        config_id: overrideConfigId ?? episode.video_config_id ?? undefined,
       })
       if (res?.id) submittedTaskIds.push(Number(res.id))
     }
@@ -441,6 +627,127 @@ async function handleShotsGenerate(
     circuit_broken: circuitBroken,
     wait_result: waitResult,
   }
+}
+
+async function waitForStoryboardRewrites(client: StudioClient, episodeId: number, targetSbIds: number[], timeoutMs = 240_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const st = await client.request<any>('GET', `/episodes/${episodeId}/storyboard-rewrite-status`)
+    const active: number[] = Array.isArray(st?.rewriting_storyboard_ids) ? st.rewriting_storyboard_ids : []
+    const stillRunning = targetSbIds.length
+      ? targetSbIds.some(id => active.includes(id))
+      : active.length > 0
+    if (!stillRunning) return
+    await sleep(2000)
+  }
+}
+
+async function handleShotsGenerateStoryboards(
+  client: StudioClient,
+  episodeId: number,
+  flags: Record<string, string | boolean>,
+) {
+  const shotNums = parseNumberList(flagStr(flags, 'shots'))
+  const force = flagBool(flags, 'force')
+  const wait = flagBool(flags, 'wait')
+  const autoRewrite = !flagBool(flags, 'no-auto-rewrite')
+  const overrideModel = flagStr(flags, 'model')
+  const overrideConfigId = flagNum(flags, 'config')
+  const visionModel = flagStr(flags, 'vision-model')
+  const visionConfigId = flagNum(flags, 'vision-config')
+
+  const sbs = await client.request<any[]>('GET', `/episodes/${episodeId}/storyboards`)
+  let storyboardIds: number[] | undefined
+  if (shotNums?.length) {
+    storyboardIds = sbs
+      .filter((sb: any) => shotNums.includes(Number(sb.storyboard_number)) || shotNums.includes(Number(sb.id)))
+      .map((sb: any) => Number(sb.id))
+  }
+
+  const submitted = await client.request<any>('POST', `/episodes/${episodeId}/generate-storyboard-images`, {
+    ...(storyboardIds?.length ? { storyboard_ids: storyboardIds } : {}),
+    ...(overrideModel ? { model: overrideModel } : {}),
+    ...(overrideConfigId ? { config_id: overrideConfigId } : {}),
+    auto_rewrite_prompt: autoRewrite,
+    ...(visionModel ? { vision_model: visionModel } : {}),
+    ...(visionConfigId ? { vision_config_id: visionConfigId } : {}),
+    force: force || Boolean(storyboardIds?.length),
+  })
+
+  const taskIds: number[] = Array.isArray(submitted?.task_ids) ? submitted.task_ids : []
+  const submittedSbIds: number[] = Array.isArray(submitted?.storyboard_ids) ? submitted.storyboard_ids : []
+  const waitResult = wait && taskIds.length ? await waitForTaskIds(client, taskIds) : null
+  if (wait && autoRewrite && submittedSbIds.length) {
+    // 给 writeBackImageAssets 异步触发 hook 留一个短暂窗口，再轮询直到所有 VLM 看图重写完成
+    await sleep(1500)
+    await waitForStoryboardRewrites(client, episodeId, submittedSbIds)
+  }
+  const freshSbs = wait ? await client.request<any[]>('GET', `/episodes/${episodeId}/storyboards`) : null
+  const updatedShots = freshSbs
+    ? freshSbs
+      .filter((sb: any) => !submittedSbIds.length || submittedSbIds.includes(Number(sb.id)))
+      .map((sb: any) => ({
+        id: sb.id,
+        storyboard_number: sb.storyboard_number,
+        duration: sb.duration,
+        composed_image: sb.composed_image,
+        video_prompt_length: String(sb.video_prompt || '').length,
+        video_prompt_preview: String(sb.video_prompt || '').slice(0, 180),
+      }))
+    : undefined
+
+  return {
+    episode_id: episodeId,
+    auto_rewrite_prompt: autoRewrite,
+    submitted_task_ids: taskIds,
+    storyboard_ids: submittedSbIds,
+    errors: submitted?.errors || [],
+    wait_result: waitResult,
+    ...(updatedShots ? { updated_shots: updatedShots } : {}),
+  }
+}
+
+async function handleStoryboardsRewritePrompts(
+  client: StudioClient,
+  episodeId: number,
+  flags: Record<string, string | boolean>,
+) {
+  const shotNums = parseNumberList(flagStr(flags, 'shots'))
+  const visionModel = flagStr(flags, 'vision-model') || flagStr(flags, 'model')
+  const visionConfigId = flagNum(flags, 'vision-config') || flagNum(flags, 'config')
+  const videoModel = flagStr(flags, 'video-model')
+  const videoConfigId = flagNum(flags, 'video-config')
+
+  const sbs = await client.request<any[]>('GET', `/episodes/${episodeId}/storyboards`)
+  const targets = shotNums?.length
+    ? sbs.filter((sb: any) => shotNums.includes(Number(sb.storyboard_number)) || shotNums.includes(Number(sb.id)))
+    : sbs
+
+  const results: any[] = []
+  const errors: any[] = []
+  for (const sb of targets) {
+    try {
+      const res = await client.request<any>('POST', `/storyboards/${sb.id}/rewrite-video-prompt`, {
+        ...(visionModel ? { vision_model: visionModel } : {}),
+        ...(visionConfigId ? { vision_config_id: visionConfigId } : {}),
+        ...(videoModel ? { video_model: videoModel } : {}),
+        ...(videoConfigId ? { video_config_id: videoConfigId } : {}),
+      }, 180_000)
+      results.push({
+        storyboard_id: sb.id,
+        storyboard_number: sb.storyboard_number,
+        duration: sb.duration,
+        vision_model: res.vision_model,
+        used_vision: res.used_vision,
+        image_count: res.image_count,
+        matched_skills: res.matched_skills || [],
+        video_prompt: res.video_prompt,
+      })
+    } catch (err: any) {
+      errors.push({ storyboard_id: sb.id, storyboard_number: sb.storyboard_number, error: err?.message })
+    }
+  }
+  return { episode_id: episodeId, rewritten: results, errors }
 }
 
 async function handleEditPatchClip(client: StudioClient, episodeId: number, flags: Record<string, string | boolean>) {
@@ -458,8 +765,8 @@ async function handleEditPatchClip(client: StudioClient, episodeId: number, flag
   const clip = (timeline.videoClips || []).find((c: any) => Number(c.storyboardNumber) === shotNum)
   if (!clip) throw new Error(`时间线中未找到分镜 #${shotNum}`)
 
-  if (trimIn !== undefined) clip.trimInSec = trimIn
-  if (trimOut !== undefined) clip.trimOutSec = trimOut
+  if (trimIn !== undefined) clip.inSec = trimIn
+  if (trimOut !== undefined) clip.outSec = trimOut
   if (speed !== undefined) clip.speed = speed
 
   const saved = await client.request<any>('PUT', `/timeline/episodes/${episodeId}`, { timeline })
@@ -523,8 +830,32 @@ async function handlePipelineRun(client: StudioClient, episodeId: number, flags:
   const assetGen = await handleAssetsGenerate(client, episodeId, { 'only-missing': true, wait: true, 'retry-max': '3' })
   stepsLog.push({ step: 'assets_generate', ...assetGen })
 
-  const voiceGen = await handleVoiceDesign(client, { episode: String(episodeId), 'only-missing': true })
-  stepsLog.push({ step: 'voice_design', ...voiceGen })
+  let voiceGen: any = null
+  try {
+    voiceGen = await handleVoiceDesign(client, { episode: String(episodeId), 'only-missing': true })
+    stepsLog.push({ step: 'voice_design', ...voiceGen })
+  } catch (err: any) {
+    return {
+      status: 'blocked_voice_design',
+      episode_id: episodeId,
+      message: `角色参考音色设计失败，流水线已阻断（严禁跳过角色音色直接拆解无声分镜）：${err?.message || 'unknown'}`,
+      error_code: err?.errorCode,
+      activation_url: err?.activationUrl,
+      steps: stepsLog,
+    }
+  }
+  const charsAfterVoice = await client.request<any[]>('GET', `/episodes/${episodeId}/characters`)
+  const unboundVoices = charsAfterVoice.filter((c: any) => !c.voice_audio_url)
+  if ((voiceGen?.errors?.length || 0) > 0 || unboundVoices.length > 0) {
+    return {
+      status: 'blocked_voice_design',
+      episode_id: episodeId,
+      message: `仍有 ${unboundVoices.length} 个角色未绑定参考音色（${unboundVoices.map((c: any) => c.name).join('、')}），请先用 ./pds voice design 或 ./pds voice bind 完成绑定后再继续分镜制作。`,
+      unbound_characters: unboundVoices.map((c: any) => ({ id: c.id, name: c.name })),
+      voice_errors: voiceGen?.errors || [],
+      steps: stepsLog,
+    }
+  }
 
   // 3. 资产三层质检拼图
   const assetQa = await client.request<any>('POST', `/qa/episodes/${episodeId}/assets`, {})
@@ -542,27 +873,25 @@ async function handlePipelineRun(client: StudioClient, episodeId: number, flags:
     }
   }
 
-  // 4. 分镜拆解 + 视频提示词
+  // 4. 分镜拆解（模型感知动态时长 + 多格故事板提示词）
   const sbs0 = await client.request<any[]>('GET', `/episodes/${episodeId}/storyboards`)
   if (!sbs0.length) {
     const { drama } = await getEpisodeContext(client, episodeId)
     await client.streamAgent('storyboard_breaker', {
       drama_id: drama.id,
       episode_id: episodeId,
-      message: '请将当前剧集剧本拆解为完整分镜列表并保存。',
+      message: '请将当前剧集剧本拆解为完整分镜列表（按视频模型能力与镜头信息量动态设定合理时长，并生成多格分镜故事板 image_prompt 与高密度 video_prompt）并保存。',
     })
     stepsLog.push({ step: 'storyboards_decompose', status: 'done' })
   }
-  await client.request('POST', `/episodes/${episodeId}/generate-video-prompts`, {})
-  const vpDeadline = Date.now() + 180_000
-  while (Date.now() < vpDeadline) {
-    await sleep(2500)
-    const vpSt = await client.request<any>('GET', `/episodes/${episodeId}/video-prompts-status`)
-    if (vpSt?.status !== 'running') break
-  }
-  stepsLog.push({ step: 'video_prompts', status: 'done' })
 
-  // 5. 生成缺失分镜视频（受 2 次熔断上限保护）
+  // 4.5 生成缺失的多格分镜故事板并自动 VLM 看图精写高密度 video_prompt + 故事板质检联排图
+  const sbGen = await handleShotsGenerateStoryboards(client, episodeId, { wait: true })
+  stepsLog.push({ step: 'shots_generate_storyboards', ...sbGen })
+  const sbQa = await client.request<any>('POST', `/qa/episodes/${episodeId}/storyboards`, {})
+  stepsLog.push({ step: 'qa_storyboards', summary: sbQa.summary, duration_stats: sbQa.duration_stats, contact_sheets: sbQa.contact_sheets })
+
+  // 5. 生成缺失分镜视频（@故事板 + 资产参考图 + 角色音色，受 2 次熔断上限保护）
   const vidGen = await handleShotsGenerate(client, episodeId, 'video', { 'only-missing': true, wait: true, 'retry-max': '2' })
   stepsLog.push({ step: 'shots_generate_videos', ...vidGen })
 
@@ -597,30 +926,48 @@ async function handlePipelineRun(client: StudioClient, episodeId: number, flags:
 }
 
 function printHelp() {
-  console.log(`Personal Drama Studio CLI (pds)
+  console.log(`Tuotu Drama Studio CLI (pds)
 
 用法: ./pds <command> [subcommand] [options] [--json]
 
 常用命令:
-  doctor                                       检查服务连通性、5类 AI 服务配置及模型开通状态
+  doctor                                       检查服务连通性、5类 AI 服务配置及当前默认模型渠道状态
+  models [--type text|image|video] [--verify] [--deep] [--only-available]
+                                               实时拉取网关当前模型并探测渠道可用性（不依赖静态列表）
   config list [--type text|image|video|tts|music]
   config test <configId>                       探测指定 AI 配置端点
+  config set-default --type <t> --model <id> [--config <configId>]
+                                               动态切换（或追加置顶）该类型的全局首选默认模型
   drama list | get <id> | create --title <t> [--style <s>] [--desc <d>]
   episode list --drama <id> | status <id> | create --drama <id> --title <t> [--script-file <path>]
   script rewrite --episode <id> [--instruction "..."]
   assets extract --episode <id> [--targets characters,scenes,props] [--wait]
   assets generate --episode <id> [--only-missing] [--retry-max 3] [--wait]
-  voice design --episode <id> [--character <id>] [--only-missing] [--prompt "..."] [--text "..."]
-  storyboards list --episode <id> | decompose --episode <id> | prompts --episode <id> [--wait]
+  voice list --drama <id> | --episode <id>     查看整剧/单集全部角色的参考音色绑定状态
+  voice design --drama <id> | --episode <id> | --character <id> [--only-missing] [--prompt "..."] [--text "..."] [--config <id>]
+  voice bind --character <id> --file <path>    将本地 MP3/WAV/M4A 音频文件直接上传并绑定到指定角色
+  storyboards list --episode <id> | decompose --episode <id> [--video-model <m>] | prompts --episode <id> [--force] [--shots 1,3] [--wait]
+  storyboards rewrite-prompts --episode <id> [--shots 1,3] [--vision-model <m>]
+                                               由多模态视觉模型同时读取多格故事板图+资产参考图，重写高密度 video_prompt
   storyboards update <storyboardId> [--image-prompt "..."] [--video-prompt "..."] [--duration 5]
-  shots generate-images --episode <id> [--shots 1,3] [--only-missing] [--retry-max 3] [--wait]
-  shots generate-videos --episode <id> [--shots 1,3] [--only-missing] [--retry-max 2] [--wait]
+  shots generate-storyboards --episode <id> [--shots 1,3] [--no-auto-rewrite] [--force] [--wait]
+                                               生成多格分镜故事板图（默认成图后自动 VLM 看图重写视频提示词）
+  shots generate-images --episode <id> [--shots 1,3] [--model <id>] [--wait]
+                                               同 generate-storyboards
+  shots generate-videos --episode <id> [--shots 1,3] [--model <id>] [--only-missing] [--retry-max 2] [--wait]
   qa assets --episode <id>                     生成资产硬指标报告 + 高清资产总览联排图
+  qa storyboards --episode <id> [--shots 1,2]  生成多格故事板质检报告 + 参考图对比联排图
   qa videos --episode <id> [--shots 1,2]       生成视频探针报告 + 分页参考对比联排图（每页5镜）
   bgm list | generate --mood <mood> --prompt "..." [--title "..."] [--duration 35]
   edit analyze --episode <id>                  智能时间线分析
   edit patch-clip --episode <id> --shot <num> [--trim-in 0.2] [--trim-out 4.1] [--speed 1.05]
   edit render --episode <id> [--wait]          渲染精剪成片 MP4
+  skills list [--only-enabled] [--scope library|agent]
+                                               查看所有技能（含开启/关闭状态、触发词与参考文档数）
+  skills enable <id> | disable <id>            开启或关闭指定技能（关闭后 Agent 与 VLM 均不可见/不可用）
+  skills import --file <absZipPath> [--disable]
+                                               一键导入 .zip 技能包到全局扩展技能库（默认开启）
+  skills read <id> [--ref <relPath>]           按需读取指定技能的 SKILL.md 正文或 references/ 参考子文档
   pipeline run --episode <id> [--until assets|final] [--auto]
 `)
 }
@@ -641,6 +988,8 @@ async function main() {
 
   if (cmd === 'doctor') {
     output = await handleDoctor(client)
+  } else if (cmd === 'models') {
+    output = await handleModelsDiscover(client, flags)
   } else if (cmd === 'config') {
     if (sub === 'list') {
       const t = flagStr(flags, 'type')
@@ -654,7 +1003,10 @@ async function main() {
         provider: cfg.provider,
         base_url: cfg.base_url,
         model: Array.isArray(cfg.model) ? cfg.model[0] : '',
+        verify_model: flagBool(flags, 'verify'),
       })
+    } else if (sub === 'set-default') {
+      output = await handleConfigSetDefault(client, flags)
     } else {
       throw new Error(`未知 config 子命令: ${sub}`)
     }
@@ -680,6 +1032,11 @@ async function main() {
     } else if (sub === 'status') {
       const epId = Number(arg3 || flagNum(flags, 'episode') || flagNum(flags, 'id'))
       output = await client.request('GET', `/episodes/${epId}/pipeline-status`)
+    } else if (sub === 'get') {
+      const epId = Number(arg3 || flagNum(flags, 'episode') || flagNum(flags, 'id'))
+      const ctx = await getEpisodeContext(client, epId)
+      const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+      output = { drama_id: ctx.drama.id, drama_title: ctx.drama.title, episode: ctx.episode, storyboard_count: sbs.length, storyboards: sbs }
     } else if (sub === 'create') {
       const dramaId = flagNum(flags, 'drama')
       const created = await client.request<any>('POST', '/episodes', {
@@ -729,25 +1086,53 @@ async function main() {
     } else {
       throw new Error(`未知 assets 子命令: ${sub}`)
     }
-  } else if (cmd === 'voice' && sub === 'design') {
-    output = await handleVoiceDesign(client, flags)
+  } else if (cmd === 'voice') {
+    if (sub === 'list') {
+      output = await handleVoiceList(client, flags)
+    } else if (sub === 'design') {
+      output = await handleVoiceDesign(client, flags)
+    } else if (sub === 'bind') {
+      output = await handleVoiceBind(client, flags)
+    } else {
+      throw new Error(`未知 voice 子命令: ${sub}（支持 list | design | bind）`)
+    }
   } else if (cmd === 'storyboards') {
     if (sub === 'list') {
       const epId = flagNum(flags, 'episode') || Number(arg3)
       output = await client.request('GET', `/episodes/${epId}/storyboards`)
-    } else if (sub === 'decompose') {
+    } else if (sub === 'decompose' || sub === 'breakdown') {
       const epId = flagNum(flags, 'episode') || Number(arg3)
       const { drama } = await getEpisodeContext(client, epId)
+      const videoModel = flagStr(flags, 'video-model')
+      const videoConfigId = flagNum(flags, 'video-config')
       output = await client.streamAgent('storyboard_breaker', {
         drama_id: drama.id,
         episode_id: epId,
-        message: '请将当前剧本拆解为完整分镜并保存。',
+        ...(videoModel ? { video_model: videoModel } : {}),
+        ...(videoConfigId ? { video_config_id: videoConfigId } : {}),
+        message: '请将当前剧本拆解为完整分镜（按视频模型能力与镜头信息量动态设定合理时长，严禁全员 9 秒，并同步生成多格分镜故事板 image_prompt 与高密度 video_prompt）并保存。',
       })
+    } else if (sub === 'rewrite-prompts') {
+      const epId = flagNum(flags, 'episode') || Number(arg3)
+      output = await handleStoryboardsRewritePrompts(client, epId, flags)
     } else if (sub === 'prompts') {
       const epId = flagNum(flags, 'episode') || Number(arg3)
-      const start = await client.request('POST', `/episodes/${epId}/generate-video-prompts`, {})
+      const force = flagBool(flags, 'force')
+      const requestedShots = parseNumberList(flagStr(flags, 'shots'))
+      let storyboardIds: number[] | undefined
+      if (force || requestedShots) {
+        const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+        if (requestedShots) {
+          storyboardIds = sbs
+            .filter((sb: any) => requestedShots.includes(Number(sb.storyboard_number)) || requestedShots.includes(Number(sb.id)))
+            .map((sb: any) => Number(sb.id))
+        } else {
+          storyboardIds = sbs.map((sb: any) => Number(sb.id))
+        }
+      }
+      const start = await client.request('POST', `/episodes/${epId}/generate-video-prompts`, storyboardIds?.length ? { storyboard_ids: storyboardIds } : {})
       if (flagBool(flags, 'wait')) {
-        const deadline = Date.now() + 180_000
+        const deadline = Date.now() + 240_000
         while (Date.now() < deadline) {
           await sleep(2500)
           const st = await client.request<any>('GET', `/episodes/${epId}/video-prompts-status`)
@@ -771,8 +1156,8 @@ async function main() {
     }
   } else if (cmd === 'shots') {
     const epId = flagNum(flags, 'episode') || Number(arg3)
-    if (sub === 'generate-images') {
-      output = await handleShotsGenerate(client, epId, 'image', flags)
+    if (sub === 'generate-storyboards' || sub === 'generate-images') {
+      output = await handleShotsGenerateStoryboards(client, epId, flags)
     } else if (sub === 'generate-videos') {
       output = await handleShotsGenerate(client, epId, 'video', flags)
     } else {
@@ -782,6 +1167,12 @@ async function main() {
     const epId = flagNum(flags, 'episode') || Number(arg3)
     if (sub === 'assets') {
       output = await client.request('POST', `/qa/episodes/${epId}/assets`, {}, 180_000)
+    } else if (sub === 'storyboards') {
+      const shotIds = parseNumberList(flagStr(flags, 'shots'))
+      output = await client.request('POST', `/qa/episodes/${epId}/storyboards`, {
+        storyboard_ids: shotIds,
+        shots_per_sheet: flagNum(flags, 'per-sheet') || 4,
+      }, 180_000)
     } else if (sub === 'videos') {
       const shotIds = parseNumberList(flagStr(flags, 'shots'))
       output = await client.request('POST', `/qa/episodes/${epId}/videos`, {
@@ -819,6 +1210,55 @@ async function main() {
       output = await handleEditRender(client, epId, flagBool(flags, 'wait'))
     } else {
       throw new Error(`未知 edit 子命令: ${sub}`)
+    }
+  } else if (cmd === 'skills') {
+    if (sub === 'list') {
+      const q = new URLSearchParams()
+      const lang = flagStr(flags, 'lang')
+      const scope = flagStr(flags, 'scope')
+      if (lang) q.set('lang', lang)
+      if (flagBool(flags, 'only-enabled')) q.set('only_enabled', '1')
+      if (scope) q.set('scope', scope)
+      output = await client.request('GET', `/skills${q.size ? `?${q.toString()}` : ''}`)
+    } else if (sub === 'enable' || sub === 'disable') {
+      const id = arg3 || flagStr(flags, 'id')
+      if (!id) throw new Error(`请指定要${sub === 'enable' ? '开启' : '关闭'}的 Skill ID，例如 library/micro-expression-video-generator`)
+      output = await client.request('POST', '/skills/toggle', { id, enabled: sub === 'enable' })
+    } else if (sub === 'import') {
+      const filePath = flagStr(flags, 'file') || arg3
+      if (!filePath) throw new Error('请通过 --file <absZipPath> 指定 .zip 技能包路径')
+      output = await client.request('POST', '/skills/import-zip', {
+        file_path: path.resolve(filePath),
+        enabled: !flagBool(flags, 'disable'),
+        overwrite: !flagBool(flags, 'no-overwrite'),
+      }, 120_000)
+    } else if (sub === 'read') {
+      const id = arg3 || flagStr(flags, 'id')
+      if (!id) throw new Error('请指定要读取的 Skill ID，例如 library/micro-expression-video-generator')
+      const refPath = flagStr(flags, 'ref')
+      if (refPath) {
+        output = await client.request(
+          'GET',
+          `/skills/reference?id=${encodeURIComponent(id)}&path=${encodeURIComponent(refPath)}`,
+        )
+      } else {
+        const lang = flagStr(flags, 'lang')
+        const q = lang ? `?lang=${encodeURIComponent(lang)}` : ''
+        const [detail, all] = await Promise.all([
+          client.request<any>('GET', `/skills/${id}${q}`),
+          client.request<any[]>('GET', `/skills${q}`),
+        ])
+        const meta = Array.isArray(all) ? all.find((s: any) => s.id === id) : null
+        output = {
+          ...detail,
+          name: meta?.name,
+          description: meta?.description,
+          trigger_words: meta?.trigger_words || [],
+          reference_files: meta?.reference_files || [],
+        }
+      }
+    } else {
+      throw new Error(`未知 skills 子命令: ${sub}（支持 list | enable | disable | import | read）`)
     }
   } else if (cmd === 'pipeline' && sub === 'run') {
     const epId = flagNum(flags, 'episode') || Number(arg3)

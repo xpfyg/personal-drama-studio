@@ -7,7 +7,7 @@
         </div>
         <div>
           <div class="dialog-title">{{ isZh ? '实例访问保护' : 'Access Protected' }}</div>
-          <div class="auth-lock-sub">{{ isZh ? '当前服务已启用访问口令，请输入口令解锁工作台' : 'Enter the server access token to unlock Personal Drama Studio' }}</div>
+          <div class="auth-lock-sub">{{ isZh ? '当前服务已启用访问口令，请输入口令解锁工作台' : 'Enter the server access token to unlock Tuotu Drama Studio' }}</div>
         </div>
       </div>
       <div class="dialog-body">

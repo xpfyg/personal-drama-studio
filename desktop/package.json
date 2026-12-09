@@ -1,10 +1,10 @@
 {
-  "name": "personal-drama-studio-desktop",
-  "productName": "HuobaoDrama",
-  "version": "5.0.5",
+  "name": "tuotu-drama-studio-desktop",
+  "productName": "TuotuDrama",
+  "version": "1.0.0",
   "private": true,
-  "description": "个人短剧工作台桌面版（Electron 壳）",
-  "author": "Huobao",
+  "description": "拓途短剧工作台桌面版（Electron 壳）",
+  "author": "Tuotu",
   "main": "dist/main.js",
   "scripts": {
     "build:backend": "node scripts/build-backend.mjs",

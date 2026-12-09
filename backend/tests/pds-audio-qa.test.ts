@@ -29,13 +29,19 @@ test('BGM library has completely removed local procedural synth fallback', () =>
   assert.equal(inferMoodFromSceneText('地下室暗夜霓虹面具觉醒'), 'dark_suspense')
 })
 
-test('Multimodal QA and pds CLI enforce retry caps and contact sheet layout', () => {
+test('Multimodal QA and pds CLI enforce retry caps, voice gate, and contact sheet layout', () => {
   const qaSrc = read('src/services/multimodal-qa.ts')
   const cliSrc = read('src/cli/pds.ts')
+  const ttsSrc = read('src/services/tts-voice.ts')
   assert.match(qaSrc, /inspectEpisodeAssets/)
   assert.match(qaSrc, /inspectEpisodeVideos/)
   assert.match(qaSrc, /salvageable_by_trim/)
   assert.match(qaSrc, /PingFang SC/)
   assert.match(cliSrc, /checkpoint_asset_lock/)
+  assert.match(cliSrc, /blocked_voice_design/)
+  assert.match(cliSrc, /handleVoiceList/)
+  assert.match(cliSrc, /handleVoiceBind/)
   assert.match(cliSrc, /circuit_broken/)
+  assert.match(ttsSrc, /normalizeReferenceVoiceDuration/)
+  assert.match(ttsSrc, /detectCharacterLanguage/)
 })

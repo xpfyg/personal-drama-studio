@@ -1,5 +1,5 @@
 {
-  "name": "personal-drama-studio-frontend",
+  "name": "tuotu-drama-studio-frontend",
   "private": true,
   "type": "module",
   "scripts": {
@@ -7,7 +7,7 @@
     "build": "nuxt build",
     "generate": "nuxt generate",
     "preview": "nuxt preview",
-    "test": "node --test tests/prompt-mentions.test.mjs tests/useMedia-poster-bin.test.mjs tests/watch-async-result-timeout.test.mjs tests/optimization-features.test.mjs",
+    "test": "node --test tests/prompt-mentions.test.mjs tests/useMedia-poster-bin.test.mjs tests/watch-async-result-timeout.test.mjs tests/optimization-features.test.mjs tests/tuotu-rebrand-and-updater.test.mjs",
     "postinstall": "nuxt prepare"
   },
   "dependencies": {

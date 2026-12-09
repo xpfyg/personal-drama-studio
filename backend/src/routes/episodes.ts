@@ -6,6 +6,7 @@ import { toSnakeCaseArray, toSnakeCase } from '../utils/transform.js'
 import { getActiveConfigId } from '../services/ai.js'
 import { EXTRACT_TARGETS, getExtractionStatus, startExtraction, type ExtractTarget } from '../services/extraction.js'
 import { getVideoPromptBatchStatus, startVideoPromptBatch } from '../services/video-prompts.js'
+import { generateStoryboardSheet, getRewritingStoryboardIdsForEpisode } from '../services/storyboard-pipeline.js'
 import { captureScriptSnapshot, captureStoryboardsSnapshot, listEpisodeSnapshots, restoreEpisodeSnapshot, type SnapshotType } from '../services/snapshots.js'
 import { getStylingsByCharacterIds, serializeCharactersWithStylings } from '../services/character-stylings.js'
 
@@ -164,6 +165,67 @@ app.post('/:id/generate-video-prompts', async (c) => {
 app.get('/:id/video-prompts-status', async (c) => {
   const id = Number(c.req.param('id'))
   return success(c, getVideoPromptBatchStatus(id))
+})
+
+// POST /episodes/:id/generate-storyboard-images — 批量生成多格分镜故事板（默认成图后自动 VLM 看图重写 video_prompt）
+app.post('/:id/generate-storyboard-images', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, id))
+  if (!ep) return notFound(c, '剧集不存在')
+
+  const sbs = await db.select().from(schema.storyboards)
+    .where(eq(schema.storyboards.episodeId, id))
+    .orderBy(schema.storyboards.storyboardNumber)
+
+  const requestedIds: number[] | null = Array.isArray(body.storyboard_ids) && body.storyboard_ids.length
+    ? body.storyboard_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : null
+  const force = body.force === true
+  const autoRewritePrompt = body.auto_rewrite_prompt !== false
+
+  const targets = sbs.filter(sb => {
+    if (sb.deletedAt) return false
+    if (requestedIds) return requestedIds.includes(sb.id)
+    return force || !String(sb.composedImage || '').trim()
+  })
+
+  const taskIds: number[] = []
+  const submittedStoryboardIds: number[] = []
+  const errors: Array<{ storyboard_id: number; error: string }> = []
+  for (const sb of targets) {
+    try {
+      const res = await generateStoryboardSheet(sb.id, {
+        model: body.model || undefined,
+        configId: body.config_id ? Number(body.config_id) : undefined,
+        autoRewritePrompt,
+        visionModel: body.vision_model || undefined,
+        visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
+      })
+      taskIds.push(res.task_id)
+      submittedStoryboardIds.push(sb.id)
+    } catch (err: any) {
+      errors.push({ storyboard_id: sb.id, error: err?.message || '提交故事板生成失败' })
+    }
+  }
+
+  return success(c, {
+    episode_id: id,
+    task_ids: taskIds,
+    storyboard_ids: submittedStoryboardIds,
+    count: taskIds.length,
+    auto_rewrite_prompt: autoRewritePrompt,
+    errors,
+  })
+})
+
+// GET /episodes/:id/storyboard-rewrite-status — 查询当前正在自动执行 VLM 看图重写视频提示词的分镜 ID
+app.get('/:id/storyboard-rewrite-status', async (c) => {
+  const id = Number(c.req.param('id'))
+  return success(c, {
+    episode_id: id,
+    rewriting_storyboard_ids: getRewritingStoryboardIdsForEpisode(id),
+  })
 })
 
 // GET /episodes/:episode_id/storyboards

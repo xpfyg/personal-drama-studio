@@ -43,6 +43,8 @@ const MODEL_PROVIDER_HINTS: [RegExp, string][] = [
   [/kimi|moonshot/i, 'moonshot'],
   [/qwen|^wan[\d.-]/i, 'qwen'],
   [/glm|zhipu|chatglm/i, 'zhipu'],
+  [/^(?:doubao-)?(?:seedream|seedance)/i, 'volcengine'],
+  [/minimax/i, 'minimax'],
   [/grok/i, 'xai'],
   [/^(gpt|chatgpt|o[1-9])/i, 'openai'],
 ]

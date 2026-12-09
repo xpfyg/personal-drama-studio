@@ -11,13 +11,15 @@ import { readFileSync } from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
-// 双源：COS（国内直连）优先，GitHub（海外）兜底；HUOBAO_UPDATE_FEED 可整体覆盖
-const FEED_URLS = process.env.HUOBAO_UPDATE_FEED
-  ? [process.env.HUOBAO_UPDATE_FEED]
+// 公开分发仓库（项目源码保持私有，仅发布安装包与 latest.json 到公开仓库）
+const RELEASE_REPO = process.env.TUOTU_RELEASE_REPO || 'xpfyg/tuotu-drama-releases'
+const RELEASE_LATEST_PAGE = `https://github.com/${RELEASE_REPO}/releases/latest`
+const CUSTOM_FEED = process.env.TUOTU_UPDATE_FEED || process.env.HUOBAO_UPDATE_FEED
+const FEED_URLS = CUSTOM_FEED
+  ? [CUSTOM_FEED]
   : [
-    'https://installer.firemux.site/huobao-drama/latest.json',
-    'https://github.com/chatfire-AI/huobao-drama/releases/latest/download/latest.json',
-  ]
+      `https://github.com/${RELEASE_REPO}/releases/latest/download/latest.json`,
+    ]
 
 const WATCHTOWER_URL = process.env.HUOBAO_WATCHTOWER_URL?.replace(/\/+$/, '')
 const WATCHTOWER_TOKEN = process.env.HUOBAO_WATCHTOWER_TOKEN || ''
@@ -30,6 +32,7 @@ export interface ServerUpdateState {
   latestVersion?: string
   notes?: string
   error?: string
+  releaseUrl: string
   updateMode: ServerUpdateMode
 }
 
@@ -67,11 +70,12 @@ export function getServerUpdateState(): ServerUpdateState {
     latestVersion: lastState?.latestVersion,
     notes: lastState?.notes,
     error: lastState?.error,
+    releaseUrl: lastState?.releaseUrl ?? RELEASE_LATEST_PAGE,
     updateMode: updateMode(),
   }
 }
 
-/** POST /check — 拉取发布清单比较版本（双源依次尝试） */
+/** POST /check — 拉取发布清单比较版本 */
 export async function checkServerUpdate(): Promise<ServerUpdateState> {
   try {
     let feed: any
@@ -94,12 +98,14 @@ export async function checkServerUpdate(): Promise<ServerUpdateState> {
       currentVersion: currentVersion(),
       latestVersion,
       notes: feed.notes,
+      releaseUrl: `https://github.com/${RELEASE_REPO}/releases/tag/v${latestVersion}`,
     }
   } catch (err) {
     lastState = {
       status: 'error',
       currentVersion: currentVersion(),
       error: (err as Error).message,
+      releaseUrl: RELEASE_LATEST_PAGE,
     }
   }
   return getServerUpdateState()

@@ -5,7 +5,7 @@ import { success, notFound, created, badRequest, now } from '../utils/response.j
 import { toSnakeCase } from '../utils/transform.js'
 import { joinProviderUrl } from '../services/adapters/url.js'
 import { isOfficialProvider, parseConfigTemperature } from '../services/ai.js'
-import { getFiremuxPricingSnapshot, isFiremuxBaseUrl } from '../services/firemux-pricing.js'
+import { extractFiremuxOrigin, getFiremuxPricingSnapshot, isFiremuxBaseUrl, isTokensatuBaseUrl } from '../services/firemux-pricing.js'
 import { assertSafeProbeUrl, SsrfBlockedError } from '../utils/ssrf-guard.js'
 import { redactUrl, logTaskError, logTaskProgress, logTaskSuccess } from '../utils/task-logger.js'
 
@@ -36,6 +36,7 @@ function withParsedFields(r: any) {
     has_api_key: hasApiKey,
     api_key_masked: maskApiKey(r.apiKey),
     is_firemux: isFiremuxBaseUrl(r.baseUrl),
+    is_tokensatu: isTokensatuBaseUrl(r.baseUrl),
     model: r.model ? JSON.parse(r.model) : [],
     temperature: parseConfigTemperature(r.settings),
   }
@@ -66,7 +67,7 @@ function anthropicHeaders(apiKey?: string, withJson = false) {
   return headers
 }
 
-function buildProbe(serviceType: string, provider: string, baseUrl: string, model?: string, apiKey?: string) {
+function buildProbe(serviceType: string, provider: string, baseUrl: string, model?: string, apiKey?: string, verifyModel = false) {
   const p = provider.toLowerCase()
   const m = model || ''
 
@@ -100,6 +101,32 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
   }
 
   if (p === 'openai') {
+    if (verifyModel && m) {
+      if (serviceType === 'video') {
+        return {
+          method: 'POST',
+          url: joinProviderUrl(baseUrl, '/v1', '/videos'),
+          headers: bearerHeaders(apiKey, true),
+          body: { model: m },
+        }
+      }
+      if (serviceType === 'image') {
+        return {
+          method: 'POST',
+          url: joinProviderUrl(baseUrl, '/v1', '/images/generations'),
+          headers: bearerHeaders(apiKey, true),
+          body: { model: m },
+        }
+      }
+      if (serviceType === 'text') {
+        return {
+          method: 'POST',
+          url: joinProviderUrl(baseUrl, '/v1', '/chat/completions'),
+          headers: bearerHeaders(apiKey, true),
+          body: { model: m },
+        }
+      }
+    }
     return {
       method: 'GET',
       url: joinProviderUrl(baseUrl, '/v1', '/models'),
@@ -180,6 +207,97 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
   }
 }
 
+export type DiscoveredModelType = 'text' | 'image' | 'video' | 'tts' | 'music'
+
+const CHANNEL_UNAVAILABLE_RE = /No available channel|model_not_found|InvalidEndpointOrModel\.NotFound|does not exist/i
+const UPSTREAM_UNAVAILABLE_RE = /Arrearage|overdue-payment|not activated|InvalidApiKey|insufficient balance|余额不足/i
+
+/** 根据网关元数据（New API /api/pricing）与模型名启发式推断服务类型 */
+export function inferDiscoveredModelType(
+  modelId: string,
+  meta?: {
+    tags?: string
+    supported_endpoint_types?: string[]
+    billing_usage_schema?: Record<string, any> | null
+  } | null,
+): DiscoveredModelType {
+  const eps = Array.isArray(meta?.supported_endpoint_types) ? meta!.supported_endpoint_types : []
+  const schemaKeys = meta?.billing_usage_schema && typeof meta.billing_usage_schema === 'object'
+    ? Object.keys(meta.billing_usage_schema)
+    : []
+  const tags = String(meta?.tags || '')
+
+  if (
+    eps.includes('image-generation')
+    || schemaKeys.some(k => k === 'image_count' || k === 'images_above_1_5k' || k === 'images_up_to_1_5k')
+  ) {
+    return 'image'
+  }
+  if (
+    /视频|video/i.test(tags)
+    || schemaKeys.includes('video_input')
+    || (schemaKeys.includes('resolution') && schemaKeys.includes('seconds'))
+  ) {
+    return 'video'
+  }
+  if (/音乐|music/i.test(tags)) return 'music'
+  if (/语音合成|\btts\b/i.test(tags)) return 'tts'
+
+  if (/seedance|veo|kling|jimeng|sora|vidu|runway|luma|hailuo|pika|(?:^|[-_/])wan\d*.*video|happywan|cogvideo|hunyuan-video/i.test(modelId)) {
+    return 'video'
+  }
+  if (/seedream|image|dall-e|flux|midjourney|\bmj\b|ideogram|recraft|stable-diffusion|sdxl|kolors|banana/i.test(modelId)) {
+    return 'image'
+  }
+  if (/music|suno|udio|incho/i.test(modelId)) return 'music'
+  if (/\btts\b|voicedesign|speech-/i.test(modelId)) return 'tts'
+  return 'text'
+}
+
+export function evaluateOpenAIModelProbe(
+  status: number,
+  bodyText: string,
+  deep = false,
+): { available: boolean; code?: string; reason?: string } {
+  if (status === 503 || status === 404 || CHANNEL_UNAVAILABLE_RE.test(bodyText)) {
+    return { available: false, code: 'ChannelUnavailable', reason: extractProbeReason(bodyText, `HTTP ${status}`) }
+  }
+  if (status === 401 || status === 403 || status === 429 || UPSTREAM_UNAVAILABLE_RE.test(bodyText)) {
+    return { available: false, code: 'UpstreamUnavailable', reason: extractProbeReason(bodyText, `HTTP ${status}`) }
+  }
+  if (deep) {
+    return status === 200
+      ? { available: true }
+      : { available: false, code: 'ProbeFailed', reason: extractProbeReason(bodyText, `HTTP ${status}`) }
+  }
+  if (status === 200 || status === 204 || status === 400) {
+    return { available: true }
+  }
+  return { available: false, code: 'ProbeFailed', reason: extractProbeReason(bodyText, `HTTP ${status}`) }
+}
+
+function extractProbeReason(bodyText: string, fallback: string): string {
+  try {
+    const parsed = JSON.parse(bodyText)
+    const msg = parsed?.error?.message || parsed?.message
+    if (typeof msg === 'string' && msg.trim()) return msg.trim().slice(0, 180)
+  } catch { /* non-JSON */ }
+  return (bodyText || fallback).trim().slice(0, 180)
+}
+
+async function runWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let nextIdx = 0
+  const workers = Array.from({ length: Math.min(limit, Math.max(1, items.length)) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++
+      results[idx] = await fn(items[idx])
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
 // GET /ai-configs?service_type=text
 app.get('/', async (c) => {
   const serviceType = c.req.query('service_type')
@@ -216,7 +334,8 @@ app.post('/', async (c) => {
   if (!resolvedApiKey && body.reuse_key_from_config_id) {
     const [donor] = await db.select().from(schema.aiServiceConfigs)
       .where(eq(schema.aiServiceConfigs.id, Number(body.reuse_key_from_config_id)))
-    if (donor?.apiKey && isFiremuxBaseUrl(donor.baseUrl) && isFiremuxBaseUrl(body.base_url)) {
+    const donorOrigin = extractFiremuxOrigin(donor?.baseUrl)
+    if (donor?.apiKey && donorOrigin && donorOrigin === extractFiremuxOrigin(body.base_url)) {
       resolvedApiKey = donor.apiKey
     }
   }
@@ -259,7 +378,8 @@ app.post('/test', async (c) => {
   }
 
   const model = Array.isArray(body.model) ? body.model[0] : body.model
-  const probe = buildProbe(body.service_type, body.provider, body.base_url, model, effectiveApiKey)
+  const verifyModel = body.verify_model === true
+  const probe = buildProbe(body.service_type, body.provider, body.base_url, model, effectiveApiKey, verifyModel)
   const probeUrl = redactUrl(probe.url)
 
   try {
@@ -286,6 +406,30 @@ app.post('/test', async (c) => {
     })
     const text = await resp.text()
     const isModelNotOpen = resp.status === 404 && /ModelNotOpen/i.test(text)
+
+    if (verifyModel && body.provider.toLowerCase() === 'openai' && model) {
+      const evalRes = evaluateOpenAIModelProbe(resp.status, text, false)
+      const payload = {
+        ok: evalRes.available,
+        reachable: evalRes.available,
+        code: evalRes.code,
+        status: resp.status,
+        status_text: resp.statusText,
+        method: probe.method,
+        url: probeUrl,
+        message: evalRes.available
+          ? `模型 ${model} 渠道可用`
+          : `模型 ${model} 当前不可用（${evalRes.reason || `HTTP ${resp.status}`}），请运行 ./pds models --type ${body.service_type} --verify 查询当前可用模型并切换`,
+        response_preview: text.slice(0, 240),
+      }
+      if (evalRes.available) {
+        logTaskSuccess('AIConfig', 'probe-done', { provider: body.provider, model, status: resp.status, url: probeUrl })
+      } else {
+        logTaskError('AIConfig', 'probe-unexpected', { provider: body.provider, model, status: resp.status, url: probeUrl })
+      }
+      return success(c, payload)
+    }
+
     const reachable = isModelNotOpen || [200, 204, 400, 401, 403].includes(resp.status)
     const payload = {
       ok: resp.ok,
@@ -331,6 +475,215 @@ app.post('/test', async (c) => {
       response_preview: '',
     })
   }
+})
+
+// POST /ai-configs/models — 实时查询网关当前可用模型（不暴露明文 API Key，支持零计费渠道探测）
+app.post('/models', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const requestedType = typeof body.service_type === 'string' && body.service_type.trim()
+    ? body.service_type.trim().toLowerCase()
+    : undefined
+  const verify = body.verify === true || body.deep === true
+  const deep = body.deep === true
+
+  const allRows = await db.select().from(schema.aiServiceConfigs)
+  const activeSorted = allRows
+    .filter(r => r.isActive)
+    .sort((a, b) => (b.priority || 0) - (a.priority || 0))
+
+  const configuredByType: Record<string, any> = {}
+  for (const stype of ['text', 'image', 'video', 'tts', 'music']) {
+    const top = activeSorted.find(r => r.serviceType === stype)
+    if (!top) continue
+    const models: string[] = top.model ? JSON.parse(top.model) : []
+    configuredByType[stype] = {
+      config_id: top.id,
+      name: top.name,
+      provider: top.provider,
+      base_url: top.baseUrl,
+      is_tokensatu: isTokensatuBaseUrl(top.baseUrl),
+      default_model: models[0] || null,
+      models,
+    }
+  }
+
+  let target = body.config_id
+    ? allRows.find(r => r.id === Number(body.config_id))
+    : undefined
+  if (!target && requestedType) {
+    target = activeSorted.find(r => r.serviceType === requestedType)
+  }
+  if (!target) {
+    target = activeSorted.find(r => isTokensatuBaseUrl(r.baseUrl))
+      || activeSorted.find(r => (r.provider || '').toLowerCase() === 'openai')
+      || activeSorted[0]
+  }
+  if (!target) return badRequest(c, '尚未配置任何启用的 AI 服务')
+
+  const targetModels: string[] = target.model ? JSON.parse(target.model) : []
+  const provider = (target.provider || '').toLowerCase()
+  const baseUrl = String(target.baseUrl || '').trim()
+
+  if (provider !== 'openai' || !baseUrl) {
+    return success(c, {
+      gateway: {
+        config_id: target.id,
+        name: target.name,
+        provider: target.provider,
+        base_url: baseUrl,
+        is_tokensatu: isTokensatuBaseUrl(baseUrl),
+        live_discovery_supported: false,
+      },
+      configured_by_type: configuredByType,
+      total_remote_models: targetModels.length,
+      models: targetModels.map((id, idx) => ({
+        id,
+        inferred_type: (target!.serviceType || 'text') as DiscoveredModelType,
+        configured: true,
+        is_default: idx === 0,
+        available: null,
+        reason: null,
+        tags: '',
+        description: '',
+      })),
+    })
+  }
+
+  const modelsUrl = joinProviderUrl(baseUrl, '/v1', '/models')
+  try {
+    await assertSafeProbeUrl(modelsUrl)
+  } catch (err) {
+    if (err instanceof SsrfBlockedError) return badRequest(c, err.message)
+    throw err
+  }
+
+  const modelsResp = await fetch(modelsUrl, {
+    method: 'GET',
+    headers: bearerHeaders(target.apiKey),
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!modelsResp.ok) {
+    const errText = await modelsResp.text()
+    return badRequest(c, `拉取网关模型列表失败 (HTTP ${modelsResp.status}): ${extractProbeReason(errText, modelsResp.statusText)}`)
+  }
+  const modelsJson = await modelsResp.json() as any
+  const remoteList: any[] = Array.isArray(modelsJson?.data) ? modelsJson.data : []
+
+  // 可选拉取 New API /api/pricing 元数据（标签、端点类型、计费 schema），提高未知新模型的类型分类准确度
+  const pricingMeta = new Map<string, any>()
+  try {
+    const origin = new URL(baseUrl).origin
+    const pricingUrl = `${origin}/api/pricing`
+    await assertSafeProbeUrl(pricingUrl)
+    const pResp = await fetch(pricingUrl, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(5_000) })
+    if (pResp.ok) {
+      const pJson = await pResp.json() as any
+      for (const item of Array.isArray(pJson?.data) ? pJson.data : []) {
+        if (item?.model_name) pricingMeta.set(String(item.model_name), item)
+      }
+    }
+  } catch { /* 非 New API 网关或超时时静默跳过 */ }
+
+  // 汇总同 baseUrl 下所有启用配置已收纳的模型，标记 configured / is_default
+  const sameOriginConfigs = activeSorted.filter(r => {
+    try { return new URL(r.baseUrl).origin === new URL(baseUrl).origin } catch { return r.id === target!.id }
+  })
+  const configuredSet = new Set<string>()
+  const defaultSet = new Set<string>()
+  for (const cfg of sameOriginConfigs) {
+    const list: string[] = cfg.model ? JSON.parse(cfg.model) : []
+    for (const m of list) configuredSet.add(m)
+    if (configuredByType[cfg.serviceType]?.config_id === cfg.id && list[0]) {
+      defaultSet.add(`${cfg.serviceType}:${list[0]}`)
+    }
+  }
+
+  let discovered = remoteList
+    .map((m: any) => {
+      const id = String(m?.id || '').trim()
+      if (!id) return null
+      const meta = pricingMeta.get(id)
+      const inferred_type = inferDiscoveredModelType(id, {
+        tags: meta?.tags,
+        supported_endpoint_types: meta?.supported_endpoint_types || m?.supported_endpoint_types,
+        billing_usage_schema: meta?.billing_usage_schema,
+      })
+      return {
+        id,
+        inferred_type,
+        configured: configuredSet.has(id),
+        is_default: defaultSet.has(`${inferred_type}:${id}`),
+        available: null as boolean | null,
+        code: undefined as string | undefined,
+        reason: null as string | null,
+        tags: String(meta?.tags || ''),
+        description: String(meta?.description || '').replace(/\s+/g, ' ').slice(0, 120),
+      }
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+
+  if (requestedType) {
+    discovered = discovered.filter(item => item.inferred_type === requestedType)
+  }
+
+  if (verify && discovered.length > 0) {
+    discovered = await runWithConcurrency(discovered, 6, async (item) => {
+      try {
+        if (item.inferred_type === 'text' && deep) {
+          const url = joinProviderUrl(baseUrl, '/v1', '/chat/completions')
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: bearerHeaders(target!.apiKey, true),
+            body: JSON.stringify({
+              model: item.id,
+              messages: [{ role: 'user', content: '1' }],
+              max_tokens: 1,
+              thinking: { type: 'disabled' },
+              enable_thinking: false,
+            }),
+            redirect: 'error',
+            signal: AbortSignal.timeout(12_000),
+          })
+          const txt = await resp.text()
+          const ev = evaluateOpenAIModelProbe(resp.status, txt, true)
+          return { ...item, available: ev.available, code: ev.code, reason: ev.reason || null }
+        }
+        const probe = buildProbe(item.inferred_type, 'openai', baseUrl, item.id, target!.apiKey, true)
+        if (probe.method === 'GET') {
+          return { ...item, available: true }
+        }
+        const resp = await fetch(probe.url, {
+          method: probe.method,
+          headers: probe.headers,
+          body: probe.body ? JSON.stringify(probe.body) : undefined,
+          redirect: 'error',
+          signal: AbortSignal.timeout(12_000),
+        })
+        const txt = await resp.text()
+        const ev = evaluateOpenAIModelProbe(resp.status, txt, false)
+        return { ...item, available: ev.available, code: ev.code, reason: ev.reason || null }
+      } catch (err: any) {
+        return { ...item, available: false, code: 'ProbeError', reason: String(err?.message || 'probe failed').slice(0, 120) }
+      }
+    })
+  }
+
+  return success(c, {
+    gateway: {
+      config_id: target.id,
+      name: target.name,
+      provider: target.provider,
+      base_url: baseUrl,
+      is_tokensatu: isTokensatuBaseUrl(baseUrl),
+      live_discovery_supported: true,
+    },
+    configured_by_type: configuredByType,
+    total_remote_models: remoteList.length,
+    verified: verify,
+    deep_verified: deep,
+    models: discovered,
+  })
 })
 
 // GET /ai-configs/firemux-pricing — 返回缓存/实时的 Firemux 模型价格表（供前端预估与单价提示）

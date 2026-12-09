@@ -42,9 +42,30 @@ export function safeTaskError(error: unknown): string {
     .slice(0, 600)
 }
 
+/** 仅当下载目标与配置 baseUrl 同源时附带 Bearer 鉴权，绝不向第三方预签名存储泄漏 API Key。 */
+export function resolveSameOriginAuthHeaders(
+  targetUrl: string,
+  baseUrl?: string | null,
+  apiKey?: string | null,
+): Record<string, string> | undefined {
+  const key = String(apiKey || '').trim()
+  const base = String(baseUrl || '').trim()
+  if (!key || !base) return undefined
+  try {
+    const targetOrigin = new URL(targetUrl).origin
+    const baseOrigin = new URL(base).origin
+    if (targetOrigin === baseOrigin) {
+      return { Authorization: `Bearer ${key}` }
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
 /** 下载到临时文件，校验容器头后原子改名；同任务重复恢复不会新增媒体文件。 */
 export async function downloadVideo(url: string, taskId: number, options: {
-  root?: string; attempts?: number; timeoutMs?: number; retryDelayMs?: number; maxBytes?: number
+  root?: string; attempts?: number; timeoutMs?: number; retryDelayMs?: number; maxBytes?: number; headers?: Record<string, string>
 } = {}): Promise<string> {
   const parsed = new URL(url)
   if (!['http:', 'https:'].includes(parsed.protocol)) throw new VideoDownloadError('download_url', 'Invalid video URL protocol')
@@ -57,7 +78,10 @@ export async function downloadVideo(url: string, taskId: number, options: {
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const signal = AbortSignal.timeout(options.timeoutMs ?? 120_000)
-      const resp = await fetch(url, { signal })
+      const resp = await fetch(url, {
+        signal,
+        ...(options.headers ? { headers: options.headers } : {}),
+      })
       if (!resp.ok) {
         await resp.body?.cancel()
         throw new VideoDownloadError('download_http', `Video download HTTP ${resp.status}`, [408, 429].includes(resp.status) || resp.status >= 500)

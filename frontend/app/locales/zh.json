@@ -1,7 +1,29 @@
 {
   "app": {
-    "title": "个人短剧工作台",
-    "updateAvailable": "发现新版本 v{version}，可在「设置 → 关于更新」中升级"
+    "title": "拓途短剧工作台",
+    "updateAvailable": "发现新版本 v{version}，点击右上角「更新」按钮即可一键升级"
+  },
+  "updater": {
+    "button": "更新",
+    "checking": "检查中…",
+    "availableShort": "新版本 v{v}",
+    "downloadingShort": "下载 {p}%",
+    "restartShort": "重启更新",
+    "panelTitle": "版本与更新",
+    "currentVersion": "当前版本 v{v}",
+    "latestVersion": "最新版本 v{v}",
+    "statusIdle": "点击检查最新版本，安装包托管于公开 GitHub 仓库。",
+    "statusUpToDate": "当前已是最新版本",
+    "statusAvailable": "发现新版本 v{v}",
+    "statusDownloading": "正在下载更新包… {p}%",
+    "statusDownloaded": "更新包校验通过，重启后自动完成替换安装（项目数据不受影响）。",
+    "statusError": "检查或更新失败",
+    "checkNow": "检查更新",
+    "downloadNow": "立即下载更新",
+    "restartNow": "立即重启安装",
+    "serverApplyNow": "一键更新容器",
+    "openReleasePage": "前往下载页",
+    "openSettings": "更多设置"
   },
   "characterVoice": {
     "title": "角色音色",
@@ -947,7 +969,7 @@
     "helpTitle": "使用引导",
     "index": {
       "welcome": {
-        "title": "👋 欢迎使用个人短剧工作台",
+        "title": "👋 欢迎使用拓途短剧工作台",
         "desc": "小说 → 剧本 → 资产 → 分镜 → 视频 → 成片，一站式 AI 短剧制作。先配置 AI 服务，再创建第一个项目。"
       },
       "create": {

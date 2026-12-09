@@ -21,6 +21,7 @@ const STEP_LABELS: Record<string, Record<string, string>> = {
     matching_bgm: '正在匹配或生成场次情绪配乐…',
     saving_timeline: '正在保存精剪时间线与字幕对齐…',
     rendering_final_cut: '正在使用 FFmpeg NLE 渲染精剪成片…',
+    activating_skill: '正在按场景激活已开启的扩展技能…',
   },
   en: {
     initializing: 'Connecting to model…',
@@ -38,15 +39,20 @@ const STEP_LABELS: Record<string, Record<string, string>> = {
     matching_bgm: 'Matching / generating mood BGM…',
     saving_timeline: 'Saving NLE timeline & aligned subtitles…',
     rendering_final_cut: 'Rendering final cut with FFmpeg NLE…',
+    activating_skill: 'Activating matching enabled skill…',
   },
 }
 
-function formatStepLabel(step: string, shotCount?: number): string {
+function formatStepLabel(step: string, shotCount?: number, skillId?: string): string {
   const lang = String(i18n.global.locale.value || 'zh').startsWith('zh') ? 'zh' : 'en'
   const dict = STEP_LABELS[lang] || STEP_LABELS.en
   const base = dict[step] || step
   if (step === 'saving_storyboards' && shotCount) {
     return lang === 'zh' ? `${base}（本批 ${shotCount} 镜）` : `${base} (${shotCount} shots)`
+  }
+  if (step === 'activating_skill' && skillId) {
+    const shortId = skillId.replace(/^library\//, '')
+    return lang === 'zh' ? `${base}（${shortId}）` : `${base} (${shortId})`
   }
   return base
 }
@@ -68,7 +74,7 @@ export function useAgent() {
     type: string,
     payload: Record<string, any>,
     onProgressRefresh?: () => void,
-  ): Promise<{ ok: boolean; cost?: any }> {
+  ): Promise<{ ok: boolean; cost?: any; invokedSkills?: Array<{ id: string; name?: string; reference?: string }> }> {
     activeController = new AbortController()
     const resp = await fetch(`/api/v1/agent/${type}/stream`, {
       method: 'POST',
@@ -91,6 +97,7 @@ export function useAgent() {
     let buffer = ''
     let finishedOk = false
     let finalCost: any = null
+    let finalInvokedSkills: Array<{ id: string; name?: string; reference?: string }> = []
 
     while (true) {
       const { value, done } = await reader.read()
@@ -118,7 +125,7 @@ export function useAgent() {
         if (eventName === 'start' && parsed?.step) {
           stepLabel.value = formatStepLabel(parsed.step)
         } else if (eventName === 'tool-call' && parsed?.step) {
-          stepLabel.value = formatStepLabel(parsed.step, parsed.shotCount)
+          stepLabel.value = formatStepLabel(parsed.step, parsed.shotCount, parsed.skillId)
         } else if (eventName === 'tool-result') {
           if (parsed?.refreshHint) onProgressRefresh?.()
         } else if (eventName === 'error') {
@@ -126,11 +133,12 @@ export function useAgent() {
         } else if (eventName === 'done') {
           finishedOk = true
           if (parsed?.cost) finalCost = parsed.cost
+          if (Array.isArray(parsed?.invokedSkills)) finalInvokedSkills = parsed.invokedSkills
         }
       }
     }
 
-    return { ok: finishedOk, cost: finalCost }
+    return { ok: finishedOk, cost: finalCost, invokedSkills: finalInvokedSkills }
   }
 
   async function run(
@@ -142,6 +150,7 @@ export function useAgent() {
     model?: string,
     configId?: number,
     onProgressRefresh?: () => void,
+    extraPayload?: Record<string, any>,
   ) {
     if (running.value) {
       toast.warning(i18n.global.t('composables.agent.busy'))
@@ -156,28 +165,37 @@ export function useAgent() {
       episode_id: episodeId,
       model: model || undefined,
       config_id: configId || undefined,
+      ...(extraPayload || {}),
     }
     try {
       let cost: any = null
+      let invokedSkills: Array<{ id: string; name?: string; reference?: string }> = []
       try {
         const res = await runStream(type, payload, onProgressRefresh)
         cost = res?.cost || null
+        invokedSkills = res?.invokedSkills || []
       } catch (streamErr: any) {
         if (streamErr?.name === 'AbortError') return
         // 若流式端点在极个别代理环境不支持，平滑降级至传统 /chat
         if (/HTTP 404|ReadableStream/i.test(String(streamErr?.message || ''))) {
           const res = await api.post<any>(`/agent/${type}/chat`, payload)
           cost = res?.cost || null
+          invokedSkills = Array.isArray(res?.invokedSkills) ? res.invokedSkills : []
         } else {
           throw streamErr
         }
       }
+      const uniqueSkillNames = [...new Set(invokedSkills.map(s => s.name || s.id.replace(/^library\//, '')).filter(Boolean))]
+      const lang = String(i18n.global.locale.value || 'zh').startsWith('zh') ? 'zh' : 'en'
+      const skillSuffix = uniqueSkillNames.length
+        ? (lang === 'zh' ? ` · 已调用技能：${uniqueSkillNames.join('、')}` : ` · Skills: ${uniqueSkillNames.join(', ')}`)
+        : ''
       if (cost && typeof cost.cost_usd === 'number' && cost.cost_usd > 0) {
         const tok = cost.usage?.total_tokens
         const tokText = tok ? `${(tok / 1000).toFixed(1)}K tok · ` : ''
-        toast.success(`${i18n.global.t('composables.agent.done')} · ${tokText}${formatCostPair(cost.cost_usd, cost.cost_cny, cost.exchange_rate)}`)
+        toast.success(`${i18n.global.t('composables.agent.done')}${skillSuffix} · ${tokText}${formatCostPair(cost.cost_usd, cost.cost_cny, cost.exchange_rate)}`)
       } else {
-        toast.success(i18n.global.t('composables.agent.done'))
+        toast.success(`${i18n.global.t('composables.agent.done')}${skillSuffix}`)
       }
       onDone?.()
     } catch (err: any) {

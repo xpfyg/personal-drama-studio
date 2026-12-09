@@ -6,7 +6,7 @@ import { db, getInsertId, schema } from '../db/index.js'
 import { and, desc, eq, gt, isNull, type SQL } from 'drizzle-orm'
 import fs from 'node:fs'
 import { getAbsolutePath } from '../utils/storage.js'
-import { downloadVideo, safeTaskError } from './video-download.js'
+import { downloadVideo, resolveSameOriginAuthHeaders, safeTaskError } from './video-download.js'
 import { fetchWithConnectRetry } from '../utils/http-client.js'
 import { prepareReferenceAudio, resolveReferenceAudioUrls } from './reference-audio.js'
 import { isMediaRelayReady, uploadLocalMediaToRelay } from './media-relay.js'
@@ -20,6 +20,7 @@ import { calculateFiremuxImageCost, calculateFiremuxVideoCost, isFiremuxBaseUrl,
 import { signPublicStaticUrl } from '../middleware/auth.js'
 import { buildChannelKey, defaultConcurrencyLimit, isChannelTaskActive, scheduleChannelTask } from './task-queue.js'
 import { logTaskError, logTaskPayload, logTaskProgress, logTaskStart, logTaskSuccess, logTaskWarn, redactUrl } from '../utils/task-logger.js'
+import { triggerAutoStoryboardPromptRewrite } from './storyboard-pipeline.js'
 
 type TaskType = 'image' | 'video'
 
@@ -80,6 +81,9 @@ interface GenerateImageParams {
   referenceImages?: string[]
   frameType?: string
   configId?: number
+  autoRewritePrompt?: boolean
+  visionModel?: string
+  visionConfigId?: number
 }
 
 interface GenerateVideoParams {
@@ -128,6 +132,9 @@ export async function generateImage(params: GenerateImageParams): Promise<number
     frameType: params.frameType,
     stylingId: params.stylingId,
     referenceImages: params.referenceImages,
+    autoRewritePrompt: params.autoRewritePrompt,
+    visionModel: params.visionModel,
+    visionConfigId: params.visionConfigId,
   })
 
   logTaskStart('ImageTask', 'enqueue', {
@@ -164,7 +171,7 @@ export async function generateVideo(params: GenerateVideoParams): Promise<number
       : await getActiveConfig('video')
     if (!config) throw new Error('未配置视频模型，请先到「设置」页添加并启用 AI 服务')
 
-    params.referenceAudioUrls = await prepareReferenceAudio(params.referenceAudioUrls, config.provider)
+    params.referenceAudioUrls = await prepareReferenceAudio(params.referenceAudioUrls, config.provider, params.model || config.model)
 
     const id = await createTask('video', config, {
       storyboardId: params.storyboardId,
@@ -331,7 +338,7 @@ async function processTask(id: number, config: AIConfig) {
       const resolvedReferenceImageUrls = await normalizeVideoReferenceUrls(params.referenceImageUrls)
       // 视频使用公网地址或云存储临时中转；短音色按厂商能力使用 data URL 或公网/中转地址。
       const resolvedReferenceVideoUrls = await resolvePublicMediaUrls(params.referenceVideoUrls, 'video')
-      const resolvedReferenceAudioUrls = await resolveReferenceAudioUrls(params.referenceAudioUrls, config.provider)
+      const resolvedReferenceAudioUrls = await resolveReferenceAudioUrls(params.referenceAudioUrls, config.provider, record.model || config.model)
       const resolvedReferenceFileUrl = await resolvePublicMediaUrl(params.referenceFileUrl, 'file')
       ;({ url, method, headers, body } = adapter.buildGenerateRequest(config, {
         id: record.id,
@@ -457,7 +464,7 @@ async function processTask(id: number, config: AIConfig) {
 
     if (!isAsync && videoUrl) {
       logTaskProgress(label, 'sync-complete', { id, videoUrl })
-      await handleVideoComplete(record, videoUrl, duration ?? params.duration, { rawResult: result, responseHeaders: resp.headers })
+      await handleVideoComplete(record, videoUrl, duration ?? params.duration, { rawResult: result, responseHeaders: resp.headers }, config)
       return
     }
 
@@ -527,7 +534,9 @@ async function pollTask(record: SysTaskRecord, config: AIConfig, taskId: string)
       const result = await resp.json() as any
 
       // 图片/视频 PollResponse 结构不同，这里统一按 any 取值后按 type 分支
-      const pollResp: any = adapter.parsePollResponse(result)
+      const pollResp: any = type === 'video'
+        ? (adapter as ReturnType<typeof getVideoAdapter>).parsePollResponse(result, config, taskId)
+        : adapter.parsePollResponse(result)
       if (type === 'video' && pollResp.stage === 'transferring') {
         await db.update(schema.sysTask).set({ stage: 'transferring', updatedAt: now() }).where(eq(schema.sysTask.id, record.id))
       }
@@ -550,7 +559,7 @@ async function pollTask(record: SysTaskRecord, config: AIConfig, taskId: string)
           }
         } else if (pollResp.videoUrl) {
           logTaskSuccess(label, 'poll-complete', { id: record.id, taskId, videoUrl: pollResp.videoUrl })
-          await handleVideoComplete(record, pollResp.videoUrl, pollResp.duration, { rawResult: result, responseHeaders: resp.headers })
+          await handleVideoComplete(record, pollResp.videoUrl, pollResp.duration, { rawResult: result, responseHeaders: resp.headers }, config)
           return
         }
       }
@@ -650,6 +659,13 @@ export async function writeBackImageAssets(record: SysTaskRecord, localPath: str
       else if (frameType === 'last_frame') sbUpdate.lastFrameImage = localPath
       else sbUpdate.composedImage = localPath
       await db.update(schema.storyboards).set(sbUpdate).where(eq(schema.storyboards.id, record.storyboardId))
+      // 故事板成图落盘后，若开启了自动重写提示词，立即异步接力调用 VLM 看图精写高密度 video_prompt
+      if (frameType === 'composed' && params.autoRewritePrompt === true) {
+        void triggerAutoStoryboardPromptRewrite(record.storyboardId, {
+          model: params.visionModel,
+          configId: params.visionConfigId,
+        })
+      }
     }
   }
   const stylingId = record.stylingId ?? (Number.isInteger(params.stylingId) ? Number(params.stylingId) : null)
@@ -706,6 +722,7 @@ async function handleVideoComplete(
   videoUrl: string,
   duration: number | null | undefined,
   meta?: { rawResult?: any; responseHeaders?: Headers | null },
+  config?: AIConfig | null,
 ) {
   // 先落库地址与实际时长；后续下载失败仍可恢复，且不重新提交生成。
   const params: Record<string, any> = { ...parseTaskParams(record.params), resultDuration: duration }
@@ -726,8 +743,19 @@ async function handleVideoComplete(
   })
     .where(eq(schema.sysTask.id, record.id))
   try {
+    let effectiveConfig = config ?? null
+    if (!effectiveConfig && record.configBaseUrl) {
+      try {
+        if (new URL(videoUrl).origin === new URL(record.configBaseUrl).origin) {
+          effectiveConfig = record.configId
+            ? await getConfigById(record.configId)
+            : await recoveryConfig(record).catch(() => null)
+        }
+      } catch { /* ignore malformed URL */ }
+    }
+    const downloadHeaders = resolveSameOriginAuthHeaders(videoUrl, effectiveConfig?.baseUrl || record.configBaseUrl, effectiveConfig?.apiKey)
     const localPath = record.localPath && fs.existsSync(getAbsolutePath(record.localPath))
-      ? record.localPath : await downloadVideo(videoUrl, record.id)
+      ? record.localPath : await downloadVideo(videoUrl, record.id, { headers: downloadHeaders })
     await db.update(schema.sysTask).set({ localPath, stage: 'saving', updatedAt: now() }).where(eq(schema.sysTask.id, record.id))
     await extractVideoPoster(localPath)
     // 完成状态与业务回写原子提交；恢复旧任务不能覆盖用户后来生成的视频。

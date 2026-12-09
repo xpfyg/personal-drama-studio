@@ -1,7 +1,29 @@
 {
   "app": {
-    "title": "Personal Drama Studio",
-    "updateAvailable": "New version v{version} is available. Upgrade in Settings → About."
+    "title": "Tuotu Drama Studio",
+    "updateAvailable": "New version v{version} is available. Click the Update button in the top bar to upgrade."
+  },
+  "updater": {
+    "button": "Update",
+    "checking": "Checking…",
+    "availableShort": "New v{v}",
+    "downloadingShort": "{p}%",
+    "restartShort": "Restart",
+    "panelTitle": "Version & Updates",
+    "currentVersion": "Current v{v}",
+    "latestVersion": "Latest v{v}",
+    "statusIdle": "Check for the latest desktop release hosted on GitHub.",
+    "statusUpToDate": "You are up to date",
+    "statusAvailable": "New version v{v} available",
+    "statusDownloading": "Downloading update… {p}%",
+    "statusDownloaded": "Update verified. Restart to install automatically without affecting your project data.",
+    "statusError": "Update check failed",
+    "checkNow": "Check for Updates",
+    "downloadNow": "Download Update",
+    "restartNow": "Restart & Install",
+    "serverApplyNow": "Update Container",
+    "openReleasePage": "Download Page",
+    "openSettings": "Settings"
   },
   "characterVoice": {
     "title": "Character voice",
@@ -947,7 +969,7 @@
     "helpTitle": "Guide",
     "index": {
       "welcome": {
-        "title": "👋 Welcome to Personal Drama Studio",
+        "title": "👋 Welcome to Tuotu Drama Studio",
         "desc": "Novel → script → assets → storyboard → video → final cut, all in one place. Configure AI services first, then create your first project."
       },
       "create": {

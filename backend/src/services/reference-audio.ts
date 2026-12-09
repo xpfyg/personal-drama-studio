@@ -7,7 +7,15 @@ import { signPublicStaticUrl } from '../middleware/auth.js'
 import { isMediaRelayReady, uploadLocalMediaToRelay } from './media-relay.js'
 
 const MAX_BYTES = 15 * 1024 * 1024
-const INLINE_PROVIDERS = new Set(['volcengine', 'minimax'])
+const INLINE_PROVIDERS = new Set(['volcengine', 'minimax', 'openai'])
+
+function isWanAudioModel(provider: string, model?: string | null): boolean {
+  return provider === 'aliyun' || /^(?:wan3\.0-video|happywan)/i.test(String(model || '').trim())
+}
+
+function supportsInlineAudio(provider: string, model?: string | null): boolean {
+  return !isWanAudioModel(provider, model) && INLINE_PROVIDERS.has(provider)
+}
 
 function localAudioPath(url: string): string | null {
   if (!/^\/?static\//.test(url)) return null
@@ -34,15 +42,15 @@ async function resolvePublicOrRelayedAudioUrl(url: string): Promise<string> {
 }
 
 /** Validate before creating a paid task. M4A/AAC samples are converted without trimming the voice. */
-export async function prepareReferenceAudio(refs: string[] | undefined, provider: string): Promise<string[]> {
+export async function prepareReferenceAudio(refs: string[] | undefined, provider: string, model?: string | null): Promise<string[]> {
   const urls = [...new Set((refs || []).map(url => url.trim()).filter(Boolean))]
-  const minSeconds = provider === 'aliyun' ? 1 : 2
+  const minSeconds = isWanAudioModel(provider, model) ? 1 : 2
   let durationSum = 0
   const prepared: string[] = []
   for (const url of urls) {
     const file = localAudioPath(url)
     if (!file) { prepared.push(url); continue }
-    if (!INLINE_PROVIDERS.has(provider)) assertPublicOrRelayAudioAvailable()
+    if (!supportsInlineAudio(provider, model)) assertPublicOrRelayAudioAvailable()
     let size: number
     try { size = (await fs.stat(file)).size } catch { throw new Error('角色音色文件不存在，请重新上传音色') }
     const ext = path.extname(file).toLowerCase()
@@ -93,11 +101,11 @@ export async function prepareReferenceAudio(refs: string[] | undefined, provider
  * https://platform.minimax.cn/docs/api-reference/video-generation-v2-create
  * https://help.aliyun.com/en/model-studio/wan3-video-generation-api-reference
  */
-export async function resolveReferenceAudioUrls(refs: string[] | undefined, provider: string): Promise<string[]> {
+export async function resolveReferenceAudioUrls(refs: string[] | undefined, provider: string, model?: string | null): Promise<string[]> {
   return Promise.all((refs || []).map(async url => {
     const file = localAudioPath(url)
     if (!file) return url
-    if (!INLINE_PROVIDERS.has(provider)) return resolvePublicOrRelayedAudioUrl(url)
+    if (!supportsInlineAudio(provider, model)) return resolvePublicOrRelayedAudioUrl(url)
     const bytes = await fs.readFile(file)
     if (bytes.length > MAX_BYTES) throw new Error('参考音色不能超过 15MB')
     const format = path.extname(file).toLowerCase() === '.mp3' ? 'mp3' : 'wav'

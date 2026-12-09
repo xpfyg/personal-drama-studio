@@ -120,7 +120,136 @@
             <p class="settings-desc">{{ t('settings.ai.desc') }}</p>
           </div>
 
-          <!-- Unified Filter + Quick-Add Toolbar -->
+          <!-- 专区一：拓途办公 · 公司内部 AI 聚合中转（独立品牌专区，不与自定义配置混排） -->
+          <section class="card tuotu-brand-panel">
+            <div class="tuotu-hero-head">
+              <div class="tuotu-logo-mark" aria-hidden="true">拓</div>
+              <div class="tuotu-hero-copy">
+                <div class="tuotu-title-row">
+                  <span class="tuotu-brand-name">{{ isZhUi ? '拓途办公' : 'Tuotu Office' }}</span>
+                  <span class="tuotu-brand-sub">{{ isZhUi ? '企业 AI 大模型聚合网关' : 'Enterprise AI Model Gateway' }}</span>
+                  <span class="tag tag-tuotu-brand">{{ isZhUi ? '企业首选通道' : 'Primary Channel' }}</span>
+                  <span v-if="existingTokensatuDonor" class="tag tag-success">
+                    {{ isZhUi ? `已接入 · ${existingTokensatuDonor.api_key_masked}` : `Connected · ${existingTokensatuDonor.api_key_masked}` }}
+                  </span>
+                </div>
+                <p class="tuotu-brand-copy">
+                  {{ isZhUi
+                    ? '拓途办公（tokensatu.cn）是公司内部统一 AI 模型聚合中转平台，一站式提供剧本深度推理、多模态审片、Seedream 高清生图与 Seedance 视频生成能力。统一密钥鉴权、人民币透明计费，作为工作台默认首选通道，与下方自定义直连服务独立管理。'
+                    : 'Tuotu Office (tokensatu.cn) is our internal unified AI model gateway for script reasoning, multimodal QA, Seedream image generation, and Seedance video generation under one key, managed separately from custom services below.' }}
+                </p>
+              </div>
+              <a class="huobao-site-link tuotu-console-link" href="https://tokensatu.cn" target="_blank" rel="noopener">
+                {{ isZhUi ? '拓途办公控制台' : 'Console' }} <ExternalLink :size="12" />
+              </a>
+            </div>
+
+            <div class="tuotu-pillars">
+              <span class="tuotu-pillar">{{ isZhUi ? '统一密钥 · 一站接入' : 'Single API Key' }}</span>
+              <span class="tuotu-pillar">{{ isZhUi ? `${tokensatuTotalModels} 个实测高可用模型` : `${tokensatuTotalModels} Verified Models` }}</span>
+              <span class="tuotu-pillar">{{ isZhUi ? '人民币透明计费 · 优先调度' : 'CNY Billing · Priority Routing' }}</span>
+            </div>
+
+            <div class="tuotu-key-bar">
+              <input
+                v-model="tokensatuApiKey"
+                class="input"
+                type="password"
+                :placeholder="existingTokensatuDonor?.api_key_masked
+                  ? (isZhUi ? `已绑定 ${existingTokensatuDonor.api_key_masked}（输入新密钥可更换，留空可一键重置首选模型与最高优先级）` : `Bound ${existingTokensatuDonor.api_key_masked} (enter new key or leave blank to sync)`)
+                  : (isZhUi ? '请输入拓途办公 API Key（sk-...）' : 'Enter Tuotu Office API Key (sk-...)')"
+                @keydown.enter.prevent="applyTokensatuQuickConfig"
+              />
+              <button
+                type="button"
+                class="btn btn-ghost"
+                :disabled="tuotuTesting || (!tokensatuApiKey.trim() && !existingTokensatuDonor)"
+                @click="testTuotuGateway"
+              >
+                <Loader2 v-if="tuotuTesting" :size="13" class="animate-spin" />
+                {{ isZhUi ? '连通性测试' : 'Test' }}
+              </button>
+              <button type="button" class="btn btn-primary" :disabled="tokensatuSaving" @click="applyTokensatuQuickConfig">
+                <Loader2 v-if="tokensatuSaving" :size="13" class="animate-spin" />
+                {{ existingTokensatuDonor ? (isZhUi ? '同步首选配置' : 'Sync Primary') : (isZhUi ? '启用拓途办公首选' : 'Enable Primary') }}
+              </button>
+            </div>
+            <div v-if="tuotuProbeResult" class="tuotu-probe-banner" :class="{ ok: tuotuProbeResult.reachable, bad: !tuotuProbeResult.reachable }">
+              <span class="tag" :class="tuotuProbeResult.reachable ? 'tag-success' : 'tag-error'">{{ tuotuProbeResult.status || 'ERROR' }}</span>
+              <span>{{ tuotuProbeResult.message }}</span>
+              <span class="mono dim ml-auto">{{ tuotuProbeResult.url }}</span>
+            </div>
+
+            <!-- 拓途办公专属模型区：按文本 / 图像 / 视频独立展示，点选即可切换全局首选模型 -->
+            <div class="tuotu-cap-grid">
+              <div v-for="card in tuotuCapabilityCards" :key="card.spec.service_type" class="tuotu-cap-card" :class="{ 'is-disabled': card.cfg && !card.cfg.is_active }">
+                <div class="tuotu-cap-head">
+                  <div class="tuotu-cap-title-wrap">
+                    <span class="tuotu-cap-title">{{ serviceMeta[card.spec.service_type].label }}</span>
+                    <span class="tuotu-cap-count">{{ (card.cfg?.model?.length ?? card.spec.model.length) }} {{ isZhUi ? '个模型' : 'models' }}</span>
+                    <span v-if="card.cfg && isTuotuTypeDefault(card.spec.service_type, card.cfg)" class="tag tag-tuotu-default">
+                      <Star :size="9" /> {{ isZhUi ? '当前全局首选' : 'Global Default' }}
+                    </span>
+                    <button
+                      v-else-if="card.cfg"
+                      type="button"
+                      class="tuotu-restore-btn"
+                      @click="setDefaultModel(card.spec.service_type, card.cfg, card.cfg.model?.[0] || card.spec.model[0])"
+                    >
+                      {{ isZhUi ? '设为全局首选' : 'Set Default' }}
+                    </button>
+                    <span v-else class="tag">{{ isZhUi ? '绑定密钥后启用' : 'Bind key to activate' }}</span>
+                  </div>
+                  <div v-if="card.cfg" class="tuotu-cap-actions">
+                    <button type="button" class="btn btn-ghost btn-icon btn-sm" :title="isZhUi ? '编辑模型或温度参数' : 'Edit config'" @click="startEditCfg(card.cfg)">
+                      <Pencil :size="12" />
+                    </button>
+                    <label class="config-switch">
+                      <input type="checkbox" class="sr-only" :checked="card.cfg.is_active" :disabled="!!togglingCfgIds[card.cfg.id]" @change="toggleCfg(card.cfg)">
+                      <span class="switch" :class="{ on: card.cfg.is_active }"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="tuotu-cap-sub">{{ card.subtitle }}</div>
+                <div v-if="card.cfg" class="tuotu-model-list">
+                  <button
+                    v-for="item in allModelItemsOf(card.cfg)" :key="item.name" type="button"
+                    :class="['cfg-model-chip tuotu-chip mono', { 'is-default': isDefaultModel(card.spec.service_type, card.cfg, item.name) }]"
+                    :title="isDefaultModel(card.spec.service_type, card.cfg, item.name) ? t('settings.ai.currentDefault') : t('settings.ai.setDefault')"
+                    @click="setDefaultModel(card.spec.service_type, card.cfg, item.name)"
+                  >
+                    <img v-if="modelIconUrl(card.cfg.provider, item.name)" :src="modelIconUrl(card.cfg.provider, item.name)" class="tuotu-chip-icon" alt="" />
+                    <Star v-if="isDefaultModel(card.spec.service_type, card.cfg, item.name)" :size="9" class="cfg-model-star" />
+                    <span class="cfg-model-name">{{ item.name }}</span>
+                    <span v-if="item.badge" class="cfg-model-price">{{ item.badge }}</span>
+                  </button>
+                </div>
+                <div v-else class="tuotu-model-list">
+                  <span v-for="(m, idx) in card.spec.model" :key="m" :class="['cfg-model-chip tuotu-chip mono is-preview', { 'is-default': idx === 0 }]">
+                    <img v-if="modelIconUrl(card.spec.provider, m)" :src="modelIconUrl(card.spec.provider, m)" class="tuotu-chip-icon" alt="" />
+                    <span class="cfg-model-name">{{ m }}</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 专区二：自定义与第三方直连服务（与拓途办公严格分离） -->
+          <div class="custom-zone-header">
+            <div class="custom-zone-heading">
+              <div class="custom-zone-title-row">
+                <h3 class="custom-zone-title">{{ isZhUi ? '自定义与第三方直连服务' : 'Custom & Third-Party Direct Services' }}</h3>
+                <span class="tag">{{ customCfgs.length }} {{ isZhUi ? '项配置' : 'configs' }}</span>
+              </div>
+              <p class="custom-zone-desc">
+                {{ isZhUi
+                  ? '独立管理语音合成（TTS）、剧情配乐（BGM）或第三方官方/自建直连渠道，不与上方「拓途办公」中转模型混在一起。'
+                  : 'Manage TTS voice, BGM music, or direct third-party/custom provider keys independently from Tuotu Office above.' }}
+              </p>
+            </div>
+          </div>
+
+          <!-- Unified Filter + Quick-Add Toolbar (Custom Services Only) -->
           <div class="ai-filter-toolbar">
             <div class="lang-picker">
               <button
@@ -128,7 +257,7 @@
                 :class="['lang-option', { on: aiTypeFilter === 'all' }]"
                 @click="aiTypeFilter = 'all'"
               >
-                {{ locale.startsWith('zh') ? '全部' : 'All' }} ({{ cfgs.length }})
+                {{ locale.startsWith('zh') ? '全部' : 'All' }} ({{ customCfgs.length }})
               </button>
               <button
                 v-for="st in serviceTypes"
@@ -137,7 +266,7 @@
                 :class="['lang-option', { on: aiTypeFilter === st.type }]"
                 @click="aiTypeFilter = st.type"
               >
-                {{ st.label }} ({{ byType(st.type).length }})
+                {{ st.label }} ({{ customByType(st.type).length }})
               </button>
             </div>
             <div class="ai-toolbar-actions">
@@ -161,10 +290,10 @@
                   <span class="svc-group-title">{{ st.label }}</span>
                   <div class="svc-group-sub">{{ serviceMeta[st.type].desc }}</div>
                 </div>
-                <span v-if="countActive(st.type)" class="tag tag-accent">{{ t('settings.ai.activeCount', { n: countActive(st.type) }) }}</span>
+                <span v-if="customActiveCount(st.type)" class="tag tag-accent">{{ t('settings.ai.activeCount', { n: customActiveCount(st.type) }) }}</span>
                 <button class="btn btn-ghost btn-sm ml-auto" @click="startAddCfg(st.type)"><Plus :size="13" /> {{ t('common.add') }}</button>
               </div>
-              <div v-for="c in byType(st.type)" :key="c.id" class="ai-config-row" :class="{ 'is-disabled': !c.is_active }">
+              <div v-for="c in customByType(st.type)" :key="c.id" class="ai-config-row" :class="{ 'is-disabled': !c.is_active }">
                 <div class="config-row-top">
                   <div class="provider-badge" :class="{ 'has-icon': !!providerIconUrl(c.provider) }" :data-provider="c.provider">
                     <img v-if="providerIconUrl(c.provider)" class="provider-badge-icon" :src="providerIconUrl(c.provider)" alt="" />
@@ -213,7 +342,11 @@
                   </button>
                 </div>
               </div>
-              <p v-if="!byType(st.type).length" class="config-empty">{{ t('settings.common.empty') }}</p>
+              <p v-if="!customByType(st.type).length" class="config-empty">
+                {{ tuotuConfigOf(st.type)?.is_active
+                  ? (isZhUi ? '该能力当前由上方「拓途办公」首选通道承载；如需额外添加第三方直连或备用渠道，请点击右上角「添加」。' : 'Handled by Tuotu Office above. Click Add to configure an optional direct or backup provider.')
+                  : t('settings.common.empty') }}
+              </p>
             </section>
           </div>
         </div>
@@ -316,7 +449,11 @@
                 <span class="svc-group-title">{{ t('settings.about.currentVersion', { v: updateState?.currentVersion || '…' }) }}</span>
                 <div v-if="updateState?.latestVersion" class="svc-group-sub">{{ t('settings.about.latestVersion', { v: updateState.latestVersion }) }}</div>
               </div>
-              <button class="btn btn-primary btn-sm ml-auto" :disabled="updateChecking" @click="checkUpdate">
+              <a class="btn btn-ghost btn-sm ml-auto" :href="releaseUrl" target="_blank" rel="noopener">
+                {{ t('updater.openReleasePage') }}
+                <ExternalLink :size="12" />
+              </a>
+              <button class="btn btn-primary btn-sm" :disabled="updateChecking" @click="checkUpdate">
                 <Loader2 v-if="updateChecking" :size="13" class="animate-spin" />
                 <RefreshCw v-else :size="13" />
                 {{ t('settings.about.check') }}
@@ -395,7 +532,9 @@
             >
               <span class="agent-type-badge">{{ a.icon }}</span>
               <span class="skills-agent-label">{{ a.label }}</span>
-              <span v-if="agentSkillCount(a.type) > 0" class="skill-count-badge">{{ agentSkillCount(a.type) }}</span>
+              <span v-if="agentSkillCount(a.type) > 0" class="skill-count-badge">
+                {{ agentEnabledSkillCount(a.type) }}/{{ agentSkillCount(a.type) }}
+              </span>
             </button>
           </aside>
 
@@ -406,18 +545,43 @@
               <div class="skills-head-copy">
                 <h2 class="settings-title">{{ selectedAgentLabel }}</h2>
                 <div class="dim" style="font-size:12px;margin-top:2px;display:flex;align-items:center;gap:6px">
-                  {{ selectedAgentType }}
-                  <span v-if="getAgentCfg(selectedAgent) && !getAgentCfg(selectedAgent).is_default" class="tag tag-success">{{ t('settings.common.custom') }}</span>
-                  <span v-else class="tag">{{ t('common.default') }}</span>
+                  <template v-if="selectedAgent === 'library'">
+                    <span>{{ isZhUi ? '开启后，所有 Agent 与视觉提示词重写会按场景自动检索最适合的技能' : 'When enabled, Agents & VLM rewriters dynamically pick matching skills' }}</span>
+                  </template>
+                  <template v-else>
+                    {{ selectedAgentType }}
+                    <span v-if="getAgentCfg(selectedAgent) && !getAgentCfg(selectedAgent).is_default" class="tag tag-success">{{ t('settings.common.custom') }}</span>
+                    <span v-else class="tag">{{ t('common.default') }}</span>
+                  </template>
                 </div>
               </div>
-              <button v-if="agentPane === 'skills'" class="btn btn-primary btn-sm ml-auto" @click="startAddSkill">
-                <Plus :size="13" /> {{ t('settings.skills.add') }}
-              </button>
+              <div v-if="agentPane === 'skills' || selectedAgent === 'library'" class="ml-auto" style="display:flex;align-items:center;gap:8px">
+                <input
+                  v-if="selectedAgent === 'library'"
+                  ref="zipInputRef"
+                  type="file"
+                  accept=".zip,application/zip"
+                  style="display:none"
+                  @change="onImportSkillZip"
+                />
+                <button
+                  v-if="selectedAgent === 'library'"
+                  class="btn btn-sm"
+                  :disabled="importingZip"
+                  @click="zipInputRef?.click()"
+                >
+                  <Loader2 v-if="importingZip" :size="13" class="animate-spin" />
+                  <Upload v-else :size="13" />
+                  {{ isZhUi ? '导入 Skill (.zip)' : 'Import Skill (.zip)' }}
+                </button>
+                <button class="btn btn-primary btn-sm" @click="startAddSkill">
+                  <Plus :size="13" /> {{ t('settings.skills.add') }}
+                </button>
+              </div>
             </div>
 
-            <!-- Prompt 面板（子 tab 作为卡片头，与卡片同宽对齐） -->
-            <div v-if="agentPane === 'prompt'" class="card agent-card">
+            <!-- Prompt 面板（子 tab 作为卡片头，与卡片同宽对齐；全局扩展技能库隐藏 Prompt 面板） -->
+            <div v-if="selectedAgent !== 'library' && agentPane === 'prompt'" class="card agent-card">
               <div class="agent-pane-tabs">
                 <div class="agent-pane-tabs-nav">
                   <button :class="['agent-pane-tab', { active: agentPane === 'prompt' }]" @click="agentPane = 'prompt'">System Prompt</button>
@@ -451,12 +615,12 @@
 
             <!-- Skills 面板（子 tab 同为卡片头） -->
             <template v-else>
-              <div class="agent-pane-tabs-wrap card">
+              <div v-if="selectedAgent !== 'library'" class="agent-pane-tabs-wrap card">
                 <div class="agent-pane-tabs">
                   <div class="agent-pane-tabs-nav">
                     <button :class="['agent-pane-tab', { active: agentPane === 'prompt' }]" @click="agentPane = 'prompt'">System Prompt</button>
                     <button :class="['agent-pane-tab', { active: agentPane === 'skills' }]" @click="agentPane = 'skills'">
-                      Skills<template v-if="agentSkillCount(selectedAgent) > 0"> ({{ agentSkillCount(selectedAgent) }})</template>
+                      Skills<template v-if="agentSkillCount(selectedAgent) > 0"> ({{ agentEnabledSkillCount(selectedAgent) }}/{{ agentSkillCount(selectedAgent) }})</template>
                     </button>
                   </div>
                   <span class="agent-lang-follow dim">
@@ -464,7 +628,11 @@
                   </span>
                 </div>
               </div>
-              <p class="settings-desc" style="margin-top:0">{{ t('settings.skills.desc') }}</p>
+              <p class="settings-desc" style="margin-top:0">
+                {{ selectedAgent === 'library'
+                  ? (isZhUi ? '支持一键导入 .zip 技能包（保留全部 references 参考库）。关闭后的技能不会暴露给任何 Agent 或视觉提示词重写流程。' : 'Import .zip skill packs with full references. Disabled skills are hidden from all Agents and VLM rewriters.')
+                  : t('settings.skills.desc') }}
+              </p>
 
               <!-- 无 skill 提示 -->
               <div v-if="!currentSkills.length" class="card skills-empty">
@@ -477,19 +645,64 @@
 
               <!-- Skill 列表 -->
               <div class="skill-list" v-else>
-                <div v-for="s in currentSkills" :key="s.id" class="card skill-card">
+                <div v-for="s in currentSkills" :key="s.id" :class="['card', 'skill-card', { 'is-disabled': s.enabled === false }]">
                   <div class="skill-card-head" @click="toggleSkillEdit(s.id)">
-                    <FileText :size="14" style="color:var(--accent);flex-shrink:0" />
+                    <FileText :size="14" :style="{ color: s.enabled === false ? 'var(--text-3)' : 'var(--accent)', flexShrink: 0 }" />
                     <div style="flex:1;min-width:0">
-                      <div style="font-weight:600;font-size:13px">{{ s.name }}</div>
-                      <div class="dim" style="font-size:11px">{{ s.description }}</div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        <span style="font-weight:600;font-size:13px">{{ s.name }}</span>
+                        <span v-if="s.reference_count > 0" class="tag" style="font-size:10px">
+                          {{ isZhUi ? `${s.reference_count} 份参考文档` : `${s.reference_count} refs` }}
+                        </span>
+                      </div>
+                      <div class="dim" style="font-size:11px;margin-top:2px">{{ s.description }}</div>
+                      <div v-if="s.trigger_words?.length" class="skill-meta-row">
+                        <span v-for="tw in s.trigger_words.slice(0, 6)" :key="tw" class="skill-trigger-chip">{{ tw }}</span>
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      :class="['skill-toggle-btn', { on: s.enabled !== false }]"
+                      :disabled="!!togglingSkillIds[s.id]"
+                      :title="s.enabled !== false ? (isZhUi ? '已开启：点击关闭' : 'Enabled: click to disable') : (isZhUi ? '已关闭：点击开启' : 'Disabled: click to enable')"
+                      @click.stop="toggleSkillEnabled(s)"
+                    >
+                      <span class="skill-toggle-dot" />
+                      <span>{{ s.enabled !== false ? (isZhUi ? '已开启' : 'ON') : (isZhUi ? '已关闭' : 'OFF') }}</span>
+                    </button>
                     <button class="btn btn-danger btn-icon btn-sm" style="margin-right:4px" @click.stop="skillToDelete = s.id">
                       <Trash2 :size="13" />
                     </button>
                     <ChevronDown :size="14" :style="{ transform: editingSkill === s.id ? 'rotate(180deg)' : '', transition: '0.2s' }" />
                   </div>
                   <div v-if="editingSkill === s.id" class="skill-card-body">
+                    <div v-if="s.reference_files?.length" class="skill-refs-box">
+                      <div class="skill-refs-head">
+                        <span>{{ isZhUi ? `参考子文档（${s.reference_files.length}）— 点击预览` : `Reference Docs (${s.reference_files.length}) — click to preview` }}</span>
+                        <button
+                          v-if="previewRefPath"
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          style="height:22px;padding:0 8px;font-size:11px"
+                          @click="previewRefPath = ''; previewRefContent = ''"
+                        >
+                          {{ isZhUi ? '收起预览' : 'Close' }}
+                        </button>
+                      </div>
+                      <div class="skill-refs-chips">
+                        <button
+                          v-for="rf in s.reference_files"
+                          :key="rf"
+                          type="button"
+                          :class="['skill-ref-chip', { active: previewRefPath === rf }]"
+                          @click="openSkillRef(s.id, rf)"
+                        >
+                          {{ rf.replace(/^references\//, '') }}
+                        </button>
+                      </div>
+                      <div v-if="previewRefLoading" class="dim" style="font-size:11px;margin-top:6px">{{ isZhUi ? '正在读取参考文档…' : 'Loading reference…' }}</div>
+                      <pre v-else-if="previewRefContent" class="skill-ref-preview mono">{{ previewRefContent }}</pre>
+                    </div>
                     <textarea
                       v-model="skillContent"
                       class="textarea mono skill-content-input"
@@ -531,10 +744,10 @@
           <div class="preset-picker">
             <button
               v-for="preset in presetsByType(cfgForm.service_type)"
-              :key="`${cfgForm.service_type}-${preset.provider}`"
+              :key="`${cfgForm.service_type}-${preset.key}`"
               type="button"
               class="preset-pill"
-              @click="applyProviderPreset(cfgForm.service_type, preset.provider)"
+              @click="applyProviderPreset(cfgForm.service_type, preset.key)"
             >
               {{ preset.label }}
             </button>
@@ -728,7 +941,7 @@
 </template>
 
 <script setup>
-import { Plus, Pencil, Trash2, FileText, ChevronDown, Check, Loader2, Bot, Cpu, Sparkles, Palette, ExternalLink, Star, HardDrive, Database, RefreshCw, Download, Languages, SunMoon, X } from 'lucide-vue-next'
+import { Plus, Pencil, Trash2, FileText, ChevronDown, Check, Loader2, Bot, Cpu, Sparkles, Palette, ExternalLink, Star, HardDrive, Database, RefreshCw, Download, Upload, Languages, SunMoon, X } from 'lucide-vue-next'
 import BaseSelect from '~/components/BaseSelect.vue'
 import StorageGcCard from '~/components/StorageGcCard.vue'
 import MediaRelayCard from '~/components/MediaRelayCard.vue'
@@ -737,15 +950,16 @@ import { toastError } from '~/composables/useToast'
 import { useI18n } from 'vue-i18n'
 import { aiConfigAPI, promptAPI, skillsAPI, storageAPI, stylePresetAPI, settingsAPI, serverUpdateAPI } from '~/composables/useApi'
 import { useDesktopBridge } from '~/composables/useDesktopBridge'
+import { useAppUpdater } from '~/composables/useAppUpdater'
 import { useMigrateState } from '~/composables/useMigrateState'
 import { useTheme } from '~/composables/useTheme'
-import { providerIconUrl } from '~/composables/useProviderIcon'
+import { providerIconUrl, modelIconUrl } from '~/composables/useProviderIcon'
 import { useFiremuxPricing } from '~/composables/useFiremuxPricing'
 import { startTour, autoTour } from '~/composables/useTour'
 import { UI_LOCALES, setUiLocale } from '~/composables/i18n'
 
 const { t, locale } = useI18n()
-const { ensureFiremuxPricing, isFiremuxConfig, formatFiremuxUnitBadge } = useFiremuxPricing()
+const { ensureFiremuxPricing, isFiremuxConfig, isTokensatuConfig, formatFiremuxUnitBadge } = useFiremuxPricing()
 
 const showBrandImage = ref(true)
 const tab = ref('ai')
@@ -755,6 +969,7 @@ const baseTabs = computed(() => [
   { id: 'styles', label: t('settings.tabs.styles'), icon: Palette },
   { id: 'agents', label: t('settings.tabs.agents'), icon: Bot },
   { id: 'storage', label: t('settings.tabs.storage'), icon: HardDrive },
+  { id: 'about', label: t('settings.tabs.about'), icon: RefreshCw },
 ])
 
 // ===== AI Service Configs =====
@@ -765,6 +980,11 @@ const cfgTesting = ref(false)
 const cfgTestResult = ref(null)
 const huobaoApiKey = ref('')
 const huobaoSaving = ref(false)
+const tokensatuApiKey = ref('')
+const tokensatuSaving = ref(false)
+const tuotuTesting = ref(false)
+const tuotuProbeResult = ref(null)
+const TOKENSATU_BASE_URL = 'https://tokensatu.cn'
 // 火宝节点选择：默认跟随界面语言（中文→国内 .cn，其他→国外 .com），加载已有配置时自动对齐当前节点；用户手动切换后生效
 const huobaoRegion = ref(locale.value?.startsWith('zh') ? 'cn' : 'com')
 const huobaoRegionTouched = ref(false)
@@ -923,8 +1143,92 @@ const huobaoQuickConfigs = computed(() => {
     { service_type: 'video', provider: 'aliyun', name: '默认视频服务 · Wan 3.0', base_url: `${base}/qwen`, model: ['wan3.0-video', 'wan3.0-video-prime'], priority: 97 },
   ]
 })
+const tokensatuQuickConfigs = [
+  {
+    service_type: 'text',
+    provider: 'openai',
+    name: '拓途办公 · 文本与多模态',
+    base_url: TOKENSATU_BASE_URL,
+    model: ['deepseek-v4-pro', 'qwen4-max', 'deepseek-v4.1-flash', 'qwen3.8-max-0902', 'deepseek-v4-pro-0813', 'deepseek-v4.1-flash-1017', 'qwen3.5-omni-plus', 'qwen3.8-omni-flash', 'qwen3.7-max-2026-06-08', 'qwen3.7-plus-2026-05-26'],
+    priority: 203,
+  },
+  {
+    service_type: 'image',
+    provider: 'openai',
+    name: '拓途办公 · Seedream 图像生成',
+    base_url: TOKENSATU_BASE_URL,
+    model: ['seedream-5-0-pro-260628', 'seedream-5-0-flash-260915'],
+    priority: 202,
+  },
+  {
+    service_type: 'video',
+    provider: 'openai',
+    name: '拓途办公 · Seedance 视频生成',
+    base_url: TOKENSATU_BASE_URL,
+    model: ['seedance-2-5-260628', 'seedance-2-0-fast-260128', 'seedance-2-0-260128', 'seedance-2-0-mini-260615', 'wan3.0-video-prime', 'wan3.0-video'],
+    priority: 201,
+  },
+]
+const existingTokensatuDonor = computed(() =>
+  cfgs.value.find(c => isTokensatuConfig(c) && (c.has_api_key || c.api_key)) || null
+)
+const tokensatuTotalModels = tokensatuQuickConfigs.reduce((sum, q) => sum + q.model.length, 0)
+const customCfgs = computed(() => cfgs.value.filter(c => !isTokensatuConfig(c)))
+function tuotuConfigOf(type) {
+  return (cfgsByType.value[type] || []).find(c => isTokensatuConfig(c)) || null
+}
+function isTuotuTypeDefault(type, cfg) {
+  const d = defaultModelByType.value[type]
+  return Boolean(d && cfg && d.configId === cfg.id)
+}
+function customByType(type) {
+  return (cfgsByType.value[type] || []).filter(c => !isTokensatuConfig(c))
+}
+function customActiveCount(type) {
+  return customByType(type).filter(c => c.is_active).length
+}
+function allModelItemsOf(c) {
+  const firemux = isFiremuxConfig(c)
+  const list = Array.isArray(c?.model) ? c.model : []
+  return list.map(name => ({
+    name,
+    badge: firemux ? formatFiremuxUnitBadge(name) : '',
+  }))
+}
+const tuotuCapabilityCards = computed(() => tokensatuQuickConfigs.map(spec => ({
+  spec,
+  cfg: tuotuConfigOf(spec.service_type),
+  subtitle: spec.service_type === 'text'
+    ? (isZhUi.value ? 'DeepSeek V4 + Qwen 4 / Omni · 剧本推理与多模态审片' : 'DeepSeek V4 & Qwen 4 / Omni reasoning & QA')
+    : spec.service_type === 'image'
+      ? (isZhUi.value ? 'Seedream 5.0 Pro / Flash · 支持多图参考角色一致性' : 'Seedream 5.0 Pro / Flash with multi-image reference')
+      : (isZhUi.value ? 'Seedance 2.5 / 2.0 + 万相 Wan 3.0 · 全能多模态参考与 1080P 支持' : 'Seedance 2.5 / 2.0 & Wan 3.0 with multimodal omni-reference'),
+})))
+async function testTuotuGateway() {
+  const donor = tuotuConfigOf('text') || existingTokensatuDonor.value
+  const apiKey = tokensatuApiKey.value.trim()
+  if (!apiKey && !donor) { toast.warning(t('settings.ai.apiKeyRequired')); return }
+  tuotuTesting.value = true
+  tuotuProbeResult.value = null
+  try {
+    tuotuProbeResult.value = await aiConfigAPI.test({
+      id: !apiKey ? donor?.id : undefined,
+      service_type: 'text',
+      provider: 'openai',
+      base_url: TOKENSATU_BASE_URL,
+      api_key: apiKey,
+      model: ['deepseek-v4-pro'],
+    })
+    if (tuotuProbeResult.value.reachable) toast.success(t('settings.cfg.reachable'))
+    else toast.warning(t('settings.cfg.unreachable'))
+  } catch (e) {
+    toastError(e)
+  } finally {
+    tuotuTesting.value = false
+  }
+}
 const existingFiremuxDonor = computed(() =>
-  cfgs.value.find(c => isFiremuxConfig(c) && (c.has_api_key || c.api_key)) || null
+  cfgs.value.find(c => isFiremuxConfig(c) && !isTokensatuConfig(c) && (c.has_api_key || c.api_key)) || null
 )
 const showQuickCatalog = ref(false)
 const quickTotalModels = computed(() =>
@@ -987,15 +1291,16 @@ function countActive(t) { return activeCountByType.value[t] || 0 }
 function fmtModel(m) { return Array.isArray(m) ? m.join(', ') : m || '—' }
 function presetsByType(type) {
   const group = providerPresets[type] || {}
-  return Object.entries(group).map(([provider, preset]) => ({ provider, ...preset }))
+  return Object.entries(group).map(([key, preset]) => ({ key, provider: preset.provider || key, ...preset }))
 }
-function applyProviderPreset(type, provider) {
-  const preset = providerPresets[type]?.[provider]
+function applyProviderPreset(type, presetKey) {
+  const preset = providerPresets[type]?.[presetKey]
   if (!preset) return
-  cfgForm.provider = provider
+  cfgForm.provider = preset.provider || presetKey
   cfgForm.base_url = preset.baseUrl
   cfgForm.models = [...preset.models]
-  // 配置名持久化进 DB：用 provider 英文 + 服务类型英文标识拼，不随界面语言漂移
+  if (typeof preset.priority === 'number') cfgForm.priority = preset.priority
+  // 配置名持久化进 DB：用 preset 标签 + 服务类型英文标识拼，不随界面语言漂移
   cfgForm.name = `${preset.label}-${type}`
 }
 
@@ -1006,7 +1311,7 @@ async function loadCfgs() {
       const matched = existingFiremuxDonor.value.base_url.match(/^https?:\/\/api\.firemux\.(cn|com)/i)
       if (matched) huobaoRegion.value = matched[1].toLowerCase()
     }
-    void ensureFiremuxPricing(existingFiremuxDonor.value?.base_url || huobaoSiteUrl.value)
+    void ensureFiremuxPricing(existingTokensatuDonor.value?.base_url || existingFiremuxDonor.value?.base_url || TOKENSATU_BASE_URL)
   } catch (e) { toastError(e) }
 }
 
@@ -1076,6 +1381,43 @@ async function delCfg(id) {
     delete deletingCfgIds[id]
   }
 }
+async function applyTokensatuQuickConfig() {
+  const apiKey = tokensatuApiKey.value.trim()
+  const donor = existingTokensatuDonor.value
+  if (!apiKey && !donor) { toast.warning(t('settings.ai.apiKeyRequired')); return }
+  tokensatuSaving.value = true
+  try {
+    for (const preset of tokensatuQuickConfigs) {
+      const existing = cfgs.value.find(c =>
+        c.name === preset.name
+        || (c.service_type === preset.service_type && c.provider === preset.provider && isTokensatuConfig(c))
+      )
+      if (existing) {
+        const mergedModels = [...new Set([...preset.model, ...(Array.isArray(existing.model) ? existing.model : [])])]
+        const payload = {
+          ...preset,
+          model: mergedModels,
+          is_active: true,
+          ...(apiKey ? { api_key: apiKey } : {}),
+        }
+        await aiConfigAPI.update(existing.id, payload)
+      } else {
+        const payload = {
+          ...preset,
+          ...(apiKey ? { api_key: apiKey } : { reuse_key_from_config_id: donor?.id }),
+        }
+        await aiConfigAPI.create(payload)
+      }
+    }
+    toast.success(t('settings.ai.quickApplied'))
+    tokensatuApiKey.value = ''
+    await loadCfgs()
+  } catch (e) {
+    toastError(e)
+  } finally {
+    tokensatuSaving.value = false
+  }
+}
 async function applyHuobaoQuickConfig() {
   const apiKey = huobaoApiKey.value.trim()
   const donor = existingFiremuxDonor.value
@@ -1123,7 +1465,7 @@ function startAddCfg(t) {
   cfgTestResult.value = null
   Object.assign(cfgForm, { name: '', provider: '', api_key: '', api_key_masked: '', base_url: '', models: [], service_type: t, priority: 0, temperature: '' })
   const firstPreset = presetsByType(t)[0]
-  if (firstPreset) applyProviderPreset(t, firstPreset.provider)
+  if (firstPreset) applyProviderPreset(t, firstPreset.key)
   cfgDialog.value = true
 }
 function startEditCfg(c) {
@@ -1197,6 +1539,7 @@ const agentSaved = ref(null)
 const agentForm = reactive({ system_prompt: '' })
 
 const agentDefs = computed(() => [
+  { type: 'library', label: isZhUi.value ? '全局扩展技能库' : 'Shared Skill Library', icon: '🧩' },
   { type: 'script_rewriter', label: t('settings.agents.scriptRewriter'), icon: '📝' },
   { type: 'extractor', label: t('settings.agents.extractor'), icon: '🔍' },
   { type: 'storyboard_breaker', label: t('settings.agents.storyboardBreaker'), icon: '🎬' },
@@ -1367,9 +1710,81 @@ function agentSkillCount(type) {
   return allSkills.value.filter(s => skillBelongsTo(s.id, type)).length
 }
 
+function agentEnabledSkillCount(type) {
+  return allSkills.value.filter(s => skillBelongsTo(s.id, type) && s.enabled !== false).length
+}
+
 const currentSkills = computed(() =>
   allSkills.value.filter(s => skillBelongsTo(s.id, selectedAgent.value))
 )
+
+const togglingSkillIds = reactive({})
+const zipInputRef = ref(null)
+const importingZip = ref(false)
+const previewRefPath = ref('')
+const previewRefContent = ref('')
+const previewRefLoading = ref(false)
+
+async function toggleSkillEnabled(s) {
+  if (!s?.id || togglingSkillIds[s.id]) return
+  const next = s.enabled === false
+  const prev = s.enabled !== false
+  togglingSkillIds[s.id] = true
+  s.enabled = next
+  try {
+    await skillsAPI.toggle(s.id, next)
+    toast.success(
+      isZhUi.value
+        ? `${next ? '已开启' : '已关闭'}技能「${s.name}」`
+        : `${next ? 'Enabled' : 'Disabled'} skill "${s.name}"`,
+    )
+  } catch (e) {
+    s.enabled = prev
+    toastError(e)
+  } finally {
+    delete togglingSkillIds[s.id]
+  }
+}
+
+async function onImportSkillZip(e) {
+  const input = e.target
+  const file = input?.files?.[0]
+  if (!file) return
+  importingZip.value = true
+  try {
+    const res = await skillsAPI.importZip(file)
+    await loadAllSkills()
+    toast.success(
+      isZhUi.value
+        ? `已导入技能「${res?.name || res?.id}」（含 ${res?.reference_count ?? 0} 份参考文档，默认已开启）`
+        : `Imported skill "${res?.name || res?.id}" (${res?.reference_count ?? 0} refs, enabled)`,
+    )
+  } catch (err) {
+    toastError(err)
+  } finally {
+    importingZip.value = false
+    if (input) input.value = ''
+  }
+}
+
+async function openSkillRef(skillId, refPath) {
+  if (previewRefPath.value === refPath) {
+    previewRefPath.value = ''
+    previewRefContent.value = ''
+    return
+  }
+  previewRefPath.value = refPath
+  previewRefLoading.value = true
+  try {
+    const res = await skillsAPI.reference(skillId, refPath)
+    previewRefContent.value = res?.content || ''
+  } catch (err) {
+    previewRefPath.value = ''
+    toastError(err)
+  } finally {
+    previewRefLoading.value = false
+  }
+}
 
 async function loadAllSkills() {
   try { allSkills.value = await skillsAPI.list(editLang.value) }
@@ -1380,6 +1795,12 @@ async function selectAgent(type) {
   if (selectedAgent.value !== type) {
     selectedAgent.value = type
     editingSkill.value = null
+    previewRefPath.value = ''
+    previewRefContent.value = ''
+  }
+  if (type === 'library') {
+    agentPane.value = 'skills'
+    return
   }
   await loadAgentPrompt(type)
 }
@@ -1465,12 +1886,19 @@ async function confirmDelSkill() {
 }
 
 async function toggleSkillEdit(id) {
-  if (editingSkill.value === id) { editingSkill.value = null; return }
+  if (editingSkill.value === id) {
+    editingSkill.value = null
+    previewRefPath.value = ''
+    previewRefContent.value = ''
+    return
+  }
   try {
     const res = await skillsAPI.get(id, editLang.value)
     skillContent.value = res.content
     skillContentFallback.value = editLang.value !== 'zh' && !!res.is_default
     skillSaved.value = null
+    previewRefPath.value = ''
+    previewRefContent.value = ''
     editingSkill.value = id
   } catch (e) { toastError(e) }
 }
@@ -1656,77 +2084,41 @@ function formatBytes(n) {
   return `${n} B`
 }
 
-// ===== 应用内更新（桌面版走 Electron 桥；服务器/Docker 走后端 server-update 路由） =====
-const updateState = ref(null)
-const updateChecking = ref(false)
-const updateDownloading = ref(false)
-const updateProgress = ref(0)
-const updateApplying = ref(false)
-const serverUpdateMode = ref('manual') // 'watchtower' | 'manual'，仅服务器模式有意义
-
-async function refreshUpdateState() {
-  try {
-    if (desktopBridge) {
-      updateState.value = await desktopBridge.getUpdateState()
-    } else {
-      const s = await serverUpdateAPI.state()
-      serverUpdateMode.value = s.updateMode || 'manual'
-      updateState.value = s
-    }
-  } catch { /* 静默 */ }
-}
+// ===== 应用内更新（与顶栏 AppUpdateButton 共享同一全局更新状态） =====
+const {
+  releaseUrl,
+  updateState,
+  updateChecking,
+  updateDownloading,
+  updateProgress,
+  updateApplying,
+  serverUpdateMode,
+  refreshUpdateState,
+  checkUpdate: runCheckUpdate,
+  downloadUpdate: runDownloadUpdate,
+  applyUpdate: runApplyUpdate,
+} = useAppUpdater()
 
 async function checkUpdate() {
-  updateChecking.value = true
-  try {
-    if (desktopBridge) {
-      updateState.value = await desktopBridge.checkUpdate()
-    } else {
-      const s = await serverUpdateAPI.check()
-      serverUpdateMode.value = s.updateMode || 'manual'
-      updateState.value = s
-    }
-    if (updateState.value?.status === 'up-to-date') toast.success(t('settings.about.upToDate'))
-  } catch (e) {
-    toastError(e, { fallback: 'settings.about.checkFailedToast' })
-    refreshUpdateState()
-  } finally { updateChecking.value = false }
+  await runCheckUpdate({
+    upToDateMessage: t('settings.about.upToDate'),
+    failedFallback: 'settings.about.checkFailedToast',
+  })
 }
 
 async function downloadUpdate() {
-  if (!desktopBridge) return
-  updateDownloading.value = true
-  updateProgress.value = 0
-  const unProgress = desktopBridge.onUpdateProgress((p) => { updateProgress.value = p })
-  try {
-    updateState.value = await desktopBridge.downloadUpdate()
-    toast.success(t('settings.about.downloadDone'))
-  } catch (e) {
-    toastError(e, { fallback: 'settings.about.downloadFailed' })
-    refreshUpdateState()
-  } finally {
-    unProgress()
-    updateDownloading.value = false
-  }
+  await runDownloadUpdate({
+    doneMessage: t('settings.about.downloadDone'),
+    failedFallback: 'settings.about.downloadFailed',
+  })
 }
 
 async function applyUpdate() {
-  updateApplying.value = true
-  try {
-    if (desktopBridge) {
-      await desktopBridge.applyUpdate()
-      // 成功路径：应用退出并由更新后的版本接管，不会走到这里
-    } else {
-      await serverUpdateAPI.apply()
-      // Watchtower 异步拉镜像重建容器，本进程随后被替换
-      toast.success(t('settings.about.serverApplyStarted'), { duration: 8000 })
-      updateApplying.value = false
-    }
-  } catch (e) {
-    updateApplying.value = false
-    toastError(e, { fallback: desktopBridge ? 'settings.about.installFailed' : 'settings.about.serverApplyFailed' })
-    refreshUpdateState()  // 桌面端 apply 失败会把具体原因写进 updateState.error，刷新显示在错误行
-  }
+  await runApplyUpdate({
+    serverStartedMessage: t('settings.about.serverApplyStarted'),
+    desktopFailedFallback: 'settings.about.installFailed',
+    serverFailedFallback: 'settings.about.serverApplyFailed',
+  })
 }
 
 watch(tab, (t) => {
@@ -2120,6 +2512,246 @@ onBeforeUnmount(stopUsagePoll)
   color: #f59e0b;
   border: 1px solid rgba(255, 176, 118, 0.28);
 }
+.tag-tokensatu {
+  background: rgba(16, 163, 127, 0.14);
+  color: #10a37f;
+  border: 1px solid rgba(16, 163, 127, 0.3);
+}
+
+/* 拓途办公 · 企业内部聚合中转专属品牌面板 */
+.tuotu-brand-panel {
+  padding: 24px 26px;
+  margin-bottom: 24px;
+  border-radius: 22px;
+  border: 1px solid color-mix(in srgb, #10a37f 26%, var(--border));
+  background:
+    radial-gradient(90% 120% at 0% 0%, rgba(16, 163, 127, 0.11) 0%, transparent 58%),
+    radial-gradient(60% 100% at 100% 0%, var(--accent-bg) 0%, transparent 55%),
+    var(--surface-raised);
+  box-shadow: var(--shadow-md);
+}
+.tuotu-hero-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+.tuotu-logo-mark {
+  width: 44px;
+  height: 44px;
+  border-radius: 13px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  font-weight: 800;
+  color: #ffffff;
+  letter-spacing: -0.02em;
+  background: linear-gradient(135deg, #0ea57a 0%, #0d9488 52%, #2563eb 100%);
+  box-shadow: 0 6px 16px rgba(14, 165, 122, 0.25);
+}
+.tuotu-hero-copy {
+  flex: 1;
+  min-width: 0;
+}
+.tuotu-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tuotu-brand-name {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--text-0);
+}
+.tuotu-brand-sub {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.tuotu-brand-copy {
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.tuotu-console-link {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.tag-tuotu-brand {
+  background: rgba(16, 163, 127, 0.14);
+  color: #0d9488;
+  border: 1px solid rgba(16, 163, 127, 0.3);
+  font-weight: 650;
+}
+:root[data-theme="dark"] .tag-tuotu-brand {
+  color: #34d399;
+}
+.tag-tuotu-default {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+  font-weight: 650;
+}
+.tuotu-pillars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.tuotu-pillar {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  background: color-mix(in srgb, var(--bg-1) 82%, transparent);
+  border: 1px solid var(--border-subtle);
+}
+.tuotu-key-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+@media (max-width: 780px) {
+  .tuotu-key-bar { grid-template-columns: 1fr; }
+  .tuotu-hero-head { flex-wrap: wrap; }
+}
+.tuotu-probe-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin: -8px 0 14px;
+  border-radius: 10px;
+  font-size: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-1);
+}
+.tuotu-probe-banner.ok { border-color: rgba(16, 163, 127, 0.35); }
+.tuotu-probe-banner.bad { border-color: rgba(239, 68, 68, 0.35); }
+
+.tuotu-cap-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tuotu-cap-card {
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-0) 86%, var(--bg-1));
+  transition: border-color 0.16s, opacity 0.16s;
+}
+.tuotu-cap-card:hover {
+  border-color: var(--border-hover);
+}
+.tuotu-cap-card.is-disabled {
+  opacity: 0.6;
+}
+.tuotu-cap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.tuotu-cap-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tuotu-cap-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-0);
+}
+.tuotu-cap-count {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.tuotu-cap-sub {
+  font-size: 12px;
+  color: var(--text-3);
+  margin: 4px 0 10px;
+}
+.tuotu-cap-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.tuotu-restore-btn {
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-border);
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tuotu-restore-btn:hover {
+  background: var(--accent-bg);
+}
+.tuotu-model-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.tuotu-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.tuotu-chip.is-preview {
+  cursor: default;
+  opacity: 0.78;
+}
+.tuotu-chip-icon {
+  width: 13px;
+  height: 13px;
+  object-fit: contain;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+/* 专区二：自定义与第三方直连服务分区头 */
+.custom-zone-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 8px;
+  margin-bottom: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+.custom-zone-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.custom-zone-title {
+  font-size: 16px;
+  font-weight: 720;
+  color: var(--text-0);
+}
+.custom-zone-desc {
+  font-size: 12.5px;
+  color: var(--text-3);
+  margin-top: 3px;
+}
 .provider-badge {
   width: 36px;
   height: 36px;
@@ -2353,11 +2985,24 @@ onBeforeUnmount(stopUsagePoll)
 .skills-empty-desc { font-size: 12.5px; color: var(--text-2); margin-top: 4px; }
 
 .skill-list { display: flex; flex-direction: column; gap: 12px; }
-.skill-card { overflow: hidden; border-radius: 20px; }
+.skill-card { overflow: hidden; border-radius: 20px; transition: opacity 0.15s; }
+.skill-card.is-disabled { opacity: 0.65; }
 .skill-card-head { display: flex; align-items: center; gap: 10px; padding: 14px 18px; cursor: pointer; transition: background 0.15s; }
 .skill-card-head:hover { background: var(--bg-hover); }
 .skill-card-body { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 12px; border-top: 1px solid var(--border-subtle); }
 .skill-card-foot { display: flex; align-items: center; gap: 8px; }
+.skill-meta-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.skill-trigger-chip { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: var(--bg-2); color: var(--text-2); border: 1px solid var(--border-subtle); }
+.skill-toggle-btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--border); background: var(--bg-2); color: var(--text-2); cursor: pointer; transition: all 0.15s; flex-shrink: 0; }
+.skill-toggle-btn .skill-toggle-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--text-3); }
+.skill-toggle-btn.on { border-color: color-mix(in srgb, var(--success, #22c55e) 45%, transparent); background: color-mix(in srgb, var(--success, #22c55e) 12%, transparent); color: var(--success, #16a34a); }
+.skill-toggle-btn.on .skill-toggle-dot { background: var(--success, #22c55e); }
+.skill-refs-box { padding: 10px 12px; border-radius: 12px; background: var(--bg-2); border: 1px solid var(--border-subtle); }
+.skill-refs-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 600; color: var(--text-1); margin-bottom: 6px; }
+.skill-refs-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.skill-ref-chip { font-size: 11px; padding: 3px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-1); color: var(--text-1); cursor: pointer; transition: all 0.15s; }
+.skill-ref-chip:hover, .skill-ref-chip.active { border-color: var(--accent); color: var(--accent-text); background: var(--accent-bg); }
+.skill-ref-preview { margin-top: 8px; max-height: 240px; overflow: auto; padding: 10px 12px; border-radius: 10px; background: var(--bg-0); border: 1px solid var(--border-subtle); font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 
 /* Shared Fields & Dialogs */
 .field { display: flex; flex-direction: column; gap: 6px; }

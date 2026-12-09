@@ -101,7 +101,7 @@ app.use('*', serveStatic({ root: distPath }))
 app.get('*', serveStatic({ root: distPath, path: 'index.html' }))
 
 const port = Number(process.env.PORT || 5679)
-console.log(`🚀 Personal Drama Studio server on http://localhost:${port}`)
+console.log(`🚀 Tuotu Drama Studio server on http://localhost:${port}`)
 
 await resumeInterruptedTasks()
 

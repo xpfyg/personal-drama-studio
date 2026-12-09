@@ -7,6 +7,8 @@ import { db, schema } from '../db/index.js'
 import { mastra } from '../mastra/index.js'
 import { buildAgentRequestContext } from '../agents/context.js'
 import { logTaskError, logTaskProgress, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
+import { rewriteVideoPromptFromStoryboard } from './storyboard-pipeline.js'
+import { resolveEpisodeVideoCapability } from './video-model-capabilities.js'
 
 export interface VideoPromptBatchStatus {
   status: 'running' | 'done' | 'error'
@@ -39,13 +41,8 @@ export async function startVideoPromptBatch(
     : sbs.filter(sb => !(sb.videoPrompt || '').trim())
   if (!pending.length) return { started: false, total: 0 }
 
-  // 视频模型标签：跟随该集锁定的视频配置，供 Agent 按模型特性生成
-  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, episodeId))
-  let videoLabel = '默认'
-  if (ep?.videoConfigId) {
-    const [cfg] = await db.select().from(schema.aiServiceConfigs).where(eq(schema.aiServiceConfigs.id, ep.videoConfigId))
-    if (cfg) videoLabel = `${cfg.name} (${cfg.provider})`
-  }
+  const videoCap = await resolveEpisodeVideoCapability(episodeId)
+  const videoLabel = `${videoCap.label} (${videoCap.minDurationSec}-${videoCap.maxDurationSec}s)`
 
   const task: VideoPromptBatchStatus = {
     status: 'running',
@@ -70,10 +67,20 @@ export async function startVideoPromptBatch(
       task.current_storyboard_id = sb.id
       logTaskProgress('VideoPrompt', 'batch-shot', { episodeId, storyboardId: sb.id, index: task.completed + task.failed + 1, total: task.total })
       try {
+        // 若该分镜已生成多格故事板图，直接走内置 VLM 真实看图精写高密度视频提示词
+        if (String(sb.composedImage || '').trim()) {
+          const rewritten = await rewriteVideoPromptFromStoryboard(sb.id, {
+            model: opts.model || undefined,
+            configId: opts.configId || undefined,
+          })
+          if (rewritten.video_prompt.trim()) task.completed++
+          else task.failed++
+          continue
+        }
         await agent.generate([{
           role: 'user',
-          content: `请为分镜 #${sb.storyboardNumber}(ID:${sb.id})生成视频提示词(video_prompt)。视频模型:${videoLabel},请根据该模型的特性和时长限制生成。
-请先调用 read_storyboard_context 获取该分镜的画面描述(含【镜头N】子镜头与台词/旁白)、氛围及时长，据此生成 video_prompt(第一行是信息头：列出该分镜出场的人物与场景，用 @角色名/@场景名 引用；之后按 3 秒分段换行、用 @角色名/@场景名/@道具名 引用参考素材；段落内允许多镜头切镜，段与段可以是不同景别/角度/对象，但不跨场景，切镜点对齐分镜 description 的【镜头N】结构),然后调用 update_storyboard 保存到分镜 ID:${sb.id}。update_storyboard 参数只传 storyboard_id 和 video_prompt 两个键,不要回传该分镜的其他任何字段,不要重新拆分整集。`,
+          content: `请为分镜 #${sb.storyboardNumber}(ID:${sb.id})生成高信息密度视频提示词(video_prompt)。视频模型:${videoLabel},本镜时长:${sb.duration || 8}s。
+请先调用 read_storyboard_context 获取该分镜的画面描述(含子镜头与台词/旁白)、氛围、image_prompt 及时长，据此生成高密度 video_prompt（第1行写参考与光影氛围锚点，用 @场景名/@角色名/@道具名 引用；后续按子镜头实际动作与台词权重分配精确动态时间轴，如 [0s-2s]/[2s-5.5s]，总和等于本镜时长，禁止死板按3秒切分；仅对 has_voice:true 的已绑定角色使用 #角色名，严禁出现其他 # 符号）,然后调用 update_storyboard 保存到分镜 ID:${sb.id}。update_storyboard 参数只传 storyboard_id 和 video_prompt 两个键,不要回传该分镜的其他任何字段,不要重新拆分整集。`,
         }], { maxSteps: 8, requestContext })
         // 以实际落库为准判定成败
         const [fresh] = await db.select().from(schema.storyboards).where(eq(schema.storyboards.id, sb.id))

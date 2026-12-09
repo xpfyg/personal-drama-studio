@@ -7,6 +7,7 @@ import { safeTaskError } from '../services/video-download.js'
 import { getActiveConfig, getConfigById } from '../services/ai.js'
 import { getDramaStylePrompt } from '../services/style-preset.js'
 import { resolveStoryboardVoiceReferences } from '../services/character-voice-references.js'
+import { buildAnchoredStoryboardSheetPrompt, collectStoryboardAssetContext } from '../services/storyboard-pipeline.js'
 import { logTaskError, logTaskPayload, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
 
 const app = new Hono()
@@ -74,7 +75,7 @@ function normalizeVideoRequest(body: any) {
   }
 }
 
-function validateVideoRequest(body: any, provider?: string): string | null {
+function validateVideoRequest(body: any, provider?: string, model?: string): string | null {
   for (const key of ['reference_image_urls', 'reference_video_urls', 'reference_audio_urls']) {
     if (body[key] !== undefined && !Array.isArray(body[key])) return `${key} 必须为数组`
     if (Array.isArray(body[key]) && body[key].some((url: any) => typeof url !== 'string' || !url.trim())) {
@@ -103,7 +104,9 @@ function validateVideoRequest(body: any, provider?: string): string | null {
   const file = Boolean(body.file_url)
   const link = Boolean(body.link_url)
 
-  if ((provider || '').toLowerCase() === 'aliyun') {
+  const isWan3 = (provider || '').toLowerCase() === 'aliyun'
+    || /^(?:wan3\.0-video|happywan)/i.test(String(model || body?.model || '').trim())
+  if (isWan3) {
     if (imgs > 10 || vids > 5 || auds > 5) return 'Wan 3.0 参考素材超限：图片≤10、视频≤5、音频≤5'
     if (last && !first) return 'Wan 3.0 尾帧必须与首帧同时传入'
     if (file && link) return 'Wan 3.0 file 与 link 不能同时传入'
@@ -174,13 +177,14 @@ app.post('/', async (c) => {
       const effectiveConfig = configId
         ? (await getConfigById(configId)) ?? await getActiveConfig('video')
         : await getActiveConfig('video')
-      const validationError = validateVideoRequest(videoBody, effectiveConfig?.provider)
+      const effectiveModel = videoBody.model || effectiveConfig?.model
+      const validationError = validateVideoRequest(videoBody, effectiveConfig?.provider, effectiveModel)
       if (validationError) return badRequest(c, validationError)
       const voices = await resolveStoryboardVoiceReferences(String(videoBody.prompt || ''), Number(body.storyboard_id) || undefined, videoBody.reference_audio_urls)
       videoBody.prompt = voices.prompt
       videoBody.reference_audio_urls = voices.audioUrls
       if (voices.hasVoiceReferences && videoBody.generate_audio === false) return badRequest(c, '引用角色音色时需要开启视频声音')
-      const referenceError = validateVideoRequest(videoBody, effectiveConfig?.provider)
+      const referenceError = validateVideoRequest(videoBody, effectiveConfig?.provider, effectiveModel)
       if (referenceError) return badRequest(c, referenceError)
     }
 
@@ -201,18 +205,35 @@ app.post('/', async (c) => {
       if (stylePrompt) videoPrompt = `${stylePrompt}，\n${videoPrompt}`
     }
 
+    // 分镜生图未显式传参考图/尺寸时，自动注入风格锁、多格故事板布局与绑定的场景/角色/道具参考图
+    let imagePrompt = body.prompt
+    let imageSize = body.size
+    let imageRefs = body.reference_images
+    if (type === 'image' && body.storyboard_id && (!Array.isArray(imageRefs) || !imageRefs.length)) {
+      try {
+        const sbCtx = await collectStoryboardAssetContext(Number(body.storyboard_id))
+        const built = await buildAnchoredStoryboardSheetPrompt(sbCtx)
+        imagePrompt = built.prompt
+        if (!imageSize) imageSize = built.size
+        if (built.referenceImages.length) imageRefs = built.referenceImages
+      } catch { /* fallback to caller raw prompt */ }
+    }
+
     const id = type === 'image'
       ? await generateImage({
         storyboardId: body.storyboard_id,
         dramaId: body.drama_id,
         sceneId: body.scene_id,
         characterId: body.character_id,
-        prompt: body.prompt,
+        prompt: imagePrompt,
         model: body.model,
-        size: body.size,
-        referenceImages: body.reference_images,
+        size: imageSize,
+        referenceImages: imageRefs,
         frameType: body.frame_type,
         configId,
+        autoRewritePrompt: body.auto_rewrite_prompt === true,
+        visionModel: body.vision_model || undefined,
+        visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
       })
       : await generateVideo({
         forceNew: body.force_new === true,

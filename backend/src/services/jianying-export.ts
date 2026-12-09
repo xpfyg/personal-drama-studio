@@ -146,7 +146,7 @@ export async function exportEpisodeJianyingDraft(
   const canvas = resolveTargetCanvas(drama?.aspectRatio, episode.resolution, probes[0])
 
   const draftId = upperUuid()
-  const draftFolder = `${(drama?.title || 'HuobaoDrama').replace(/[\\/:*?"<>|]/g, '_')}_EP${String(episode.episodeNumber).padStart(2, '0')}`
+  const draftFolder = `${(drama?.title || 'TuotuDrama').replace(/[\\/:*?"<>|]/g, '_')}_EP${String(episode.episodeNumber).padStart(2, '0')}`
   const entries: ZipEntryInput[] = []
 
   const videoMaterials: any[] = []

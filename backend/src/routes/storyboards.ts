@@ -4,6 +4,7 @@ import { db, getInsertId, schema } from '../db/index.js'
 import { success, created, now, badRequest } from '../utils/response.js'
 import { toSnakeCase } from '../utils/transform.js'
 import { logTaskPayload, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
+import { generateStoryboardSheet, rewriteVideoPromptFromStoryboard } from '../services/storyboard-pipeline.js'
 
 const app = new Hono()
 
@@ -240,6 +241,41 @@ app.put('/:id', async (c) => {
     propIds: body.prop_ids,
   })
   return success(c)
+})
+
+// POST /storyboards/:id/generate-storyboard-image — 生成单镜多格连续分镜故事板（默认完成后自动接力 VLM 看图重写视频提示词）
+app.post('/:id/generate-storyboard-image', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const result = await generateStoryboardSheet(id, {
+      model: body.model || undefined,
+      configId: body.config_id ? Number(body.config_id) : undefined,
+      autoRewritePrompt: body.auto_rewrite_prompt !== false,
+      visionModel: body.vision_model || undefined,
+      visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
+    })
+    return created(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '生成分镜故事板失败')
+  }
+})
+
+// POST /storyboards/:id/rewrite-video-prompt — 基于多格故事板图 + 参考图由多模态视觉模型重写高密度 video_prompt
+app.post('/:id/rewrite-video-prompt', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const result = await rewriteVideoPromptFromStoryboard(id, {
+      model: body.vision_model || body.model || undefined,
+      configId: body.vision_config_id ? Number(body.vision_config_id) : (body.config_id ? Number(body.config_id) : undefined),
+      videoModel: body.video_model || undefined,
+      videoConfigId: body.video_config_id ? Number(body.video_config_id) : undefined,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '看故事板重写视频提示词失败')
+  }
 })
 
 // DELETE /storyboards/:id

@@ -1,8 +1,19 @@
-# 个人短剧工作台（Personal Drama Studio）
+# 拓途短剧工作台（Tuotu Drama Studio）
 
 一站式 AI 短剧 / 漫剧制作与智能精剪工作台。全 TypeScript 技术栈，完整覆盖：
 
 **剧本改写 → 角色/场景/道具资产提取与多造型生图 → 角色参考音色绑定 → 分镜拆解与多模态视频生成 → AI 智能精剪（三层审片探针、掐头去尾、变速、精准字幕烧录、情绪配乐与人声闪避）→ 全屏在线多轨剪辑台 & 成片导出**。
+
+---
+
+## 桌面客户端下载
+
+桌面版安装包（Windows / macOS）托管于公开分发仓库（源码保持私有）：
+
+- **最新版本下载页**：https://github.com/xpfyg/tuotu-drama-releases/releases/latest
+- **macOS (Apple Silicon)**：https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-macos-arm64.dmg
+- **macOS (Intel)**：https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-macos-x64.dmg
+- **Windows (64-bit)**：https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-windows-x64-setup.exe
 
 ---
 

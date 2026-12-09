@@ -97,11 +97,11 @@ test('page load failure reports a visible error instead of leaving a hidden wind
 })
 test('non-ASCII Windows install and user paths stage ASCII resources for window, backend, media tools and cwd', async () => {
   const p = await boot('healthy', {
-    resourcesPath: 'D:\\软件\\HuobaoDrama\\resources',
-    userDataDir: 'C:\\Users\\张三\\AppData\\Roaming\\HuobaoDrama',
+    resourcesPath: 'D:\\软件\\TuotuDrama\\resources',
+    userDataDir: 'C:\\Users\\张三\\AppData\\Roaming\\TuotuDrama',
     env: { PUBLIC: 'C:\\Users\\Public', ProgramData: 'C:\\ProgramData' },
   })
-  assert.match(p.windows[0].options.webPreferences.preload, /^C:[\\/]Users[\\/]Public[\\/]HuobaoDrama-runtime-/)
+  assert.match(p.windows[0].options.webPreferences.preload, /^C:[\\/]Users[\\/]Public[\\/]TuotuDrama-runtime-/)
   assert.ok(!/[^\x00-\x7f]/.test(p.windows[0].options.webPreferences.preload))
   assert.ok(!/[^\x00-\x7f]/.test(p.windows[0].loadedFile), `starting.html must be ASCII: ${p.windows[0].loadedFile}`)
   assert.ok(!/[^\x00-\x7f]/.test(p.forkArgs()[0]), `backendBundle must be ASCII: ${p.forkArgs()[0]}`)

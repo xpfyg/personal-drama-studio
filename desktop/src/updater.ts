@@ -33,11 +33,15 @@ function getRawFs(): typeof fs {
   }
 }
 
-// 双源：COS（国内直连）优先，GitHub（海外）兜底；HUOBAO_UPDATE_FEED 可整体覆盖
-const FEED_URLS = process.env.HUOBAO_UPDATE_FEED
-  ? [process.env.HUOBAO_UPDATE_FEED]
+// 公开分发仓库（项目源码保持私有，仅发布安装包与 latest.json 到公开仓库）
+const RELEASE_REPO = process.env.TUOTU_RELEASE_REPO || 'xpfyg/tuotu-drama-releases'
+const RELEASE_LATEST_PAGE = `https://github.com/${RELEASE_REPO}/releases/latest`
+const CUSTOM_FEED = process.env.TUOTU_UPDATE_FEED || process.env.HUOBAO_UPDATE_FEED
+const FEED_URLS = CUSTOM_FEED
+  ? [CUSTOM_FEED]
   : [
-          ]
+      `https://github.com/${RELEASE_REPO}/releases/latest/download/latest.json`,
+    ]
 
 export interface UpdateState {
   status: 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'downloaded' | 'error'
@@ -45,11 +49,12 @@ export interface UpdateState {
   latestVersion?: string
   notes?: string
   error?: string
+  releaseUrl?: string
   downloadProgress?: number
   downloadedFile?: string
 }
 
-let state: UpdateState = { status: 'idle', currentVersion: '' }
+let state: UpdateState = { status: 'idle', currentVersion: '', releaseUrl: RELEASE_LATEST_PAGE }
 let mainWindow: () => BrowserWindow | null
 
 function sendProgress(percent: number) {
@@ -89,7 +94,7 @@ function platformKey(): string {
 
 /** 已安装 app 的 .app 路径（仅 macOS、打包态有效） */
 function installedAppBundle(): string {
-  // process.execPath = .../HuobaoDrama.app/Contents/MacOS/HuobaoDrama
+  // process.execPath = .../TuotuDrama.app/Contents/MacOS/TuotuDrama
   return path.resolve(path.dirname(process.execPath), '..', '..')
 }
 
@@ -112,11 +117,7 @@ async function fetchFeed(): Promise<{ version: string, notes?: string, platforms
 // ---- 检查 ----
 
 async function doCheck(): Promise<UpdateState> {
-  if (!app.isPackaged) {
-    setState({ status: 'error', error: '开发模式不支持更新' })
-    return state
-  }
-  setState({ status: 'checking', error: undefined })
+  setState({ status: 'checking', error: undefined, releaseUrl: RELEASE_LATEST_PAGE })
   try {
     const feed = await fetchFeed()
     const latestVersion = feed.version.replace(/^v/, '')
@@ -124,10 +125,11 @@ async function doCheck(): Promise<UpdateState> {
       status: compareVersions(latestVersion, app.getVersion()) > 0 ? 'available' : 'up-to-date',
       latestVersion,
       notes: feed.notes,
+      releaseUrl: `https://github.com/${RELEASE_REPO}/releases/tag/v${latestVersion}`,
       error: undefined,
     })
   } catch (err) {
-    setState({ status: 'error', error: (err as Error).message })
+    setState({ status: 'error', error: (err as Error).message, releaseUrl: RELEASE_LATEST_PAGE })
   }
   return state
 }
@@ -135,6 +137,9 @@ async function doCheck(): Promise<UpdateState> {
 // ---- 下载 ----
 
 async function doDownload(): Promise<UpdateState> {
+  if (!app.isPackaged) {
+    throw new Error('开发模式不支持应用内换包，请点击「前往下载页」获取安装包')
+  }
   if (state.status !== 'available' && state.status !== 'downloaded') {
     throw new Error('当前没有可下载的更新')
   }
@@ -194,15 +199,18 @@ async function doDownload(): Promise<UpdateState> {
 function describeApplyError(err: unknown): string {
   const e = err as NodeJS.ErrnoException
   if (e?.code === 'EPERM' || e?.code === 'EACCES') {
-    return `系统权限不足（${e.code}）：请在 系统设置 → 隐私与安全性 → App 管理 中允许 HuobaoDrama 后重试；或下载最新 dmg 覆盖安装（数据不受影响）`
+    return `系统权限不足（${e.code}）：请在 系统设置 → 隐私与安全性 → App 管理 中允许 TuotuDrama（拓途短剧工作台）后重试；或前往下载页下载最新 dmg 覆盖安装（数据不受影响）`
   }
   if (e?.code === 'EROFS') {
-    return '应用正运行在只读位置（可能直接在 dmg 挂载卷里），请先把 HuobaoDrama 拖入「应用程序」再更新'
+    return '应用正运行在只读位置（可能直接在 dmg 挂载卷里），请先把 TuotuDrama.app 拖入「应用程序」再更新'
   }
   return e?.message || String(err)
 }
 
 async function doApply(): Promise<void> {
+  if (!app.isPackaged) {
+    throw new Error('开发模式不支持应用内换包，请点击「前往下载页」获取安装包')
+  }
   if (state.status !== 'downloaded' || !state.downloadedFile) {
     // 兜底：直接查询 temp 里的最新产物
     throw new Error('请先下载更新')
@@ -219,8 +227,12 @@ async function doApply(): Promise<void> {
         // ditto 是 macOS 原生 .app 解压工具，能完整保留 Frameworks 符号链接与扩展属性
         execFile('ditto', ['-x', '-k', downloaded, tmpExtract], err => (err ? reject(err) : resolve()))
       })
-      const newApp = path.join(tmpExtract, 'HuobaoDrama.app')
-      if (!rawFs.existsSync(newApp)) throw new Error('更新包内容异常（未找到 HuobaoDrama.app）')
+      const entries = rawFs.readdirSync(tmpExtract)
+      const appName = entries.includes('TuotuDrama.app')
+        ? 'TuotuDrama.app'
+        : entries.find(name => name.endsWith('.app'))
+      const newApp = appName ? path.join(tmpExtract, appName) : path.join(tmpExtract, 'TuotuDrama.app')
+      if (!rawFs.existsSync(newApp)) throw new Error('更新包内容异常（未找到 TuotuDrama.app）')
 
       const oldBundle = `${bundle}.old`
       rawFs.rmSync(oldBundle, { recursive: true, force: true })

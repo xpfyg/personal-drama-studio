@@ -22,7 +22,57 @@
 
     <div v-if="!hideDefault && options.length" class="app-menu-divider" />
 
+    <template v-if="hasTuotuOptions">
+      <div class="app-menu-group-label tuotu-menu-group-label">
+        ✦ {{ isZh ? '拓途办公 · 企业首选' : 'Tuotu Office · Primary' }}
+      </div>
+      <AppMenuItem
+        v-for="o in tuotuOptions"
+        :key="o.key || o.model"
+        :selected="modelValue === (o.key || o.model)"
+        :title="`${o.model} · ${isZh ? '拓途办公' : 'Tuotu Office'}`"
+        @click="pick(o.key || o.model)"
+      >
+        <span class="menu-icon-tile">
+          <img v-if="modelIconUrl(o.provider, o.model)" :src="modelIconUrl(o.provider, o.model)" class="menu-provider-icon" alt="" />
+          <span v-else class="menu-provider-dot" />
+        </span>
+        <span class="menu-opt-main">{{ o.model }}</span>
+        <template v-if="o.priceBadge || showConfig" #trailing>
+          <span class="menu-opt-trailing">
+            <span v-if="o.priceBadge" class="menu-opt-price mono">{{ o.priceBadge }}</span>
+            <span v-if="showConfig" class="menu-opt-badge menu-opt-badge-tuotu">{{ isZh ? '拓途办公' : 'Tuotu' }}</span>
+          </span>
+        </template>
+      </AppMenuItem>
+
+      <template v-if="otherOptions.length">
+        <div class="app-menu-divider" />
+        <div class="app-menu-group-label">{{ isZh ? '自定义 / 第三方直连' : 'Custom & Direct' }}</div>
+        <AppMenuItem
+          v-for="o in otherOptions"
+          :key="o.key || o.model"
+          :selected="modelValue === (o.key || o.model)"
+          :title="`${o.model}${o.configName ? ` · ${o.configName}` : ''}`"
+          @click="pick(o.key || o.model)"
+        >
+          <span class="menu-icon-tile">
+            <img v-if="modelIconUrl(o.provider, o.model)" :src="modelIconUrl(o.provider, o.model)" class="menu-provider-icon" alt="" />
+            <span v-else class="menu-provider-dot" />
+          </span>
+          <span class="menu-opt-main">{{ o.model }}</span>
+          <template v-if="(showConfig && o.configName) || o.priceBadge" #trailing>
+            <span class="menu-opt-trailing">
+              <span v-if="o.priceBadge" class="menu-opt-price mono">{{ o.priceBadge }}</span>
+              <span v-if="showConfig && o.configName" class="menu-opt-badge">{{ o.configName }}</span>
+            </span>
+          </template>
+        </AppMenuItem>
+      </template>
+    </template>
+
     <AppMenuItem
+      v-else
       v-for="o in options"
       :key="o.key || o.model"
       :selected="modelValue === (o.key || o.model)"
@@ -60,8 +110,12 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:modelValue'])
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const isZh = computed(() => String(locale.value || 'zh').startsWith('zh'))
 const isOpen = ref(false)
+const hasTuotuOptions = computed(() => props.options.some(o => o.isTuotu))
+const tuotuOptions = computed(() => props.options.filter(o => o.isTuotu))
+const otherOptions = computed(() => props.options.filter(o => !o.isTuotu))
 
 const effectiveDefaultLabel = computed(() => props.defaultLabel || t('common.default'))
 const currentOption = computed(() => props.options.find(o => (o.key || o.model) === props.modelValue) || null)
@@ -201,5 +255,21 @@ function pick(model) {
   font-weight: 500;
   color: var(--text-2);
   white-space: nowrap;
+}
+.tuotu-menu-group-label {
+  color: #0d9488;
+  font-weight: 700;
+}
+:root[data-theme="dark"] .tuotu-menu-group-label {
+  color: #34d399;
+}
+.menu-opt-badge-tuotu {
+  background: rgba(16, 163, 127, 0.12);
+  border-color: rgba(16, 163, 127, 0.28);
+  color: #0d9488;
+  font-weight: 600;
+}
+:root[data-theme="dark"] .menu-opt-badge-tuotu {
+  color: #34d399;
 }
 </style>

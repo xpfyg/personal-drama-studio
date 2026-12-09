@@ -256,11 +256,14 @@ export function formatAss(
   const isPortrait = height > width
   const preset: SubtitlePresetId = options.preset || 'comic_cinema'
   const allText = cues.map(c => c.text).join(' ')
-  const latinMode = isPredominantlyLatin(allText)
-  const fontName = latinMode ? 'Arial' : 'PingFang SC'
+  const hasCjk = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/u.test(allText)
+  const hasLatin = /[A-Za-z]{2,}/.test(allText)
+  const isBilingual = hasCjk && hasLatin
+  const latinMode = !hasCjk && isPredominantlyLatin(allText)
+  const fontName = hasCjk ? 'PingFang SC' : 'Arial'
 
   // 竖屏 9:16 抬高到底部 15.5% 安全区，避开 TikTok/Reels/抖音 底部文案栏
-  const baseRatio = latinMode ? 0.046 : 0.054
+  const baseRatio = isBilingual ? 0.043 : (latinMode ? 0.046 : 0.054)
   const fontSize = preset === 'drama_karaoke'
     ? (isPortrait ? Math.round(width * (baseRatio + 0.004)) : Math.round(height * (baseRatio + 0.002)))
     : preset === 'clean_minimal'
@@ -282,7 +285,7 @@ export function formatAss(
 
   const header = [
     '[Script Info]',
-    `Title: ${options.title || 'Personal Drama Studio Subtitles'}`,
+    `Title: ${options.title || 'Tuotu Drama Studio Subtitles'}`,
     'ScriptType: v4.00+',
     `PlayResX: ${width}`,
     `PlayResY: ${height}`,

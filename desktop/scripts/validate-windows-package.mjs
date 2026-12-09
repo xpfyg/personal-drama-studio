@@ -29,8 +29,14 @@ export function validateWindowsPackage(resourcesDir, electronVersion) {
   if (!sqlite.includes(Buffer.from(`node_register_module_v${abi}\0`))) {
     throw new Error(`Windows SQLite 原生模块与 Electron ${electronVersion} (ABI ${abi}) 不匹配`)
   }
-  for (const file of ['sharp-win32-x64.node', 'libvips-42.dll', 'libvips-cpp-8.17.3.dll']) {
-    assertWindowsX64(path.join(nativeRoot, '@img/sharp-win32-x64/lib', file))
+  const sharpLibDir = path.join(nativeRoot, '@img/sharp-win32-x64/lib')
+  assertWindowsX64(path.join(sharpLibDir, 'sharp-win32-x64.node'))
+  const sharpDlls = fs.readdirSync(sharpLibDir).filter(file => /\.dll$/i.test(file))
+  if (!sharpDlls.some(file => /^libvips/i.test(file))) {
+    throw new Error(`Windows sharp 缺少 libvips 动态库：${sharpLibDir}`)
+  }
+  for (const file of sharpDlls) {
+    assertWindowsX64(path.join(sharpLibDir, file))
   }
   for (const file of ['ffmpeg.exe', 'ffprobe.exe']) assertWindowsX64(path.join(resourcesDir, 'bin', file))
   console.log(`[package-check] Windows x64 启动资源完整；SQLite ABI ${abi} ✓`)

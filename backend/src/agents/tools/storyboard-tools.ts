@@ -9,10 +9,11 @@ import { db, getInsertId, schema } from '../../db/index.js'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { now } from '../../utils/response.js'
 import { logTaskProgress, logTaskSuccess } from '../../utils/task-logger.js'
-import { getDramaId, getEpisodeId } from '../context.js'
+import { getDramaId, getEpisodeId, getVideoConfigIdFromRC, getVideoModelFromRC } from '../context.js'
 import { resolveVoiceMentions } from '../../services/character-voice-references.js'
 import { captureStoryboardsSnapshot } from '../../services/snapshots.js'
 import { getStylingsByCharacterIds } from '../../services/character-stylings.js'
+import { diversifyUniformDurations, resolveEpisodeVideoCapability } from '../../services/video-model-capabilities.js'
 
 async function validateVideoPromptVoices(prompt: string | undefined, dramaId: number, characterIds: number[] = []) {
   if (!prompt?.includes('#')) return
@@ -159,8 +160,15 @@ const readStoryboardContext = createTool({
     const [ep] = await db.select().from(schema.episodes)
       .where(eq(schema.episodes.id, episodeId))
     if (!ep) return { error: 'Episode not found' }
+    const [drama] = await db.select().from(schema.dramas)
+      .where(eq(schema.dramas.id, dramaId))
     const script = ep.scriptContent || ep.content
     if (!script) return { error: 'Episode has no script' }
+
+    const videoCap = await resolveEpisodeVideoCapability(episodeId, {
+      videoModel: getVideoModelFromRC(context?.requestContext),
+      videoConfigId: getVideoConfigIdFromRC(context?.requestContext),
+    })
 
     const charLinks = await db.select().from(schema.episodeCharacters)
       .where(eq(schema.episodeCharacters.episodeId, episodeId))
@@ -255,11 +263,30 @@ const readStoryboardContext = createTool({
           duration: sb.duration || 0,
           description: sb.description || '',
           atmosphere: sb.atmosphere || '',
+          image_prompt: sb.imagePrompt || '',
+          composed_image: sb.composedImage || '',
+          has_storyboard_image: Boolean(sb.composedImage?.trim()),
           video_prompt: sb.videoPrompt || '',
         }
       }))
 
     const payload = {
+      drama: drama ? {
+        id: drama.id,
+        title: drama.title,
+        style: drama.style || '3d',
+        aspect_ratio: drama.aspectRatio || '9:16',
+        language: drama.language || 'en',
+      } : null,
+      video_model_capability: {
+        provider: videoCap.provider,
+        model: videoCap.model,
+        label: videoCap.label,
+        min_duration_sec: videoCap.minDurationSec,
+        max_duration_sec: videoCap.maxDurationSec,
+        recommended_max_sec: videoCap.recommendedMaxSec,
+        max_reference_images: videoCap.maxReferenceImages,
+      },
       episode: {
         id: ep.id,
         title: ep.title,
@@ -353,8 +380,22 @@ const saveStoryboards = createTool({
       existingRows.filter(sb => !sb.deletedAt).map(sb => [sb.storyboardNumber, sb.id]),
     )
 
-    for (const sb of storyboards) {
+    // 模型能力感知 + 台词语速/子镜头信息密度动态时长校准（防千篇一律 9s 或超模型范围）
+    const videoCap = await resolveEpisodeVideoCapability(episodeId, {
+      videoModel: getVideoModelFromRC(context?.requestContext),
+      videoConfigId: getVideoConfigIdFromRC(context?.requestContext),
+    })
+    const [dramaRow] = await db.select().from(schema.dramas).where(eq(schema.dramas.id, dramaId))
+    const aspectRatio = dramaRow?.aspectRatio || '9:16'
+    const calibratedStoryboards = diversifyUniformDurations(storyboards, videoCap)
+
+    for (const sb of calibratedStoryboards) {
       await validateStoryboardBindings(episodeId, dramaId, sb.scene_id, sb.character_ids, sb.prop_ids)
+      const fallbackImagePrompt = (sb.image_prompt || '').trim() || [
+        `Multi-panel sequential visual storyboard sheet (${aspectRatio} frames, clean thin dark panel dividers, pure visual storytelling, strictly NO speech bubbles, NO dialogue text, NO subtitles).`,
+        sb.description ? `Visual beats: ${sb.description}` : '',
+        sb.atmosphere ? `Lighting & atmosphere: ${sb.atmosphere}` : '',
+      ].filter(Boolean).join('\n')
       const existingId = shotToId.get(sb.shot_number)
       if (existingId !== undefined) {
         await db.update(schema.storyboards).set({
@@ -362,10 +403,10 @@ const saveStoryboards = createTool({
           angle: sb.angle, movement: sb.movement,
           location: sb.location, time: sb.time,
           description: sb.description, result: sb.result,
-          atmosphere: sb.atmosphere, imagePrompt: sb.image_prompt,
+          atmosphere: sb.atmosphere, imagePrompt: fallbackImagePrompt,
           videoPrompt: sb.video_prompt, bgmPrompt: sb.bgm_prompt,
           soundEffect: sb.sound_effect,
-          sceneId: sb.scene_id, duration: sb.duration || 10,
+          sceneId: sb.scene_id, duration: sb.duration,
           updatedAt: ts,
         }).where(eq(schema.storyboards.id, existingId))
         await syncStoryboardCharacters(existingId, sb.character_ids || [], sb.character_stylings)
@@ -378,10 +419,10 @@ const saveStoryboards = createTool({
           angle: sb.angle, movement: sb.movement,
           location: sb.location, time: sb.time,
           description: sb.description, result: sb.result,
-          atmosphere: sb.atmosphere, imagePrompt: sb.image_prompt,
+          atmosphere: sb.atmosphere, imagePrompt: fallbackImagePrompt,
           videoPrompt: sb.video_prompt, bgmPrompt: sb.bgm_prompt,
           soundEffect: sb.sound_effect,
-          sceneId: sb.scene_id, duration: sb.duration || 10,
+          sceneId: sb.scene_id, duration: sb.duration,
           createdAt: ts, updatedAt: ts,
         })
         const newId = getInsertId(res)
