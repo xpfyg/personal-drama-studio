@@ -11,7 +11,14 @@ const require = createRequire(import.meta.url)
 const release = require('ffmpeg-static/package.json')['ffmpeg-static']['binary-release-tag']
 
 export function assertMacArchitecture(file, arch) {
-  execFileSync('lipo', ['-verify_arch', arch === 'x64' ? 'x86_64' : arch, file], { stdio: 'pipe' })
+  const expected = arch === 'x64' ? 'x86_64' : arch
+  const archs = execFileSync('lipo', [file, '-archs'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+  if (!archs.includes(expected)) {
+    throw new Error(`macOS 二进制架构不匹配：期望 ${expected}，实际 [${archs.join(', ') || '无'}]，文件：${file}`)
+  }
 }
 
 export async function prepareMacMedia(desktop, resources) {
