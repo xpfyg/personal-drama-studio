@@ -29,8 +29,8 @@ const BACKEND_BUNDLE = path.join(DESKTOP_ROOT, 'build', 'backend.mjs')
 let backendBundle = BACKEND_BUNDLE
 let runtimeResourcesDir = ''
 
-/** workspace 模板版本：内置模板更新时递增，触发向用户目录补缺失文件 */
-const TEMPLATE_VERSION = '6'
+/** workspace 模板版本：内置模板更新时递增，触发向用户目录同步内置提示词与核心 Agent 技能 */
+const TEMPLATE_VERSION = '16'
 const STORAGE_CONFIG_FILE = 'storage-config.json'
 
 let mainWindow: BrowserWindow | null = null
@@ -172,11 +172,42 @@ export function normCase(p: string): string {
  * 例外：prompts/ 随版本升级强制覆盖——prompt 与代码内 DEFAULT_PROMPTS 同源迭代
  * （设置页有「恢复默认」，且编辑场景少）；skills/ 保持只增不覆盖（可能有用户新建）
  */
+const BUILTIN_CORE_SKILL_DIRS = [
+  'script-rewriter',
+  'extractor',
+  'storyboard-breaker',
+  'prompt-generator',
+  'video-editor',
+  'studio-director',
+]
+
+const BUILTIN_LIBRARY_MODEL_SKILL_DIRS = [
+  'happywan-video-prompt',
+  'wan3-video-prompt',
+  'minimax-h3-video-prompt',
+  'seedance-2-0-video-prompt',
+  'seedance-2-5-video-prompt',
+]
+
 function syncWorkspaceTemplate(templateDir: string, destDir: string) {
   const marker = path.join(destDir, '.template-version')
   if (fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === TEMPLATE_VERSION) return
   fs.cpSync(templateDir, destDir, { recursive: true, force: false, errorOnExist: false })
   fs.cpSync(path.join(templateDir, 'prompts'), path.join(destDir, 'prompts'), { recursive: true, force: true })
+  // 同步内置核心 Agent 技能目录（含 studio-director），避免旧版冲突规范残留；保留用户自建技能不被覆盖
+  for (const dir of BUILTIN_CORE_SKILL_DIRS) {
+    const src = path.join(templateDir, 'skills', dir)
+    if (fs.existsSync(src)) {
+      fs.cpSync(src, path.join(destDir, 'skills', dir), { recursive: true, force: true })
+    }
+  }
+  // 同步 5 套内置视频模型专属提示词指南 Skill（不覆盖用户自建的其他 library 技能）
+  for (const dir of BUILTIN_LIBRARY_MODEL_SKILL_DIRS) {
+    const src = path.join(templateDir, 'skills', 'library', dir)
+    if (fs.existsSync(src)) {
+      fs.cpSync(src, path.join(destDir, 'skills', 'library', dir), { recursive: true, force: true })
+    }
+  }
   fs.writeFileSync(marker, TEMPLATE_VERSION)
 }
 

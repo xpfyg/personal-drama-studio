@@ -412,16 +412,30 @@
                 {{ t('episode.sb.startBreak') }}
               </button>
             </div>
-            <div v-else class="video-task-workbench studio-split-workbench has-player">
+            <div
+              v-else
+              ref="workbenchGridRef"
+              :class="['video-task-workbench studio-split-workbench has-player', { 'is-resizable': !!selectedSb, 'is-resizing': !!activeResizer }]"
+              :style="workbenchSplitStyle"
+            >
               <!-- Left Rail: Compact Batch Shot List + Bound Avatars + Sticky Batch Dock -->
               <aside class="shot-rail-panel">
                 <header class="shot-rail-head">
                   <div class="shot-rail-title-row">
                     <div class="shot-rail-title-group">
                       <span class="shot-rail-title">{{ locale.startsWith('zh') ? '分镜' : t('episode.vid.listTitle') }}</span>
-                      <span class="shot-rail-meta mono">{{ allVideoTaskRows.length }}·{{ totalDuration }}s</span>
+                      <span class="shot-rail-meta mono">{{ videoSequenceGroups.length }}{{ locale.startsWith('zh') ? '场·' : 'seq·' }}{{ allVideoTaskRows.length }}·{{ totalDuration }}s</span>
                     </div>
                     <div class="shot-rail-quick-inline">
+                      <button
+                        type="button"
+                        class="shot-inline-link"
+                        :class="{ on: shotGroupBySequence }"
+                        :title="locale.startsWith('zh') ? '切换按场次/子区域分组或平铺显示' : 'Toggle sequence grouping'"
+                        @click="shotGroupBySequence = !shotGroupBySequence"
+                      >
+                        {{ shotGroupBySequence ? (locale.startsWith('zh') ? '按场次' : 'Seq') : (locale.startsWith('zh') ? '平铺' : 'Flat') }}
+                      </button>
                       <button type="button" class="shot-inline-link" :class="{ on: selectedVideoSbIds.length === sbs.length && sbs.length > 0 }" @click="toggleSelectAllVideos">
                         {{ selectedVideoSbIds.length === sbs.length && sbs.length > 0 ? (locale.startsWith('zh') ? '全不选' : 'None') : t('episode.sb.selectAll') }}
                       </button>
@@ -481,6 +495,171 @@
                 </header>
 
                 <div ref="timelineTrackEl" class="shot-rail-list">
+                  <!-- Sequence / Sub-Zone Grouped View -->
+                  <template v-if="shotGroupBySequence && videoSequenceGroups.length">
+                    <div
+                      v-for="group in videoSequenceGroups"
+                      :key="group.key"
+                      :class="['shot-seq-group', 'seq-hue-' + group.hueIdx, { 'is-active-seq': isGroupContainingSelected(group) }]"
+                    >
+                      <div
+                        v-if="group.tasks[0]?.index > 0 && group.tasks[0]?.storyboard?.prev_tail_gate?.allowed === false"
+                        class="shot-seq-cut-divider"
+                        :title="formatGateReasonFull(group.tasks[0].storyboard.prev_tail_gate.reason)"
+                      >
+                        <span>✂ {{ formatGateReasonShort(group.tasks[0].storyboard.prev_tail_gate.reason) }} · {{ locale.startsWith('zh') ? '已阻断上镜尾帧' : 'Prev tail gated' }}</span>
+                      </div>
+                      <div class="shot-seq-header" @click="toggleSequenceCollapse(group.key)">
+                        <button
+                          type="button"
+                          class="shot-rail-check shot-seq-check"
+                          :class="{ on: group.allSelected, partial: !group.allSelected && group.someSelected }"
+                          :title="group.allSelected ? (locale.startsWith('zh') ? '取消全选本场次' : 'Uncheck sequence') : (locale.startsWith('zh') ? '勾选本场次全部镜头' : 'Select all shots in sequence')"
+                          @click.stop="toggleSelectSequence(group)"
+                        >
+                          <svg v-if="group.allSelected" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                          <span v-else-if="group.someSelected" class="shot-seq-partial-bar" />
+                        </button>
+                        <div class="shot-seq-head-copy">
+                          <div class="shot-seq-head-top">
+                            <span class="shot-seq-badge mono">{{ locale.startsWith('zh') ? `场次 ${String(group.sequenceIndex).padStart(2, '0')}` : `SEQ ${String(group.sequenceIndex).padStart(2, '0')}` }}</span>
+                            <strong class="shot-seq-subzone truncate" :title="group.subZone">{{ group.subZone }}</strong>
+                          </div>
+                          <div class="shot-seq-head-meta">
+                            <span class="mono">{{ group.doneCount }}/{{ group.tasks.length }}{{ locale.startsWith('zh') ? '镜' : 's' }}·{{ group.totalDuration }}s</span>
+                            <span v-if="group.crowdState" class="shot-seq-crowd-pill truncate" :title="group.crowdState">👥 {{ group.crowdState }}</span>
+                          </div>
+                        </div>
+                        <div class="shot-seq-head-actions">
+                          <button
+                            type="button"
+                            class="shot-seq-stage-btn"
+                            :title="locale.startsWith('zh') ? '打开本场次站位与环境锁编辑器' : 'Edit sequence staging lock'"
+                            @click.stop="openSequenceStaging(group)"
+                          >
+                            {{ locale.startsWith('zh') ? '站位' : 'Stage' }}
+                          </button>
+                          <span class="shot-seq-chevron">{{ collapsedSequenceKeys.has(group.key) ? '▸' : '▾' }}</span>
+                        </div>
+                      </div>
+
+                      <div v-show="!collapsedSequenceKeys.has(group.key)" class="shot-seq-items">
+                        <template v-for="(task, tIdx) in group.tasks" :key="task.id">
+                          <div
+                            v-if="tIdx > 0"
+                            :class="['shot-continuity-line', task.storyboard?.prev_tail_gate?.allowed ? 'is-linked' : 'is-gated']"
+                            :title="task.storyboard?.prev_tail_gate?.allowed ? (locale.startsWith('zh') ? '同子区域连续：自动承接上一镜尾帧' : 'Continuous: chains prev tail frame') : formatGateReasonFull(task.storyboard?.prev_tail_gate?.reason)"
+                          >
+                            <span v-if="task.storyboard?.prev_tail_gate?.allowed">🔗 {{ locale.startsWith('zh') ? '承接尾帧' : 'Tail linked' }}</span>
+                            <span v-else>✂ {{ formatGateReasonShort(task.storyboard?.prev_tail_gate?.reason) }}</span>
+                          </div>
+                          <div
+                            :data-shot-id="task.id"
+                            :class="['shot-rail-item', 'is-' + videoTaskState(task.storyboard), {
+                              active: selectedSb?.id === task.storyboard.id,
+                              'is-checked': isVideoSbSelected(task.id),
+                              'is-playing': isSequencePlaying && selectedSb?.id === task.storyboard.id,
+                            }]"
+                            role="button"
+                            tabindex="0"
+                            @click="onVideoTaskRowClick(task.storyboard)"
+                            @keydown.enter.prevent="onVideoTaskRowClick(task.storyboard)"
+                            @keydown.space.prevent="onVideoTaskRowClick(task.storyboard)"
+                          >
+                            <button
+                              type="button"
+                              class="shot-rail-check"
+                              :class="{ on: isVideoSbSelected(task.id) }"
+                              :title="isVideoSbSelected(task.id) ? (locale.startsWith('zh') ? '取消勾选' : 'Uncheck') : (locale.startsWith('zh') ? '勾选用于批量生成或批量绑定' : 'Check for batch')"
+                              @click.stop="toggleVideoSbSelect(task.id)"
+                            >
+                              <svg v-if="isVideoSbSelected(task.id)" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                            </button>
+
+                            <div class="shot-rail-thumb">
+                              <video
+                                v-if="hasVid(task.storyboard)"
+                                :src="'/' + getVideoUrl(task.storyboard)"
+                                :poster="posterOf('/' + getVideoUrl(task.storyboard)) || undefined"
+                                preload="none"
+                                playsinline
+                                muted
+                                tabindex="-1"
+                              />
+                              <img
+                                v-else-if="getStoryboardSheetUrl(task.storyboard)"
+                                :src="thumbOf(assetImageSrc({ imageUrl: getStoryboardSheetUrl(task.storyboard) }))"
+                                class="shot-rail-fallback-img"
+                                loading="lazy"
+                                alt=""
+                              />
+                              <img
+                                v-else-if="getStoryboardScene(task.storyboard)?.image_url || getStoryboardScene(task.storyboard)?.imageUrl"
+                                :src="thumbOf(assetImageSrc(getStoryboardScene(task.storyboard)))"
+                                class="shot-rail-fallback-img"
+                                loading="lazy"
+                                alt=""
+                              />
+                              <div v-else class="shot-rail-empty">
+                                <Loader2 v-if="videoTaskState(task.storyboard) === 'pending' || isPendingStoryboardSheet(task.storyboard.id)" :size="12" class="animate-spin" />
+                                <Film v-else :size="12" :stroke-width="1.5" />
+                              </div>
+                              <span v-if="hasVid(task.storyboard)" class="shot-rail-play-badge" aria-hidden="true">
+                                <Play :size="7" />
+                              </span>
+                              <span v-else-if="getStoryboardSheetUrl(task.storyboard)" class="shot-rail-sb-badge">
+                                {{ locale.startsWith('zh') ? '故事板' : 'SB' }}
+                              </span>
+                            </div>
+
+                            <div class="shot-rail-body">
+                              <div class="shot-rail-body-top">
+                                <strong class="shot-rail-name">{{ locale.startsWith('zh') ? `分镜 ${String(task.index + 1).padStart(2, '0')}` : `#${String(task.index + 1).padStart(2, '0')}` }}</strong>
+                                <span class="shot-rail-dur-inline mono">{{ task.duration }}s</span>
+                                <span :class="['shot-rail-state', 'is-' + videoTaskState(task.storyboard)]">
+                                  {{ videoTaskStatusLabel(task.storyboard) }}
+                                </span>
+                              </div>
+                              <div class="shot-rail-body-bottom">
+                                <span class="shot-rail-snippet truncate" :title="task.title">{{ cleanShotSnippet(task.title) }}</span>
+                                <span
+                                  v-if="shotBoundAvatars(task.storyboard).length"
+                                  class="shot-rail-ref-avatars"
+                                  :title="shotBoundAvatars(task.storyboard).map(a => a.name).join(' · ')"
+                                >
+                                  <span
+                                    v-for="av in shotBoundAvatars(task.storyboard).slice(0, 3)"
+                                    :key="av.key"
+                                    :class="['shot-mini-avatar', 'is-' + av.kind]"
+                                  >
+                                    <img v-if="av.imageUrl" :src="thumbOf(assetImageSrc({ imageUrl: av.imageUrl }))" alt="" loading="lazy" />
+                                    <span v-else>{{ av.short }}</span>
+                                  </span>
+                                  <span v-if="shotBoundAvatars(task.storyboard).length > 3" class="shot-mini-avatar-more mono">
+                                    +{{ shotBoundAvatars(task.storyboard).length - 3 }}
+                                  </span>
+                                </span>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              class="shot-rail-gen-btn"
+                              :title="videoTaskActionLabel(task.storyboard)"
+                              :disabled="videoTaskState(task.storyboard) === 'pending'"
+                              @click.stop="genVid(task.storyboard)"
+                            >
+                              <Loader2 v-if="videoTaskState(task.storyboard) === 'pending'" :size="11" class="animate-spin" />
+                              <Play v-else :size="10" />
+                            </button>
+                          </div>
+                        </template>
+                      </div>
+                    </div>
+                  </template>
+
+                  <!-- Flat View Fallback -->
+                  <template v-else>
                   <div
                     v-for="task in videoTaskRows"
                     :key="task.id"
@@ -583,6 +762,7 @@
                       <Play v-else :size="10" />
                     </button>
                   </div>
+                  </template>
 
                   <div v-if="!videoTaskRows.length" class="shot-rail-empty-filter">
                     {{ locale.startsWith('zh') ? '当前筛选下暂无分镜' : 'No shots match this filter' }}
@@ -607,42 +787,32 @@
                       ~{{ batchDockEstimate.label }}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    class="btn shot-batch-sb-btn"
-                    :disabled="!sbs.length || storyboardBatchRunning"
-                    :title="locale.startsWith('zh') ? '先批量生成多格分镜故事板，成图后自动由视觉模型看图重写高密度视频提示词' : 'Generate multi-panel storyboard sheets and auto-rewrite video prompts via vision model'"
-                    @click="batchStoryboardSheets"
-                  >
-                    <Loader2 v-if="storyboardBatchRunning || pendingStoryboardIds.length || rewritingStoryboardIds.length" :size="12" class="animate-spin" />
-                    <Sparkles v-else :size="12" />
-                    <span>
-                      <template v-if="pendingStoryboardIds.length || rewritingStoryboardIds.length">
+                  <div v-if="videoChain.running" class="shot-chain-banner">
+                    <div class="shot-chain-banner-row">
+                      <Loader2 :size="12" class="animate-spin" />
+                      <span class="truncate">
                         {{ locale.startsWith('zh')
-                          ? `故事板处理中 (${pendingStoryboardIds.length}绘/${rewritingStoryboardIds.length}写词)`
-                          : `Boards (${pendingStoryboardIds.length} draw / ${rewritingStoryboardIds.length} VLM)` }}
-                      </template>
-                      <template v-else-if="selectedVideoSbIds.length">
-                        {{ locale.startsWith('zh') ? `批量故事板+精写词 (${selectedVideoSbIds.length} 镜)` : `Storyboards + VLM (${selectedVideoSbIds.length})` }}
-                      </template>
-                      <template v-else>
-                        {{ locale.startsWith('zh') ? `批量故事板+精写词 (${missingStoryboardCount || sbs.length})` : `Storyboards + VLM (${missingStoryboardCount || sbs.length})` }}
-                      </template>
-                    </span>
-                  </button>
+                          ? `${videoChain.mode === 'sequential' ? '顺序链式' : '并发'} ${videoChain.completed}/${videoChain.total}${videoChain.current_shot_number ? ` · #${String(videoChain.current_shot_number).padStart(2, '0')} ${videoChainPhaseLabel}` : ''}`
+                          : `${videoChain.mode === 'sequential' ? 'Chain' : 'Batch'} ${videoChain.completed}/${videoChain.total}` }}
+                      </span>
+                      <button type="button" class="btn btn-xs" @click="cancelVideoChainRun">
+                        {{ locale.startsWith('zh') ? '停止后续' : 'Stop' }}
+                      </button>
+                    </div>
+                  </div>
                   <div class="shot-batch-actions">
                     <button
                       type="button"
                       class="btn btn-primary shot-batch-main-btn"
-                      :disabled="!batchDockTargets.length"
+                      :disabled="!batchDockTargets.length || videoChain.running"
                       @click="batchVideos"
                     >
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
                       <span v-if="selectedVideoSbIds.length">
-                        {{ locale.startsWith('zh') ? `生成 (${batchDockTargets.length})` : `Gen (${batchDockTargets.length})` }}
+                        {{ locale.startsWith('zh') ? `链式生成 (${batchDockTargets.length})` : `Chain (${batchDockTargets.length})` }}
                       </span>
                       <span v-else>
-                        {{ locale.startsWith('zh') ? `批量生成 (${batchDockTargets.length})` : `Batch (${batchDockTargets.length})` }}
+                        {{ locale.startsWith('zh') ? `链式批量 (${batchDockTargets.length})` : `Chain (${batchDockTargets.length})` }}
                       </span>
                     </button>
                     <button
@@ -673,12 +843,50 @@
                 </footer>
               </aside>
 
-              <!-- Middle Column: Shot Description (Top) + Hero Video Prompt Editor (Main) -->
-              <div v-if="selectedSb" class="ws-editor-col">
+              <div
+                v-if="selectedSb"
+                :class="['ws-col-resizer', { 'is-dragging': activeResizer === 'col-left' }]"
+                :title="locale.startsWith('zh') ? '左右拖动调节分镜栏与中间编辑区宽度（双击重置）' : 'Drag to resize left/middle columns (double-click to reset)'"
+                @pointerdown="startColResize('left', $event)"
+                @dblclick="resetColWidth('left')"
+              />
+
+              <!-- Middle Column: Shot Description (Top) + Storyboard Blueprint (Mid) + Hero Video Prompt Editor (Bottom) -->
+              <div v-if="selectedSb" class="ws-editor-col" :style="editorColSplitStyle">
                 <!-- 1. Compact Side-by-Side Shot Description & Atmosphere -->
                 <section class="ws-card ws-desc-card">
-                  <header class="nle-inspector-tabs">
+                  <header class="nle-inspector-tabs ws-desc-header-row">
                     <span class="video-inspector-label">{{ t('episode.sb.descSection') }}</span>
+                    <div v-if="selectedShotSequenceInfo" class="ws-seq-context-bar">
+                      <span class="tag tag-accent mono" style="font-size:10px">
+                        {{ locale.startsWith('zh') ? `场次 ${String(selectedShotSequenceInfo.sequence_index).padStart(2, '0')} · ${selectedShotSequenceInfo.sub_zone}` : `SEQ ${String(selectedShotSequenceInfo.sequence_index).padStart(2, '0')} · ${selectedShotSequenceInfo.sub_zone}` }}
+                      </span>
+                      <span
+                        v-if="selectedShotSequenceInfo.crowd_state"
+                        class="tag"
+                        style="font-size:10px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+                        :title="selectedShotSequenceInfo.crowd_state"
+                      >
+                        👥 {{ selectedShotSequenceInfo.crowd_state }}
+                      </span>
+                      <span
+                        v-if="selectedVideoTaskNumber > 1"
+                        :class="['tag', selectedSb?.prev_tail_gate?.allowed ? '' : 'ws-gate-blocked-tag']"
+                        style="font-size:10px"
+                        :title="selectedSb?.prev_tail_gate?.allowed ? (locale.startsWith('zh') ? '同子区域连续：生视频自动承接上镜尾帧' : 'Chains previous shot tail frame') : formatGateReasonFull(selectedSb?.prev_tail_gate?.reason)"
+                      >
+                        {{ selectedSb?.prev_tail_gate?.allowed
+                          ? (locale.startsWith('zh') ? '🔗 承接上镜尾帧' : '🔗 Prev Tail')
+                          : `✂ ${formatGateReasonShort(selectedSb?.prev_tail_gate?.reason)}` }}
+                      </span>
+                      <button
+                        type="button"
+                        class="shot-inline-link"
+                        @click="blueprintPanelRef?.openCanvasModal?.()"
+                      >
+                        {{ locale.startsWith('zh') ? '编辑场次站位' : 'Edit Staging' }}
+                      </button>
+                    </div>
                   </header>
                   <div class="ws-desc-body ws-desc-side-by-side">
                     <label class="field ws-desc-field is-main">
@@ -692,82 +900,52 @@
                   </div>
                 </section>
 
-                <!-- 1.5 Compact Multi-Panel Storyboard Sheet Card -->
-                <section class="ws-card ws-storyboard-card">
-                  <header class="nle-inspector-tabs">
-                    <div class="nle-card-heading">
-                      <span class="video-inspector-label">{{ locale.startsWith('zh') ? '分镜故事板（多格视觉蓝图）' : 'Storyboard Sheet' }}</span>
-                      <span v-if="isRewritingStoryboard(selectedSb.id)" class="tag tag-accent">
-                        {{ locale.startsWith('zh') ? '视觉模型看图精写中…' : 'VLM rewriting…' }}
-                      </span>
-                      <span v-else-if="getStoryboardSheetUrl(selectedSb)" class="tag mono">
-                        {{ locale.startsWith('zh') ? '已就绪 · 图1 @故事板' : 'Ready · Ref #1 @Storyboard' }}
-                      </span>
-                    </div>
-                    <div class="ws-storyboard-actions">
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        :disabled="isPendingStoryboardSheet(selectedSb.id)"
-                        @click="genStoryboardSheet(selectedSb, true)"
-                      >
-                        <Loader2 v-if="isPendingStoryboardSheet(selectedSb.id)" :size="11" class="animate-spin" />
-                        <span>
-                          {{ getStoryboardSheetUrl(selectedSb)
-                            ? (locale.startsWith('zh') ? '重画故事板+更新词' : 'Redraw + Rewrite')
-                            : (locale.startsWith('zh') ? '生成故事板+精写词' : 'Draw Sheet + VLM') }}
-                        </span>
-                      </button>
-                      <button
-                        v-if="getStoryboardSheetUrl(selectedSb)"
-                        type="button"
-                        class="btn btn-sm"
-                        :disabled="isRewritingStoryboard(selectedSb.id) || videoPromptGeneratingIds.includes(selectedSb.id)"
-                        @click="rewritePromptFromStoryboard(selectedSb)"
-                      >
-                        <Loader2 v-if="isRewritingStoryboard(selectedSb.id) || videoPromptGeneratingIds.includes(selectedSb.id)" :size="11" class="animate-spin" />
-                        <Sparkles v-else :size="11" />
-                        <span>{{ locale.startsWith('zh') ? '看图重写视频词' : 'VLM Rewrite' }}</span>
-                      </button>
-                    </div>
-                  </header>
-                  <div class="ws-storyboard-body">
-                    <div
-                      class="ws-storyboard-thumb-wrap"
-                      @click="getStoryboardSheetUrl(selectedSb) ? openImageViewer(assetImageSrc({ imageUrl: getStoryboardSheetUrl(selectedSb) }), locale.startsWith('zh') ? `分镜 #${selectedVideoTaskNumber} 故事板` : `Shot #${selectedVideoTaskNumber} Storyboard Sheet`) : genStoryboardSheet(selectedSb, true)"
-                    >
-                      <img
-                        v-if="getStoryboardSheetUrl(selectedSb)"
-                        :src="thumbOf(assetImageSrc({ imageUrl: getStoryboardSheetUrl(selectedSb) }))"
-                        :alt="locale.startsWith('zh') ? '分镜故事板' : 'Storyboard Sheet'"
-                        loading="lazy"
-                        @error="thumbFallback($event, assetImageSrc({ imageUrl: getStoryboardSheetUrl(selectedSb) }))"
-                      />
-                      <div v-else class="ws-storyboard-thumb-empty">
-                        <Loader2 v-if="isPendingStoryboardSheet(selectedSb.id)" :size="18" class="animate-spin" />
-                        <Sparkles v-else :size="16" />
-                        <span>
-                          {{ isPendingStoryboardSheet(selectedSb.id)
-                            ? (locale.startsWith('zh') ? '正在绘制多格故事板…' : 'Drawing storyboard…')
-                            : (locale.startsWith('zh') ? '点击先画本镜故事板' : 'Click to draw sheet') }}
-                        </span>
-                      </div>
-                      <span v-if="getStoryboardSheetUrl(selectedSb)" class="ws-storyboard-badge-pill">
-                        {{ locale.startsWith('zh') ? '点击放大' : 'Zoom' }}
-                      </span>
-                    </div>
-                    <label class="field ws-desc-field is-main">
-                      <span class="field-label">{{ locale.startsWith('zh') ? '故事板绘画提示词 (image_prompt)' : 'Storyboard Sheet Prompt (image_prompt)' }}</span>
-                      <textarea
-                        :value="selectedSb.image_prompt || selectedSb.imagePrompt || ''"
-                        class="textarea ws-desc-textarea"
-                        rows="3"
-                        :placeholder="locale.startsWith('zh') ? '描述这几秒的 2~4 格连续镜头画面（景别、人物走位、表情、光影，无文字气泡）；留空将自动从分镜描述合成' : 'Describe 2-4 sequential panels (framing, blocking, expression, lighting, no speech bubbles); auto-synthesized if empty'"
-                        @blur="updateField(selectedSb, 'image_prompt', $event.target.value)"
-                      />
-                    </label>
-                  </div>
-                </section>
+                <div
+                  :class="['ws-row-resizer', { 'is-dragging': activeResizer === 'row-desc' }]"
+                  :title="locale.startsWith('zh') ? '上下拖动调节「分镜描述」高度（双击重置）' : 'Drag to resize Shot Description height (double-click to reset)'"
+                  @pointerdown="startRowResize('desc', $event)"
+                  @dblclick="resetRowHeight('desc')"
+                />
+
+                <!-- 1.5 On-Demand Storyboard & Blocking Tuning Panel (默认不生成，专供用户按需修改调优，参考上镜尾帧 + 多参) -->
+                <StoryboardBlueprintPanel
+                  ref="blueprintPanelRef"
+                  :storyboard="selectedSb"
+                  :shot-number="selectedVideoTaskNumber"
+                  :sheet-url="getStoryboardSheetUrl(selectedSb)"
+                  :blocking-url="getBlockingImageUrl(selectedSb)"
+                  :prev-tail-url="getPrevTailFrameUrl(selectedSb)"
+                  :has-prev-video="hasPrevShotVideo(selectedSb)"
+                  :multi-ref-summary="getStoryboardMultiRefSummary(selectedSb)"
+                  :is-complex="Boolean(selectedSb.is_complex_blocking)"
+                  :is-pending-sheet="isPendingStoryboardSheet(selectedSb.id)"
+                  :is-pending-blocking="isPendingBlockingSheet(selectedSb.id)"
+                  :is-rewriting="isRewritingStoryboard(selectedSb.id)"
+                  :is-generating-video-prompt="videoPromptGeneratingIds.includes(selectedSb.id)"
+                  :is-synthesizing-prompt="synthesizingStoryboardIds.includes(selectedSb.id)"
+                  :is-deriving-staging="derivingStagingIds.includes(selectedSb.id)"
+                  :bound-characters="getStoryboardCharacters(selectedSb)"
+                  :bound-props="getStoryboardProps(selectedSb)"
+                  :scene-location="getSceneName(selectedSb)"
+                  :thumb-url="(rel) => thumbOf(assetImageSrc({ imageUrl: rel }))"
+                  @update-field="(field, val) => updateField(selectedSb, field, val)"
+                  @draw-sheet="(autoRewrite, includePrevTail) => genStoryboardSheet(selectedSb, autoRewrite, includePrevTail)"
+                  @synthesize-prompt="synthesizeDirectorPrompt(selectedSb)"
+                  @rewrite-prompt="rewritePromptFromStoryboard(selectedSb)"
+                  @derive-staging="deriveShotStagingPlan(selectedSb)"
+                  @draw-blocking="(autoChain, includePrevTail) => genBlockingSheet(selectedSb, autoChain, undefined, includePrevTail)"
+                  @save-staging-plan="(plan, autoDraw) => saveShotStagingPlan(selectedSb, plan, autoDraw)"
+                  @sync-sequence-staging="(plan) => syncShotSequenceStaging(selectedSb, plan)"
+                  @zoom-image="(rel, title) => openImageViewer(assetImageSrc({ imageUrl: rel }), title)"
+                  @thumb-error="(ev, rel) => thumbFallback(ev, assetImageSrc({ imageUrl: rel }))"
+                />
+
+                <div
+                  :class="['ws-row-resizer', { 'is-dragging': activeResizer === 'row-storyboard' }]"
+                  :title="locale.startsWith('zh') ? '上下拖动调节「分镜/站位骨架故事板」高度（双击重置）' : 'Drag to resize Storyboard Blueprint height (double-click to reset)'"
+                  @pointerdown="startRowResize('storyboard', $event)"
+                  @dblclick="resetRowHeight('storyboard')"
+                />
 
                 <!-- 2. Hero Video Prompt Editor + Integrated Bottom Reference Filmstrip Dock -->
                 <section class="ws-card ws-prompt-card">
@@ -775,18 +953,35 @@
                     <div class="nle-card-heading">
                       <span class="video-inspector-label video-inspector-label-hero">{{ t('episode.sb.videoPromptSection') }}</span>
                       <span class="voice-reference-pill" :title="t('characterVoice.referenceHint')">
-                        {{ locale.startsWith('zh') ? '@ 形象 · # 音色' : '@ Asset · # Voice' }}
+                        {{ locale.startsWith('zh') ? '@ 形象/尾帧 · # 音色' : '@ Asset/Tail · # Voice' }}
                       </span>
+                      <label class="chain-tail-toggle" :title="locale.startsWith('zh') ? '默认开启：生成当前镜视频前自动提取上一镜结尾帧，衔接写入本镜视频提示词上下文并绑定 @上一镜尾帧' : 'Auto-link previous shot ending frame into video prompt context & @PrevTail'">
+                        <input v-model="chainPrevTailEnabled" type="checkbox" />
+                        <span>{{ locale.startsWith('zh') ? '衔接前镜尾帧' : 'Chain Prev Tail' }}</span>
+                      </label>
                     </div>
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      :disabled="videoPromptGeneratingIds.includes(selectedSb?.id) || videoPromptBatch.running"
-                      @click="genVideoPrompt(selectedSb)"
-                    >
-                      <Loader2 v-if="videoPromptGeneratingIds.includes(selectedSb?.id)" :size="11" class="animate-spin" />
-                      {{ (selectedSb.video_prompt || selectedSb.videoPrompt) ? t('episode.sb.regenPrompt') : t('episode.sb.aiGenerate') }}
-                    </button>
+                    <div class="ws-storyboard-actions">
+                      <button
+                        v-if="hasPrevShotVideo(selectedSb)"
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="syncingPrevTailIds.includes(selectedSb?.id)"
+                        :title="locale.startsWith('zh') ? '立即提取上一镜视频结尾帧，将落幅姿态与光影衔接写入当前提示词上下文' : 'Sync previous shot ending frame continuity into prompt'"
+                        @click="syncPrevTailForShot(selectedSb)"
+                      >
+                        <Loader2 v-if="syncingPrevTailIds.includes(selectedSb?.id)" :size="11" class="animate-spin" />
+                        <span>{{ locale.startsWith('zh') ? '衔接上镜尾帧' : 'Sync Prev Tail' }}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="videoPromptGeneratingIds.includes(selectedSb?.id) || videoPromptBatch.running"
+                        @click="genVideoPrompt(selectedSb)"
+                      >
+                        <Loader2 v-if="videoPromptGeneratingIds.includes(selectedSb?.id)" :size="11" class="animate-spin" />
+                        {{ (selectedSb.video_prompt || selectedSb.videoPrompt) ? t('episode.sb.regenPrompt') : t('episode.sb.aiGenerate') }}
+                      </button>
+                    </div>
                   </header>
 
                   <div
@@ -885,7 +1080,7 @@
                           </span>
 
                           <button
-                            v-if="slot.kind !== 'storyboard'"
+                            v-if="!['storyboard', 'blocking', 'prev_tail'].includes(slot.kind)"
                             type="button"
                             class="prompt-ref-del-btn"
                             :title="t('episode.ref.clickRemove')"
@@ -998,6 +1193,14 @@
                   </div>
                 </section>
               </div>
+
+              <div
+                v-if="selectedSb"
+                :class="['ws-col-resizer', { 'is-dragging': activeResizer === 'col-right' }]"
+                :title="locale.startsWith('zh') ? '左右拖动调节中间编辑区与右侧视频预览宽度（双击重置）' : 'Drag to resize middle/right columns (double-click to reset)'"
+                @pointerdown="startColResize('right', $event)"
+                @dblclick="resetColWidth('right')"
+              />
 
               <!-- Right Column: Compact Unified Player+Generate (Top) + Reference Assets (Bottom, zero dead space) -->
               <div v-if="selectedSb" class="ws-output-col" :class="{ 'is-portrait': monitorAspectRatio < 1 }">
@@ -1319,7 +1522,9 @@
         :batch-video-estimate="batchVideoEstimate"
         :effective-video-model-label="effectiveVideoModelLabel"
         :episode-resolution-label="episodeResolutionLabel"
+        :video-render-mode="videoRenderMode"
         :format-history-time="formatHistoryTime"
+        @update:video-render-mode="videoRenderMode = $event"
         @close-image="closeImageViewer"
         @close-shot-preview="previewShot = null"
         @close-merge-preview="activeMerge = null"
@@ -1523,6 +1728,7 @@ import EpisodeAssetDetailModal from '~/components/episode/EpisodeAssetDetailModa
 import EpisodeDialogs from '~/components/episode/EpisodeDialogs.vue'
 import EpisodeRefPickerModal from '~/components/episode/EpisodeRefPickerModal.vue'
 import ShotTakesPanel from '~/components/episode/ShotTakesPanel.vue'
+import StoryboardBlueprintPanel from '~/components/episode/StoryboardBlueprintPanel.vue'
 
 definePageMeta({ layout: 'studio' })
 
@@ -2378,6 +2584,124 @@ function toggleVideoFilter(state) {
   videoListFilter.value = videoListFilter.value === state ? '' : state
 }
 
+// ===== 场次（Sequence / 子区域）分组展示与尾帧门控文案 =====
+const shotGroupBySequence = ref(true)
+const collapsedSequenceKeys = ref(new Set())
+const blueprintPanelRef = ref(null)
+
+function toggleSequenceCollapse(seqKey) {
+  const next = new Set(collapsedSequenceKeys.value)
+  if (next.has(seqKey)) next.delete(seqKey)
+  else next.add(seqKey)
+  collapsedSequenceKeys.value = next
+}
+
+function formatGateReasonShort(reason) {
+  const r = String(reason || '')
+  const zh = locale.value.startsWith('zh')
+  if (r.startsWith('cross_scene')) return zh ? '跨场景切镜' : 'Cross-scene'
+  if (r.startsWith('sub_zone')) return zh ? '跨子区域切镜' : 'Sub-zone cut'
+  if (r === 'no_character_overlap') return zh ? '换主体切镜' : 'New subject'
+  if (r.startsWith('reverse_camera_axis_flip')) return zh ? '180°反打切镜' : '180° reverse'
+  return zh ? '独立起镜' : 'Fresh cut'
+}
+
+function formatGateReasonFull(reason) {
+  const r = String(reason || '')
+  const zh = locale.value.startsWith('zh')
+  if (r.startsWith('cross_scene')) return zh ? '跨场景切镜：已自动阻断上一镜尾帧，防止旧场景画面污染' : 'Cross-scene cut: prev tail frame blocked'
+  if (r.startsWith('sub_zone')) return zh ? '跨物理子区域切镜（如讲台→座位区）：已自动阻断上一镜尾帧，防止人物瞬移' : 'Sub-zone change: prev tail frame blocked to prevent teleporting'
+  if (r === 'no_character_overlap') return zh ? '前后两镜出场角色无交集：已自动阻断上一镜尾帧，防止旧人物串入' : 'No character overlap: prev tail frame blocked'
+  if (r.startsWith('reverse_camera_axis_flip')) return zh ? '180° 正反打翻转背景：已自动阻断上一镜尾帧，防止背景反向穿帮' : '180° reverse axis flip: prev tail frame blocked'
+  return zh ? '当前镜头独立起幅，不传上一镜尾帧' : 'Opens cleanly without prev tail frame'
+}
+
+function getShotSequenceInfo(sb, fallbackIdx = 0) {
+  if (!sb) return null
+  if (sb.sequence_info) return sb.sequence_info
+  let parsed = null
+  try {
+    const raw = sb.staging_json || sb.stagingJson
+    if (raw) parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+  } catch {}
+  const sceneName = getSceneName(sb)
+  const subZone = String(parsed?.sub_zone || sb.location || sceneName || (locale.value.startsWith('zh') ? '未绑定场景' : 'Unbound')).trim()
+  return {
+    sequence_index: fallbackIdx + 1,
+    sequence_key: parsed?.sequence_id || `fallback_${sb.scene_id || sb.sceneId || 0}_${subZone}`,
+    sequence_id: parsed?.sequence_id || null,
+    sub_zone: subZone,
+    scene_location: sceneName,
+    crowd_state: parsed?.crowd_state || null,
+    camera_axis: parsed?.camera_axis || null,
+    background_behind_subject: parsed?.background_behind_subject || null,
+    has_explicit_staging: Boolean(parsed),
+  }
+}
+
+const videoSequenceGroups = computed(() => {
+  const groups = []
+  let current = null
+  for (const task of videoTaskRows.value) {
+    const seq = getShotSequenceInfo(task.storyboard, groups.length)
+    const key = seq.sequence_key
+    if (!current || current.key !== key) {
+      current = {
+        key,
+        sequenceIndex: seq.sequence_index || (groups.length + 1),
+        hueIdx: ((seq.sequence_index || (groups.length + 1)) - 1) % 4,
+        subZone: seq.sub_zone,
+        crowdState: seq.crowd_state || '',
+        hasExplicitStaging: Boolean(seq.has_explicit_staging),
+        tasks: [],
+        totalDuration: 0,
+        doneCount: 0,
+        allSelected: false,
+        someSelected: false,
+      }
+      groups.push(current)
+    }
+    if (!current.crowdState && seq.crowd_state) current.crowdState = seq.crowd_state
+    current.tasks.push(task)
+    current.totalDuration += Number(task.duration || 0)
+    if (task.state === 'done') current.doneCount++
+  }
+  for (const g of groups) {
+    const selectedCount = g.tasks.filter(t => selectedVideoSbIds.value.includes(t.id)).length
+    g.allSelected = g.tasks.length > 0 && selectedCount === g.tasks.length
+    g.someSelected = selectedCount > 0
+  }
+  return groups
+})
+
+const selectedShotSequenceInfo = computed(() => {
+  if (!selectedSb.value) return null
+  return getShotSequenceInfo(selectedSb.value, 0)
+})
+
+function isGroupContainingSelected(group) {
+  return Boolean(selectedSb.value && group.tasks.some(t => t.storyboard.id === selectedSb.value.id))
+}
+
+function toggleSelectSequence(group) {
+  const ids = group.tasks.map(t => t.id)
+  if (group.allSelected) {
+    selectedVideoSbIds.value = selectedVideoSbIds.value.filter(id => !ids.includes(id))
+  } else {
+    const set = new Set(selectedVideoSbIds.value)
+    for (const id of ids) set.add(id)
+    selectedVideoSbIds.value = [...set]
+  }
+}
+
+async function openSequenceStaging(group) {
+  if (!group?.tasks?.length) return
+  const target = group.tasks.find(t => t.storyboard.id === selectedSb.value?.id)?.storyboard || group.tasks[0].storyboard
+  selectedSb.value = target
+  await nextTick()
+  blueprintPanelRef.value?.openCanvasModal?.()
+}
+
 // ===== 批量视频：常驻直接勾选 + 生成前确认（视频生成成本高，避免误触全量触发） =====
 const videoSelectMode = ref(false)
 const selectedVideoSbIds = ref([])
@@ -2508,7 +2832,7 @@ const RESOLUTION_DISPLAY = {
 const resolutionProvider = computed(() => {
   const provider = selectedVideoConfig.value?.provider || 'volcengine'
   const activeModel = (effectiveVideoModelLabel.value || '').toLowerCase()
-  if (provider === 'aliyun' || activeModel.startsWith('wan3.0-video')) return 'aliyun'
+  if (provider === 'aliyun' || /^(?:wan3\.0-video|happywan)/i.test(activeModel)) return 'aliyun'
   if ((provider === 'volcengine' || provider === 'openai') && /^(?:doubao-)?seedance-(?:2-5|2-0-\d{6})/.test(activeModel)) return 'volcengine-25'
   if (provider === 'minimax' && /^minimax-h3-(max|highspeed|lite)/i.test(activeModel)) return 'minimax-max'
   return RESOLUTION_TIERS[provider] ? provider : 'volcengine'
@@ -2597,7 +2921,7 @@ const selectedVideoConfig = computed(() => {
     .sort((a, b) => (b.priority || 0) - (a.priority || 0))[0]
 })
 const isWan3Video = computed(() => selectedVideoConfig.value?.provider === 'aliyun'
-  || bareModelName(videoModel.value).startsWith('wan3.0-video'))
+  || /^(?:wan3\.0-video|happywan)/i.test(bareModelName(videoModel.value)))
 
 // 参考图上限（Wan 3.0 官方 10 张，其他模型 9 张），绑定素材收集与 @名字 映射统一读取
 const refImageLimit = computed(() => isWan3Video.value ? 10 : 9)
@@ -2675,22 +2999,114 @@ function batchVideos() {
 async function retryFailedVideos() {
   await Promise.allSettled(sbs.value.filter(sb => canRecoverVideo(sb.id)).map(recoverVideo))
 }
-function confirmBatchVideos() {
+const videoRenderMode = ref('sequential')
+const chainPrevTailEnabled = ref(true)
+const includeBlockingForComplex = ref(true)
+const videoChain = ref({
+  running: false,
+  mode: 'sequential',
+  total: 0,
+  completed: 0,
+  failed: 0,
+  current_shot_number: null,
+  current_phase: 'idle',
+})
+const videoChainPhaseLabel = computed(() => {
+  const p = videoChain.value.current_phase
+  if (p === 'extracting_tail') return '提取上镜尾帧'
+  if (p === 'enriching_prompt') return '衔接下镜提示词'
+  if (p === 'generating_video') return '生成视频中'
+  return '处理中'
+})
+async function pollVideoChainStatus(attempts = 360) {
+  if (!epId.value) return
+  for (let i = 0; i < attempts; i++) {
+    await sleep(3000)
+    try {
+      const st = await episodeAPI.videoChainStatus(epId.value)
+      if (!st) break
+      const wasCompleted = videoChain.value.completed
+      videoChain.value = {
+        running: st.status === 'running',
+        mode: st.mode || 'sequential',
+        total: st.total || 0,
+        completed: st.completed || 0,
+        failed: st.failed || 0,
+        current_shot_number: st.current_shot_number || null,
+        current_phase: st.current_phase || 'idle',
+      }
+      if ((st.completed || 0) !== wasCompleted || st.current_phase === 'generating_video') {
+        await refresh()
+      }
+      if (st.status !== 'running') {
+        await refresh()
+        if (st.status === 'done') {
+          toast.success(locale.value.startsWith('zh')
+            ? `批量视频已完成（成功 ${st.completed} 镜${st.failed ? `，失败 ${st.failed} 镜` : ''}）`
+            : `Video chain finished (${st.completed} done${st.failed ? `, ${st.failed} failed` : ''})`)
+        } else if (st.status === 'cancelled') {
+          toast.info(locale.value.startsWith('zh') ? '已停止后续链式排队镜头' : 'Remaining chained shots cancelled')
+        }
+        return
+      }
+    } catch {}
+  }
+  videoChain.value.running = false
+}
+async function cancelVideoChainRun() {
+  if (!epId.value) return
+  try {
+    await episodeAPI.cancelVideoChain(epId.value)
+    toast.info(locale.value.startsWith('zh') ? '已请求停止后续镜头，当前运行中的镜头不受影响' : 'Stopping subsequent shots in chain')
+  } catch (e) {
+    toastError(e)
+  }
+}
+async function confirmBatchVideos() {
   const targets = [...batchVideoConfirm.value.targets]
   batchVideoConfirm.value = { open: false, targets: [] }
-  if (!targets.length) return
+  if (!targets.length || !epId.value) return
   const ids = targets.map(s => s.id)
-  targets.forEach(sb => genVid(sb, { silent: true }))
-  toast.success(t('episode.vid.batchStarted', { n: ids.length }))
-  watchAsyncResult(() => ids.every(id => {
-    const target = sbs.value.find(s => s.id === id)
-    const done = !!getVideoUrl(target)
-    if (done) pendingVideoIds.value = pendingVideoIds.value.filter(item => item !== id)
-    return done
-  }), 80, 4000, () => {
-    // 轮询 320s 仍未全部完成：清掉本批所有 pending（#136）
-    pendingVideoIds.value = pendingVideoIds.value.filter(item => !ids.includes(item))
-  })
+  const mode = videoRenderMode.value === 'concurrent' ? 'concurrent' : 'sequential'
+  try {
+    const res = await episodeAPI.generateVideos(epId.value, {
+      mode,
+      chain_prev_tail: mode === 'sequential' ? chainPrevTailEnabled.value : false,
+      storyboard_ids: ids,
+      model: bareModelName(videoModel.value) || undefined,
+      config_id: ownerConfigId(videoModelOptions.value, videoModel.value),
+      force_new: selectedVideoSbIds.value.length > 0,
+    })
+    if (res?.started || res?.already_running) {
+      videoChain.value = {
+        running: true,
+        mode: res.mode || mode,
+        total: res.total || ids.length,
+        completed: res.completed || 0,
+        failed: res.failed || 0,
+        current_shot_number: res.current_shot_number || null,
+        current_phase: res.current_phase || 'idle',
+      }
+      toast.success(locale.value.startsWith('zh')
+        ? (mode === 'sequential'
+          ? `已启动顺序链式视频生成（共 ${ids.length} 镜，将自动提取前镜结尾帧衔接下一镜）`
+          : `已启动并发批量视频生成（共 ${ids.length} 镜）`)
+        : t('episode.vid.batchStarted', { n: ids.length }))
+      void pollVideoChainStatus()
+      watchAsyncResult(() => !videoChain.value.running || ids.every(id => {
+        const target = sbs.value.find(s => s.id === id)
+        const done = !!getVideoUrl(target)
+        if (done) pendingVideoIds.value = pendingVideoIds.value.filter(item => item !== id)
+        return done
+      }), 80, 4000, () => {
+        pendingVideoIds.value = pendingVideoIds.value.filter(item => !ids.includes(item))
+      })
+    } else {
+      toast.info(t('episode.vid.noneToGenerate'))
+    }
+  } catch (e) {
+    toastError(e, { fallback: 'episode.vid.genFailed' })
+  }
   selectedVideoSbIds.value = []
   if (videoSelectMode.value) videoSelectMode.value = false
 }
@@ -3146,6 +3562,23 @@ async function refresh() {
       }
       try { scenes.value = await episodeAPI.scenes(ep.id) } catch { scenes.value = [] }
       try { propItems.value = await episodeAPI.props(ep.id) } catch { propItems.value = [] }
+      if (assetDetail.value.open && assetDetail.value.item?.id) {
+        const list = assetDetail.value.type === 'character'
+          ? chars.value
+          : assetDetail.value.type === 'scene'
+            ? scenes.value
+            : propItems.value
+        const freshItem = list.find(i => i.id === assetDetail.value.item.id)
+        if (freshItem) {
+          Object.assign(assetDetail.value.item, freshItem)
+          if (!assetPromptDirty.value) {
+            const card = getActiveDetailStylingCard()
+            assetPromptDraft.value = card
+              ? (card.final_prompt || card.finalPrompt || '')
+              : (freshItem.final_prompt || freshItem.finalPrompt || '')
+          }
+        }
+      }
       sbs.value = await episodeAPI.storyboards(ep.id)
       selectedVideoSbIds.value = selectedVideoSbIds.value.filter(id => sbs.value.some(sb => sb.id === id))
       if (sbs.value.length) {
@@ -3254,23 +3687,205 @@ async function syncExtractStatus() {
       pollVideoPromptBatch()
     }
   } catch {}
+  try {
+    const vc = await episodeAPI.videoChainStatus(epId.value)
+    if (vc?.status === 'running' && !videoChain.value.running) {
+      videoChain.value = {
+        running: true,
+        mode: vc.mode || 'sequential',
+        total: vc.total || 0,
+        completed: vc.completed || 0,
+        failed: vc.failed || 0,
+        current_shot_number: vc.current_shot_number || null,
+        current_phase: vc.current_phase || 'idle',
+      }
+      void pollVideoChainStatus()
+    }
+  } catch {}
 }
 
-// ─── 分镜故事板（Storyboard Sheet）+ VLM 视觉重写提示词状态与操作 ──────────
+// ─── 分镜故事板（图1 叙事多格台本 + 图2 站位骨架故事板）+ VLM 视觉重写提示词状态与操作 ──────────
 const pendingStoryboardIds = ref([])
+const pendingBlockingIds = ref([])
+const synthesizingStoryboardIds = ref([])
+const derivingStagingIds = ref([])
+const syncingPrevTailIds = ref([])
 const rewritingStoryboardIds = ref([])
 const storyboardBatchRunning = ref(false)
 
 function getStoryboardSheetUrl(sb) {
   return String(sb?.composed_image || sb?.composedImage || '').trim()
 }
+function getBlockingImageUrl(sb) {
+  return String(sb?.blocking_image || sb?.blockingImage || '').trim()
+}
+function getPrevTailFrameUrl(sb) {
+  if (!sb || !chainPrevTailEnabled.value) return ''
+  if (sb?.prev_tail_gate && sb.prev_tail_gate.allowed === false) return ''
+  const direct = String(sb?.prev_tail_frame_image || sb?.prevTailFrameImage || '').trim()
+  if (direct) return direct
+  const idx = sbs.value.findIndex(item => item.id === sb.id)
+  if (idx <= 0) return ''
+  const prev = sbs.value[idx - 1]
+  return String(prev?.last_frame_image || prev?.lastFrameImage || '').trim()
+}
+function hasPrevShotVideo(sb) {
+  if (!sb) return false
+  if (sb?.prev_tail_gate && sb.prev_tail_gate.allowed === false) return false
+  const idx = sbs.value.findIndex(item => item.id === sb.id)
+  if (idx <= 0) return false
+  const prev = sbs.value[idx - 1]
+  return Boolean(getVideoUrl(prev) || prev?.last_frame_image || prev?.lastFrameImage)
+}
 function isPendingStoryboardSheet(sbId) {
   return pendingStoryboardIds.value.includes(sbId)
+}
+function isPendingBlockingSheet(sbId) {
+  return pendingBlockingIds.value.includes(sbId)
 }
 function isRewritingStoryboard(sbId) {
   return rewritingStoryboardIds.value.includes(sbId)
 }
 const missingStoryboardCount = computed(() => sbs.value.filter(sb => !getStoryboardSheetUrl(sb)).length)
+
+async function synthesizeDirectorPrompt(sb) {
+  if (!sb || synthesizingStoryboardIds.value.includes(sb.id)) return
+  synthesizingStoryboardIds.value.push(sb.id)
+  try {
+    await storyboardAPI.generateStoryboardPrompt(sb.id, {
+      model: chatModelOverride() || undefined,
+      config_id: chatConfigId() || undefined,
+    })
+    await refresh()
+    toast.success(locale.value.startsWith('zh') ? '已升级为图1 电影多格分镜台本提示词' : 'Upgraded to director storyboard prompt')
+  } catch (e) {
+    toastError(e)
+  } finally {
+    synthesizingStoryboardIds.value = synthesizingStoryboardIds.value.filter(id => id !== sb.id)
+  }
+}
+
+async function deriveShotStagingPlan(sb) {
+  if (!sb || derivingStagingIds.value.includes(sb.id)) return
+  derivingStagingIds.value.push(sb.id)
+  try {
+    await storyboardAPI.deriveStagingPlan(sb.id, {
+      model: chatModelOverride() || undefined,
+      config_id: chatConfigId() || undefined,
+      use_ai: true,
+    })
+    await refresh()
+    toast.success(locale.value.startsWith('zh') ? '已推演《场景与走位设计》站位骨架与机位方案' : 'Staging & camera blueprint derived')
+  } catch (e) {
+    toastError(e)
+  } finally {
+    derivingStagingIds.value = derivingStagingIds.value.filter(id => id !== sb.id)
+  }
+}
+
+async function saveShotStagingPlan(sb, plan, autoDraw = false) {
+  if (!sb) return
+  try {
+    await storyboardAPI.update(sb.id, { staging_json: JSON.stringify(plan) })
+    await refresh()
+    if (autoDraw) {
+      await genBlockingSheet(sb, false, plan)
+    } else {
+      toast.success(locale.value.startsWith('zh') ? '已保存站位与机位骨架' : 'Staging blueprint saved')
+    }
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+async function syncShotSequenceStaging(sb, plan) {
+  if (!sb) return
+  try {
+    const res = await storyboardAPI.syncSequenceStaging(sb.id, { staging_plan: plan })
+    await refresh()
+    const count = res?.synced_count || 1
+    toast.success(locale.value.startsWith('zh')
+      ? `已将站位与场内环境同步到同场次 ${count} 个分镜`
+      : `Synced staging & scene state across ${count} sequence shots`)
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+function getStoryboardMultiRefSummary(sb) {
+  if (!sb) return null
+  const items = []
+  const prevTail = getPrevTailFrameUrl(sb)
+  if (prevTail) items.push(locale.value.startsWith('zh') ? '上一镜尾帧' : 'Prev Tail')
+  else if (hasPrevShotVideo(sb)) items.push(locale.value.startsWith('zh') ? '上一镜尾帧(待提取)' : 'Prev Tail (auto)')
+  const sc = getStoryboardScene(sb)
+  if (sc?.image_url || sc?.imageUrl) items.push(locale.value.startsWith('zh') ? `场景:${sc.location}` : `Scene:${sc.location}`)
+  for (const ch of getStoryboardCharacters(sb)) {
+    if (resolveCharacterForStoryboard(sb, ch).imageUrl) items.push(locale.value.startsWith('zh') ? `角色:${ch.name}` : `Char:${ch.name}`)
+  }
+  for (const pr of getStoryboardProps(sb)) {
+    if (pr?.image_url || pr?.imageUrl) items.push(locale.value.startsWith('zh') ? `道具:${pr.name}` : `Prop:${pr.name}`)
+  }
+  if (getBlockingImageUrl(sb)) items.push(locale.value.startsWith('zh') ? '站位骨架图' : 'Blocking')
+  if (!items.length) return null
+  return {
+    count: Math.min(8, items.length),
+    tooltip: locale.value.startsWith('zh') ? `本次生图将参考多参：${items.join(' + ')}` : `Multi-refs: ${items.join(' + ')}`,
+  }
+}
+
+async function genBlockingSheet(sb, autoChainStoryboard = false, planOverride = undefined, includePrevTail = true) {
+  if (!sb || isPendingBlockingSheet(sb.id)) return false
+  pendingBlockingIds.value.push(sb.id)
+  try {
+    const res = await storyboardAPI.generateBlockingImage(sb.id, {
+      model: bareModelName(imageModel.value) || undefined,
+      config_id: ownerConfigId(imageModelOptions.value, imageModel.value),
+      staging_plan: planOverride || undefined,
+      include_prev_tail: includePrevTail,
+      auto_generate_storyboard: autoChainStoryboard,
+      auto_rewrite_prompt: false,
+    })
+    toast.success(locale.value.startsWith('zh')
+      ? (autoChainStoryboard ? '已提交《场景与走位设计》站位骨架图，落盘后将自动接力绘制图1 分镜故事板与视频词' : '已提交《场景与走位设计》站位骨架图')
+      : 'Blocking blueprint submitted')
+    const ok = await waitForStoryboardSheetTask(res.task_id, sb.id)
+    pendingBlockingIds.value = pendingBlockingIds.value.filter(id => id !== sb.id)
+    await refresh()
+    if (ok && autoChainStoryboard) {
+      toast.success(locale.value.startsWith('zh') ? '站位骨架图已就绪，正在自动联动绘制叙事分镜故事板…' : 'Blocking ready; chaining storyboard sheet…')
+      await pollStoryboardRewriteStatus([sb.id], 60)
+      await refresh()
+    } else if (ok) {
+      toast.success(locale.value.startsWith('zh') ? '《场景与走位设计》站位骨架图已生成' : 'Blocking blueprint generated')
+    }
+    return ok
+  } catch (e) {
+    pendingBlockingIds.value = pendingBlockingIds.value.filter(id => id !== sb.id)
+    toastError(e)
+    return false
+  }
+}
+
+async function syncPrevTailForShot(sb, silent = false) {
+  if (!sb || syncingPrevTailIds.value.includes(sb.id)) return null
+  syncingPrevTailIds.value.push(sb.id)
+  try {
+    const res = await storyboardAPI.syncPrevTail(sb.id, { use_vision: true })
+    await refresh()
+    if (!silent) {
+      toast.success(res?.prev_tail_frame_url
+        ? (locale.value.startsWith('zh') ? '已提取上一镜结尾帧并衔接写入当前视频提示词上下文' : 'Previous shot ending frame synced into video prompt')
+        : (locale.value.startsWith('zh') ? '上一镜暂无已生成的视频结尾帧' : 'No previous shot video ending frame found'))
+    }
+    return res
+  } catch (e) {
+    if (!silent) toastError(e)
+    return null
+  } finally {
+    syncingPrevTailIds.value = syncingPrevTailIds.value.filter(id => id !== sb.id)
+  }
+}
 
 async function pollStoryboardRewriteStatus(targetSbIds = [], attempts = 60) {
   if (!epId.value) return
@@ -3312,22 +3927,25 @@ async function waitForStoryboardSheetTask(taskId, sbId, attempts = 90) {
   return false
 }
 
-async function genStoryboardSheet(sb, autoRewrite = true) {
+async function genStoryboardSheet(sb, autoRewrite = false, includePrevTail = true) {
   if (!sb || isPendingStoryboardSheet(sb.id)) return false
   pendingStoryboardIds.value.push(sb.id)
   try {
     const res = await storyboardAPI.generateStoryboardImage(sb.id, {
       model: bareModelName(imageModel.value) || undefined,
       config_id: ownerConfigId(imageModelOptions.value, imageModel.value),
+      include_prev_tail: includePrevTail,
       auto_rewrite_prompt: autoRewrite,
     })
     toast.success(locale.value.startsWith('zh')
-      ? (autoRewrite ? '已提交分镜故事板，成图后将自动看图精写视频提示词' : '已提交分镜故事板生成')
-      : (autoRewrite ? 'Storyboard sheet submitted; VLM prompt rewrite will follow automatically' : 'Storyboard sheet submitted'))
+      ? `已提交分镜故事板（${res?.used_prev_tail ? '参考上一镜尾帧 + ' : ''}多参 ${res?.reference_count || 0} 张）`
+      : 'Storyboard sheet submitted')
     const ok = await waitForStoryboardSheetTask(res.task_id, sb.id)
     if (ok && autoRewrite) {
       await pollStoryboardRewriteStatus([sb.id], 45)
       toast.success(locale.value.startsWith('zh') ? '分镜故事板与高密度视频提示词已更新' : 'Storyboard sheet & high-density video prompt updated')
+    } else if (ok) {
+      toast.success(locale.value.startsWith('zh') ? '分镜故事板已生成（可点击「看图更新视频词」同步到视频提示词）' : 'Storyboard sheet ready')
     }
     return ok
   } catch (e) {
@@ -3372,6 +3990,7 @@ async function batchStoryboardSheets() {
       model: bareModelName(imageModel.value) || undefined,
       config_id: ownerConfigId(imageModelOptions.value, imageModel.value),
       auto_rewrite_prompt: true,
+      include_blocking_for_complex: includeBlockingForComplex.value,
     })
     const submittedSbIds = res?.storyboard_ids || []
     const taskIds = res?.task_ids || []
@@ -3480,7 +4099,7 @@ function doBreakdown() {
   const propList = propItems.value.length
     ? propItems.value.map(p => `${p.name}(ID:${p.id})`).join('、')
     : '（当前集还没有道具）'
-  runAgent('storyboard_breaker', `请基于当前集剧本拆分分镜，按当前视频模型能力与镜头信息量动态设定每个分镜的合理时长（告别全员 9 秒），并为每个分镜同步生成多格分镜故事板绘画提示词 (image_prompt) 与高信息密度视频提示词 (video_prompt)。
+  runAgent('storyboard_breaker', `请基于当前集剧本拆分分镜，按当前视频模型能力与镜头信息量动态设定每个分镜的合理时长（告别全员 9 秒），并专注产出高密度画面描述 (description)、光影氛围 (atmosphere)、精准资产绑定与高信息密度视频提示词 (video_prompt)。默认不需要生成故事板提示词（image_prompt 与 blocking_prompt 留空不传，用于后续按需修改调优）。
 本次视频模型：${effectiveVideoModelLabel.value}，请调用 read_storyboard_context 读取 video_model_capability 后严格按模型时长区间与呼吸感节奏拆分。
 
 当前集已有角色：${charList}
@@ -3909,6 +4528,10 @@ function getShotReferenceImages(sb) {
   }
   const sheetUrl = getStoryboardSheetUrl(sb)
   if (sheetUrl) pushRef(sheetUrl)
+  const blockingUrl = getBlockingImageUrl(sb)
+  if (blockingUrl) pushRef(blockingUrl)
+  const prevTailUrl = getPrevTailFrameUrl(sb)
+  if (prevTailUrl) pushRef(prevTailUrl)
   const scene = getStoryboardScene(sb)
   pushRef(scene?.image_url || scene?.imageUrl)
   for (const char of getStoryboardCharacters(sb)) {
@@ -4084,15 +4707,17 @@ const refBindableAssets = computed(() => {
   return sb ? shotBindableAssets(sb) : []
 })
 
-/** 本镜已生效参考槽位（按生成时实际传入顺序：故事板 → 场景 → 角色 → 道具，并附带 @图片N 序号） */
+/** 本镜已生效参考槽位（按生成时实际传入顺序：故事板 → 站位骨架 → 上一镜尾帧 → 场景 → 角色 → 道具，并附带 @图片N 序号） */
 const boundRefSlots = computed(() => {
   const sb = selectedSb.value
   const sheetUrl = getStoryboardSheetUrl(sb)
+  const blockingUrl = getBlockingImageUrl(sb)
+  const prevTailUrl = getPrevTailFrameUrl(sb)
   const storyboardSlot = sheetUrl && sb ? [{
     key: `storyboard-${sb.id}`,
     id: sb.id,
     kind: 'storyboard',
-    typeLabel: locale.value.startsWith('zh') ? '分镜故事板' : 'Storyboard Sheet',
+    typeLabel: locale.value.startsWith('zh') ? '叙事分镜故事板' : 'Storyboard Sheet',
     short: 'SB',
     name: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
     displayName: locale.value.startsWith('zh') ? '分镜故事板' : 'Storyboard',
@@ -4101,9 +4726,37 @@ const boundRefSlots = computed(() => {
     ready: true,
     bound: true,
   }] : []
+  const blockingSlot = blockingUrl && sb ? [{
+    key: `blocking-${sb.id}`,
+    id: sb.id,
+    kind: 'blocking',
+    typeLabel: locale.value.startsWith('zh') ? '站位骨架图' : 'Blocking Blueprint',
+    short: 'BLK',
+    name: locale.value.startsWith('zh') ? '站位骨架' : 'Blocking',
+    displayName: locale.value.startsWith('zh') ? '站位骨架' : 'Blocking',
+    mentionValue: locale.value.startsWith('zh') ? '站位骨架' : 'Blocking',
+    imageUrl: blockingUrl,
+    ready: true,
+    bound: true,
+  }] : []
+  const prevTailSlot = prevTailUrl && sb ? [{
+    key: `prev-tail-${sb.id}`,
+    id: sb.id,
+    kind: 'prev_tail',
+    typeLabel: locale.value.startsWith('zh') ? '上一镜视频尾帧' : 'Prev Video Tail',
+    short: 'TAIL',
+    name: locale.value.startsWith('zh') ? '上一镜尾帧' : 'PrevTail',
+    displayName: locale.value.startsWith('zh') ? '上一镜尾帧' : 'PrevTail',
+    mentionValue: locale.value.startsWith('zh') ? '上一镜尾帧' : 'PrevTail',
+    imageUrl: prevTailUrl,
+    ready: true,
+    bound: true,
+  }] : []
   const bound = refBindableAssets.value.filter(a => a.bound)
   const ordered = [
     ...storyboardSlot,
+    ...blockingSlot,
+    ...prevTailSlot,
     ...bound.filter(a => a.kind === 'scene'),
     ...bound.filter(a => a.kind === 'character'),
     ...bound.filter(a => a.kind === 'prop'),
@@ -4375,22 +5028,48 @@ const mentionOptions = computed(() => {
     }))
 
   const sheetUrl = getStoryboardSheetUrl(sb)
-  const storyboardOpts = sheetUrl ? [{
-    label: locale.value.startsWith('zh') ? '分镜故事板 (@故事板)' : 'Storyboard Sheet (@Storyboard)',
-    value: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
-    kind: 'storyboard',
-    assetKind: 'storyboard',
-    assetId: sb.id,
-    unbound: false,
-    unboundLabel,
-    group: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
-    image: thumbOf(assetImageSrc({ imageUrl: sheetUrl })),
-  }] : []
+  const blockingUrl = getBlockingImageUrl(sb)
+  const prevTailUrl = getPrevTailFrameUrl(sb)
+  const storyboardOpts = [
+    ...(sheetUrl ? [{
+      label: locale.value.startsWith('zh') ? '叙事分镜故事板 (@故事板)' : 'Storyboard Sheet (@Storyboard)',
+      value: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
+      kind: 'storyboard',
+      assetKind: 'storyboard',
+      assetId: sb.id,
+      unbound: false,
+      unboundLabel,
+      group: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
+      image: thumbOf(assetImageSrc({ imageUrl: sheetUrl })),
+    }] : []),
+    ...(blockingUrl ? [{
+      label: locale.value.startsWith('zh') ? '站位骨架图 (@站位骨架)' : 'Blocking Blueprint (@Blocking)',
+      value: locale.value.startsWith('zh') ? '站位骨架' : 'Blocking',
+      kind: 'blocking',
+      assetKind: 'blocking',
+      assetId: sb.id,
+      unbound: false,
+      unboundLabel,
+      group: locale.value.startsWith('zh') ? '故事板' : 'Storyboard',
+      image: thumbOf(assetImageSrc({ imageUrl: blockingUrl })),
+    }] : []),
+    ...(prevTailUrl ? [{
+      label: locale.value.startsWith('zh') ? '上一镜视频尾帧 (@上一镜尾帧)' : 'Prev Shot Tail (@PrevTail)',
+      value: locale.value.startsWith('zh') ? '上一镜尾帧' : 'PrevTail',
+      kind: 'prev_tail',
+      assetKind: 'prev_tail',
+      assetId: sb.id,
+      unbound: false,
+      unboundLabel,
+      group: locale.value.startsWith('zh') ? '前镜衔接' : 'Continuity',
+      image: thumbOf(assetImageSrc({ imageUrl: prevTailUrl })),
+    }] : []),
+  ]
 
   return [...storyboardOpts, ...charOpts, ...voiceOpts, ...sceneOpts, ...propOpts]
 })
 
-// 按参考图顺序（故事板图在前、场景图其次、角色图居中、道具图在后）为 @名字 建立索引映射，供视频提示词引用替换
+// 按参考图顺序（故事板 → 站位骨架 → 上一镜尾帧 → 场景 → 角色 → 道具）为 @名字 建立索引映射，供视频提示词引用替换
 function getShotReferenceIndexMap(sb) {
   const ordered = []
   const seen = new Set()
@@ -4401,6 +5080,10 @@ function getShotReferenceIndexMap(sb) {
   }
   const sheetUrl = getStoryboardSheetUrl(sb)
   if (sheetUrl) push(['故事板', 'Storyboard'], sheetUrl)
+  const blockingUrl = getBlockingImageUrl(sb)
+  if (blockingUrl) push(['站位骨架', 'Blocking'], blockingUrl)
+  const prevTailUrl = getPrevTailFrameUrl(sb)
+  if (prevTailUrl) push(['上一镜尾帧', 'PrevTail'], prevTailUrl)
   const scene = getStoryboardScene(sb)
   push(scene?.location || '', scene?.image_url || scene?.imageUrl)
   for (const char of getStoryboardCharacters(sb)) {
@@ -4507,18 +5190,25 @@ async function genVid(sb, opts = {}) {
   const latest = latestVideoTask(sb.id)
   const forceNew = opts.forceNew || latest?.status === 'failed'
   if (forceNew && !window.confirm(t('episode.recovery.confirmNew'))) return
-  const referenceImages = getShotReferenceImages(sb)
-  // 参考素材完全来自分镜绑定的角色/场景/道具图片
+  // 单镜生成时若开启前镜尾帧衔接且上一镜已有视频，自动提取上一镜结尾帧并衔接写入当前提示词上下文
+  let activeSb = sb
+  if (chainPrevTailEnabled.value && hasPrevShotVideo(sb)) {
+    await syncPrevTailForShot(sb, true)
+    activeSb = sbs.value.find(item => item.id === sb.id) || sb
+  }
+  const referenceImages = getShotReferenceImages(activeSb)
+  // 参考素材完全来自分镜绑定的故事板/站位骨架/前镜尾帧/角色/场景/道具图片
   const params = {
-    storyboard_id: sb.id,
+    storyboard_id: activeSb.id,
     drama_id: dramaId,
-    prompt: resolveVideoPromptRefs(sb),
-    duration: Number(sb.duration || 10),
+    prompt: resolveVideoPromptRefs(activeSb),
+    duration: Number(activeSb.duration || 10),
     aspect_ratio: dramaAspectRatio.value,
     generate_audio: true,
     model: bareModelName(videoModel.value) || undefined,
     config_id: ownerConfigId(videoModelOptions.value, videoModel.value),
     reference_image_urls: referenceImages,
+    chain_prev_tail: chainPrevTailEnabled.value,
   }
   if (!params.prompt && !referenceImages.length) {
     toast.error(t('episode.vid.needRefOrPrompt'))
@@ -4636,7 +5326,196 @@ async function loadConfigs() {
   } catch (e) { console.error('Failed to load AI configs', e) }
 }
 
-onMounted(async () => { await refresh(); loadConfigs(); syncExtractStatus() })
+// ─── 工作台三栏宽度 & 中间列上下三面板高度自由拖拽缩放 ──────────
+const WS_LAYOUT_STORAGE_KEY = 'tuotu:wsSplitLayout:v1'
+const workbenchGridRef = ref(null)
+const activeResizer = ref(null)
+const wsLayout = ref({
+  leftW: null,
+  rightW: null,
+  descH: 84,
+  sbH: 124,
+})
+
+const workbenchSplitStyle = computed(() => {
+  const s = {}
+  if (wsLayout.value.leftW) s['--ws-left-w'] = `${wsLayout.value.leftW}px`
+  if (wsLayout.value.rightW) s['--ws-right-w'] = `${wsLayout.value.rightW}px`
+  return s
+})
+
+const editorColSplitStyle = computed(() => ({
+  '--ws-desc-h': `${wsLayout.value.descH || 84}px`,
+  '--ws-sb-h': `${wsLayout.value.sbH || 124}px`,
+}))
+
+function persistWsLayout() {
+  if (typeof window === 'undefined') return
+  try {
+    localStorage.setItem(WS_LAYOUT_STORAGE_KEY, JSON.stringify(wsLayout.value))
+  } catch {}
+}
+
+function loadWsLayout() {
+  if (typeof window === 'undefined') return
+  try {
+    const raw = localStorage.getItem(WS_LAYOUT_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      if (Number.isFinite(parsed.leftW)) wsLayout.value.leftW = Math.min(440, Math.max(190, Math.round(parsed.leftW)))
+      if (Number.isFinite(parsed.rightW)) wsLayout.value.rightW = Math.min(640, Math.max(270, Math.round(parsed.rightW)))
+      if (Number.isFinite(parsed.descH)) wsLayout.value.descH = Math.min(360, Math.max(60, Math.round(parsed.descH)))
+      if (Number.isFinite(parsed.sbH)) wsLayout.value.sbH = Math.min(460, Math.max(88, Math.round(parsed.sbH)))
+    }
+  } catch {}
+}
+
+function startColResize(side, ev) {
+  const grid = workbenchGridRef.value
+  if (!grid) return
+  ev.preventDefault()
+  const targetEl = side === 'left'
+    ? grid.querySelector('.shot-rail-panel')
+    : grid.querySelector('.ws-output-col')
+  const startWidth = targetEl ? targetEl.getBoundingClientRect().width : (side === 'left' ? 230 : 350)
+  const startX = ev.clientX
+  activeResizer.value = `col-${side}`
+
+  const onMove = (e) => {
+    const dx = e.clientX - startX
+    if (side === 'left') {
+      wsLayout.value.leftW = Math.min(440, Math.max(190, Math.round(startWidth + dx)))
+    } else {
+      wsLayout.value.rightW = Math.min(640, Math.max(270, Math.round(startWidth - dx)))
+    }
+  }
+  const onUp = () => {
+    activeResizer.value = null
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    persistWsLayout()
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+}
+
+function resetColWidth(side) {
+  if (side === 'left') wsLayout.value.leftW = null
+  else wsLayout.value.rightW = null
+  persistWsLayout()
+}
+
+function startRowResize(section, ev) {
+  ev.preventDefault()
+  const startY = ev.clientY
+  const startH = section === 'desc' ? (wsLayout.value.descH || 84) : (wsLayout.value.sbH || 124)
+  activeResizer.value = `row-${section}`
+
+  const onMove = (e) => {
+    const dy = e.clientY - startY
+    if (section === 'desc') {
+      wsLayout.value.descH = Math.min(360, Math.max(60, Math.round(startH + dy)))
+    } else {
+      wsLayout.value.sbH = Math.min(460, Math.max(88, Math.round(startH + dy)))
+    }
+  }
+  const onUp = () => {
+    activeResizer.value = null
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    persistWsLayout()
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+}
+
+function resetRowHeight(section) {
+  if (section === 'desc') wsLayout.value.descH = 84
+  else wsLayout.value.sbH = 124
+  persistWsLayout()
+}
+
+import { registerAssistantPageState, bumpAssistantContext } from '~/composables/useAssistantContext'
+
+registerAssistantPageState({
+  id: 'episode-studio',
+  getState: () => {
+    let focusedItem = null
+    if (assetDetail.value.open && assetDetail.value.item?.id) {
+      const card = getActiveDetailStylingCard()
+      if (assetDetail.value.type === 'character' && card) {
+        focusedItem = {
+          kind: 'character_styling',
+          id: Number(card.id),
+          parentId: Number(assetDetail.value.item.id),
+          name: `${assetDetail.value.item.name} · ${card.name}`,
+          promptPreview: String(card.final_prompt || card.finalPrompt || '').slice(0, 200),
+          hasMedia: Boolean(card.image_url || card.imageUrl),
+        }
+      } else {
+        const it = assetDetail.value.item
+        focusedItem = {
+          kind: assetDetail.value.type,
+          id: Number(it.id),
+          name: it.name || it.location || `#${it.id}`,
+          promptPreview: String(it.final_prompt || it.finalPrompt || '').slice(0, 200),
+          hasMedia: Boolean(it.image_url || it.imageUrl),
+        }
+      }
+    } else if (activeMainStage.value === 'videos' && selectedSb.value?.id) {
+      const sb = selectedSb.value
+      focusedItem = {
+        kind: 'storyboard',
+        id: Number(sb.id),
+        number: Number(sb.storyboard_number || sb.storyboardNumber || 0) || undefined,
+        name: sb.title || `第 ${sb.storyboard_number || sb.storyboardNumber || ''} 镜`,
+        promptPreview: String(sb.video_prompt || sb.videoPrompt || sb.description || '').slice(0, 200),
+        hasMedia: Boolean(sb.video_url || sb.videoUrl),
+      }
+    }
+    return {
+      pageType: 'episode_studio',
+      dramaId: Number(dramaId) || undefined,
+      dramaTitle: drama.value?.title || '',
+      episodeId: Number(epId.value) || undefined,
+      episodeNumber: Number(episodeNumber) || undefined,
+      episodeTitle: episode.value?.title || '',
+      stage: activeMainStage.value,
+      focusedItem,
+      models: {
+        textModel: chatModelOverride() || undefined,
+        textConfigId: chatConfigId() || undefined,
+        imageModel: imageModelOverride() || undefined,
+        imageConfigId: imageConfigId() || undefined,
+        videoModel: videoModelOverride() || undefined,
+        videoConfigId: videoConfigId() || undefined,
+        resolution: episodeResolution.value || undefined,
+      },
+    }
+  },
+  refresh: () => refresh(),
+  navigateStage: (target) => {
+    if (target.stage && ['script', 'assets', 'videos', 'export'].includes(target.stage)) {
+      goMainStage(target.stage)
+    }
+    if (target.storyboardId) {
+      const found = sbs.value.find(s => Number(s.id) === Number(target.storyboardId))
+      if (found) selectedSb.value = found
+    }
+  },
+})
+
+watch(
+  [activeMainStage, () => selectedSb.value?.id, () => assetDetail.value.open, () => assetDetail.value.item?.id, activeStylingId, () => drama.value?.title, () => episode.value?.id],
+  () => bumpAssistantContext(),
+)
+
+onMounted(async () => { loadWsLayout(); await refresh(); loadConfigs(); syncExtractStatus() })
 
 // ===== 应用内引导（工作台）：沿顶栏四步向导走完整创作流 =====
 const EPISODE_TOUR = [

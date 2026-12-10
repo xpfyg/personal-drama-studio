@@ -18,8 +18,10 @@ import aiConfigs, { aiProviders } from './routes/aiConfigs.js'
 import stylePresets from './routes/stylePresets.js'
 import prompts from './routes/prompts.js'
 import agent from './routes/agent.js'
+import assistant from './routes/assistant.js'
 import merge from './routes/merge.js'
 import timeline from './routes/timeline.js'
+import voiceLibrary from './routes/voiceLibrary.js'
 import qa from './routes/qa.js'
 import skills from './routes/skills.js'
 import props from './routes/props.js'
@@ -30,6 +32,9 @@ import auth from './routes/auth.js'
 import { apiAuthMiddleware, staticAuthMiddleware } from './middleware/auth.js'
 import { requestLogger, errorHandler } from './middleware/logger.js'
 import { resumeInterruptedTasks } from './services/generation.js'
+import { resumeInterruptedVideoChains } from './services/video-chain.js'
+import { registerInternalAppFetch } from './services/pds-client.js'
+import { recoverStaleAssistantSessions } from './services/assistant-runner.js'
 import { DATA_ROOT } from './utils/paths.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -75,8 +80,10 @@ api.route('/ai-providers', aiProviders)
 api.route('/style-presets', stylePresets)
 api.route('/prompts', prompts)
 api.route('/agent', agent)
+api.route('/assistant', assistant)
 api.route('/merge', merge)
 api.route('/timeline', timeline)
+api.route('/voice-library', voiceLibrary)
 api.route('/qa', qa)
 api.route('/skills', skills)
 api.route('/props', props)
@@ -85,6 +92,7 @@ api.route('/settings', settings)
 api.route('/server-update', serverUpdate)
 
 app.route('/api/v1', api)
+registerInternalAppFetch(app.fetch)
 
 // Serve static files (storage)
 // 生成的图片/视频按 uuid 命名、内容不变，标记为 immutable 让浏览器长缓存
@@ -104,5 +112,7 @@ const port = Number(process.env.PORT || 5679)
 console.log(`🚀 Tuotu Drama Studio server on http://localhost:${port}`)
 
 await resumeInterruptedTasks()
+await resumeInterruptedVideoChains()
+await recoverStaleAssistantSessions()
 
 serve({ fetch: app.fetch, port })

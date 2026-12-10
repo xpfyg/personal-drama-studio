@@ -8,32 +8,45 @@ import { AUDIO_MAX_BYTES, AudioUploadError, saveAudioUpload } from '../utils/aud
 import { getAbsolutePath } from '../utils/storage.js'
 import { toSnakeCase, toSnakeCaseArray } from '../utils/transform.js'
 import { generateImage } from '../services/generation.js'
-import { getDramaStylePrompt } from '../services/style-preset.js'
+import { getDramaStyleInfo } from '../services/style-preset.js'
 import { ensureCharacterFinalPrompt, ensureCharacterStylingFinalPrompt } from '../services/final-prompt.js'
 import { buildAnchoredStylingImagePrompt, getStylingsByCharacterIds } from '../services/character-stylings.js'
 import { logTaskError, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
 import { designAndBindCharacterVoice } from '../services/tts-voice.js'
+import { bindVoiceTrackToCharacter, ensureVoiceInLibraryFromCharacter } from '../services/voice-library.js'
 import { VolcengineModelNotOpenError } from '../services/volcengine-ark-audio.js'
 
 const app = new Hono()
 const CHARACTER_IMAGE_SIZE = '1920x1080'
 
-// 用户上传的角色音色样本独立于生图和 AI 提取，跨剧集复用同一个角色绑定。
+// 用户上传的角色音色样本独立于生图和 AI 提取，跨剧集复用同一个角色绑定，并自动录入全局音色库。
 app.post('/:id/voice', bodyLimit({ maxSize: AUDIO_MAX_BYTES + 64 * 1024,
   onError: c => badRequest(c, '音频文件大小不能超过 20MB'),
 }), async c => {
   const id = Number(c.req.param('id'))
   if (!Number.isSafeInteger(id) || id <= 0) return badRequest(c, '角色编号无效')
   const condition = and(eq(schema.characters.id, id), isNull(schema.characters.deletedAt))
-  const char = db.select({ id: schema.characters.id }).from(schema.characters).where(condition).get()
+  const char = db.select({
+    id: schema.characters.id,
+    name: schema.characters.name,
+    role: schema.characters.role,
+    appearance: schema.characters.appearance,
+    description: schema.characters.description,
+  }).from(schema.characters).where(condition).get()
   if (!char) return notFound(c, '角色不存在')
   let uploadedPath: string | undefined
   try {
     const body = await c.req.parseBody()
     const audio = await saveAudioUpload(body.file)
     uploadedPath = audio.path
+    const voiceLibraryId = await ensureVoiceInLibraryFromCharacter({
+      audioUrl: audio.path,
+      originalName: audio.name,
+      character: char,
+      source: 'upload',
+    })
     const updated = db.update(schema.characters)
-      .set({ voiceAudioUrl: audio.path, voiceAudioName: audio.name, updatedAt: now() })
+      .set({ voiceAudioUrl: audio.path, voiceAudioName: audio.name, voiceLibraryId, updatedAt: now() })
       .where(condition).returning({ id: schema.characters.id }).get()
     if (!updated) {
       await fs.unlink(getAbsolutePath(audio.path))
@@ -44,6 +57,25 @@ app.post('/:id/voice', bodyLimit({ maxSize: AUDIO_MAX_BYTES + 64 * 1024,
     if (uploadedPath) await fs.unlink(getAbsolutePath(uploadedPath)).catch(() => {})
     if (error instanceof AudioUploadError) return badRequest(c, error.message)
     throw error
+  }
+})
+
+// POST /characters/:id/voice/select — 从全局音色库选择已有音色绑定到当前角色（支持跨剧一音多用）
+app.post('/:id/voice/select', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isSafeInteger(id) || id <= 0) return badRequest(c, '角色编号无效')
+  const body = await c.req.json().catch(() => ({}))
+  const voiceId = Number(body?.voice_id)
+  if (!Number.isSafeInteger(voiceId) || voiceId <= 0) return badRequest(c, 'voice_id 无效')
+  try {
+    const bound = await bindVoiceTrackToCharacter(voiceId, id)
+    return success(c, {
+      voice_audio_url: bound.voice_audio_url,
+      voice_audio_name: bound.voice_audio_name,
+      voice_library_id: bound.voice_library_id,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '绑定音色失败')
   }
 })
 
@@ -74,12 +106,12 @@ app.post('/:id/design-voice', async (c) => {
   }
 })
 
-// 只移除角色绑定，不删除可能仍被引用的媒体文件。
+// 只移除角色绑定，不删除可能仍被引用的媒体文件与音色库条目。
 app.delete('/:id/voice', async c => {
   const id = Number(c.req.param('id'))
   if (!Number.isSafeInteger(id) || id <= 0) return badRequest(c, '角色编号无效')
   const updated = db.update(schema.characters)
-    .set({ voiceAudioUrl: null, voiceAudioName: null, updatedAt: now() })
+    .set({ voiceAudioUrl: null, voiceAudioName: null, voiceLibraryId: null, updatedAt: now() })
     .where(and(eq(schema.characters.id, id), isNull(schema.characters.deletedAt)))
     .returning({ id: schema.characters.id }).get()
   if (!updated) return notFound(c, '角色不存在')
@@ -114,7 +146,16 @@ app.post('/', async (c) => {
   return created(c, { ...toSnakeCase(row), stylings: [] })
 })
 
-function characterImagePrompt(char: typeof schema.characters.$inferSelect, stylePrompt = '') {
+function characterImagePrompt(char: typeof schema.characters.$inferSelect, stylePrompt = '', isLiveAction = false) {
+  if (isLiveAction) {
+    return [
+      stylePrompt || '',
+      char.name,
+      char.appearance || char.description || '原创虚构真人影视演员',
+      char.styling || '',
+      '真人影视演员影棚定妆照，左侧正面头部肩部特写肖像，右侧正面、90度侧面、背面三张等高全身影棚定妆照，自然直立放松站姿，85mm人像定焦镜头，真实自然肤质与服装面料垂坠质感，纯白影棚背景，均匀柔光箱布光',
+    ].filter(Boolean).join(', ')
+  }
   return [
     stylePrompt || '',
     char.name,
@@ -132,7 +173,17 @@ function characterStylingImagePrompt(
   char: typeof schema.characters.$inferSelect,
   stylingCard: typeof schema.characterStylings.$inferSelect,
   stylePrompt = '',
+  isLiveAction = false,
 ) {
+  if (isLiveAction) {
+    return [
+      stylePrompt || '',
+      `${char.name}（${stylingCard.name}）`,
+      char.appearance || char.description || '原创虚构真人影视演员',
+      stylingCard.styling || '',
+      '真人影视演员影棚定妆照，左侧正面头部肩部特写肖像，右侧正面、90度侧面、背面三张等高全身影棚定妆照，自然直立放松站姿，85mm人像定焦镜头，真实自然肤质与服装面料垂坠质感，纯白影棚背景，均匀柔光箱布光',
+    ].filter(Boolean).join(', ')
+  }
   return [
     stylePrompt || '',
     `${char.name}（${stylingCard.name}）`,
@@ -181,9 +232,9 @@ app.post('/:id/generate-image', async (c) => {
   const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, Number(body.episode_id)))
   if (!ep) return badRequest(c, '剧集不存在')
 
-  const stylePrompt = await getDramaStylePrompt(char.dramaId)
+  const styleInfo = await getDramaStyleInfo(char.dramaId)
   const finalPrompt = await ensureCharacterFinalPrompt(char, ep.id, false, { model: body.text_model, configId: body.text_config_id ?? undefined })
-  const prompt = finalPrompt || characterImagePrompt(char, stylePrompt)
+  const prompt = finalPrompt || characterImagePrompt(char, styleInfo.prompt, styleInfo.isLiveAction)
   try {
     logTaskStart('CharacterImage', 'generate', { characterId: id, episodeId: ep.id, dramaId: char.dramaId })
     const genId = await generateImage({ characterId: id, dramaId: char.dramaId, prompt, model: body.model, size: CHARACTER_IMAGE_SIZE, configId: body.config_id ?? ep.imageConfigId ?? undefined })
@@ -225,14 +276,14 @@ app.post('/batch-generate-images', async (c) => {
   const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, Number(body.episode_id)))
   if (!ep) return badRequest(c, '剧集不存在')
   const results: number[] = []
-  const stylePrompt = await getDramaStylePrompt(ep.dramaId)
+  const styleInfo = await getDramaStyleInfo(ep.dramaId)
   const stylingsMap = includeStylings ? await getStylingsByCharacterIds(ids) : new Map()
   for (const cid of ids) {
     const [char] = await db.select().from(schema.characters).where(eq(schema.characters.id, cid))
     if (!char || char.deletedAt) continue
     if (!char.imageUrl) {
       const finalPrompt = await ensureCharacterFinalPrompt(char, ep.id, false, { model: body.text_model, configId: body.text_config_id ?? undefined })
-      const prompt = finalPrompt || characterImagePrompt(char, stylePrompt)
+      const prompt = finalPrompt || characterImagePrompt(char, styleInfo.prompt, styleInfo.isLiveAction)
       try {
         const genId = await generateImage({ characterId: cid, dramaId: char.dramaId, prompt, model: body.model, size: CHARACTER_IMAGE_SIZE, configId: body.config_id ?? ep.imageConfigId ?? undefined })
         results.push(genId)
@@ -243,7 +294,7 @@ app.post('/batch-generate-images', async (c) => {
       for (const st of stylings) {
         if (st.imageUrl) continue
         const stFinalPrompt = await ensureCharacterStylingFinalPrompt(char, st, ep.id, false, { model: body.text_model, configId: body.text_config_id ?? undefined })
-        const rawPrompt = stFinalPrompt || characterStylingImagePrompt(char, st, stylePrompt)
+        const rawPrompt = stFinalPrompt || characterStylingImagePrompt(char, st, styleInfo.prompt, styleInfo.isLiveAction)
         const hasBasePortrait = Boolean(char.imageUrl?.trim())
         const prompt = buildAnchoredStylingImagePrompt(rawPrompt, hasBasePortrait)
         try {
@@ -402,12 +453,12 @@ app.post('/:id/stylings/:stylingId/generate-image', async (c) => {
   const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, Number(body.episode_id)))
   if (!ep) return badRequest(c, '剧集不存在')
 
-  const stylePrompt = await getDramaStylePrompt(char.dramaId)
+  const styleInfo = await getDramaStyleInfo(char.dramaId)
   const finalPrompt = await ensureCharacterStylingFinalPrompt(char, card, ep.id, false, {
     model: body.text_model,
     configId: body.text_config_id ?? undefined,
   })
-  const basePrompt = finalPrompt || characterStylingImagePrompt(char, card, stylePrompt)
+  const basePrompt = finalPrompt || characterStylingImagePrompt(char, card, styleInfo.prompt, styleInfo.isLiveAction)
   const hasBasePortrait = Boolean(char.imageUrl?.trim())
   const prompt = buildAnchoredStylingImagePrompt(basePrompt, hasBasePortrait)
 

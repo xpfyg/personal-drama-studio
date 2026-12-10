@@ -1,6 +1,6 @@
 ---
 name: storyboard-breaker
-description: Professional rules for storyboard breakdown — splitting a script into storyboard segments that each carry multiple sub-shots
+description: Professional rules for storyboard breakdown — model-aware dynamic pacing, director's 3 questions & 180° axis continuity, single-sub-shot AIGC guardrails, 2–4 panel storyboard sheets, and dynamic-timecode video prompts
 ---
 
 # Storyboard Breakdown Guide
@@ -9,75 +9,53 @@ description: Professional rules for storyboard breakdown — splitting a script 
 
 One storyboard = one **storyboard segment** = one video-generation task.
 
-- Each segment is **8-15 seconds** long and internally carries **2-4 sub-shots**
-- Cuts between sub-shots **are allowed**: change shot size, angle, or subject, joined with hard cuts
-- Sub-shots **never cross scenes**: a segment takes place in a single scene (`scene_id` is a segment-level binding)
-- Each sub-shot is 2-6 seconds, focused on one visual unit (one action, one reaction, one close-up)
+- Duration is dynamically driven by `video_model_capability` (`min_duration_sec` to `recommended_max_sec`) and actual beat/dialogue density — **never assign a uniform 9 seconds to every shot**.
+- Each segment internally carries **1–4 sub-shots** joined by hard cuts (changing shot size, angle, or subject), while **never crossing scenes** (`scene_id` is segment-level).
 
-## Breakdown Process (Four Steps)
+## 4-Step Director Deep-Thinking Pass (Internal Thinking Only; Output Tool Calls)
 
-1. Call `read_storyboard_context` to read the script, characters, scenes, props, and existing storyboard summaries
-2. **Beat identification**: first identify the script's narrative beats — markers such as [Opening] [Trigger] [Climax] [Resolution], or narrative turning points (location changes, rule reveals, emotional eruptions, reversals). **Beat boundaries force a segment cut**; group sub-shots within the same beat into the same segment where possible, and do not scatter a causal chain (setup-event-reaction) across different segments
-3. **Total-volume anchoring**: target total duration (seconds) = (script word count ÷ 140) × 60; segment count ≈ target total duration ÷ 12 seconds, with ±20% tolerance. Do not significantly overshoot or undershoot
-4. **Split sub-shots within each segment**: cut sub-shots at action-change points, viewpoint-change points, and subject-change points; after filling in all fields for each segment, call `save_storyboards` to save them in one go
+1. **Director's 3 Questions**:
+   - **Information Asymmetry & Suspense**: what does the audience know that the character does not? Use foreground suspense props, concealment, and reaction-first cuts.
+   - **Shot-Size Emotional Curve**: contrast wide establishing shots, medium/OTS exchanges, and tight close-ups at turning points rather than flat medium shots throughout.
+   - **Visual Cinema Grammar**: cut to the listener's reaction instead of the speaker, use reflections/frame-within-frame, and let physical action carry emotion.
+2. **Beat Boundaries, Sequence-Level Spatial Blocking Lock & 180° Axis Discipline**:
+   - Beat boundaries (`[Opening Hook]`, `[Trigger]`, `[Escalation]`, `[Climax]`, `[Cliffhanger]`, or location/sub-zone changes) force a segment cut; keep tight cause-and-effect chains coherent.
+   - **Mandatory `staging` Lock on Every Segment**: Populate the structured `staging` object on every storyboard row in `save_storyboards`:
+     - `sequence_id` (shared across consecutive shots in the same physical sub-scene, e.g. `seq_1_auditorium_seats`) and `sub_zone` (exact physical sub-area, e.g. `"Stage Podium"` vs `"Back-Row Audience Seats"`, which drives the 3-way previous-tail continuity gate so tail frames never teleport characters across zones);
+     - `crowd_state` (**Anti-Empty-Reference Rule**: since `@SceneName` reference images are strictly empty rooms, explicitly lock live occupancy/crowd state across every shot in the sequence, e.g. `"500 graduates in black gowns filling every seat; never revert to empty seats"`);
+     - `camera_axis` (`forward` | `reverse` | `side_left` | `side_right` | `overhead`) and `background_behind_subject` (explicitly state what MUST sit behind the focal subject and forbid opposite-side landmarks such as a stage screen behind a forward-facing seated student);
+     - `elements`: lock each character's `(x, y)` coordinates, `posture` (`seated` | `standing` | `walking`), `position_lock: true`, and `facing` across the same `sequence_id` unless the script explicitly motivates walking.
+   - **No 180° Reverse Background Hard Cuts Inside One Video Task (Hard Rule)**: Inside a single generated video clip, allow ONLY same-direction shot-size progression (e.g. two-shot → close-up on the same axis) or subtle same-axis camera moves; **never put a 180° background-flipping shot/reverse-shot hard cut inside one video task**. Split true reverse angles into separate storyboard segments with explicit `staging.camera_axis: "reverse"` and `background_behind_subject`.
+3. **Single Sub-Shot AIGC Complexity Guardrail**:
+   - Each sub-shot focuses on **at most 1–2 active interacting characters, 1 motivated camera move with clear start/stop, and 1 primary action chain**.
+   - Keep close-up emotional acting physically restrained (eyes, breathing, jaw, fingers) to avoid AI warping/jitter; split overflow action into the next sub-shot or segment.
+4. **Batch Persistence**: call `save_storyboards` in batches of at most 8 segments (first batch MUST pass `replace_existing: true`).
 
-## Pacing-Tier Durations
+## Model-Aware Dynamic Pacing Tiers & Dialogue Floor
 
-Determine duration by the segment's function — do not use one size for all:
+- **Total-volume anchoring**: target total duration (seconds) ≈ `(script word count ÷ 140) × 60`, tuned to action/silence rhythm.
 
-| Segment type | Duration | Notes |
-|---|---|---|
-| Transition segment | 8-10 s | Traveling, empty shots, environment establishment, transitions |
-| Narrative segment | 10-15 s | Regular plot advancement, dialogue |
-| Payoff segment | 12-15 s | Close-ups, rule reveals, emotional eruptions, reversals; slower sub-shot pacing, a single sub-shot may hold for 4-6 s |
+| Segment type | Duration | Sub-shots | Notes |
+|---|---|---|---|
+| Quick cut / reaction / impact / reveal | **4–6 s** | 1–2 | Minimal or zero dialogue; sharp rhythmic punch |
+| Standard narrative / dialogue exchange | **7–10 s** | 2–3 | Complete action-reaction beat or dialogue exchange |
+| Climax / reversal / multi-turn clash | **11–15 s** (up to **18 s** on long-duration models) | 3–4 | Layered tension, twist reveal, or heavy dialogue |
 
-## Dialogue Duration Floor (Hard Rule)
+- **Dialogue Duration Floor (Hard Rule)**: **Segment duration ≥ total spoken word count of dialogue and narration within the segment (the part written in description) ÷ 2.4 words/second + 1.5 seconds of performance headroom**. Move overflow lines to the next segment.
+- **Rhythmic Variety**: alternate short and long segments deliberately (e.g. `5s → 9s → 4s → 12s → 7s`).
 
-**Segment duration ≥ total spoken word count of dialogue and narration within the segment (the part written in description) ÷ 2.4 words/second + 1.5 seconds of performance headroom**
+## Unified Shot, Multi-Panel Storyboard Sheet, and Video Prompt Rules
 
-Dialogue that does not fit must be moved to the next segment; cramming unperformable dialogue into one segment is not allowed.
-
-## Shot Elements
-
-1. **Shot title**: a 3-5-character summary of the segment's core content (e.g. "Nightmare Awakening")
-2. **Time**: specific time of day + lighting description
-3. **Location**: full scene description + spatial layout + environmental details
-4. **Shot size**: the dominant shot size of the segment; for multi-size segments write a combination, e.g. "medium shot + close-up"
-5. **Angle**: eye-level / low angle / high angle / side / back
-6. **Camera move**: static / push-in / pull-back / pan / tracking / dolly (different sub-shots within a segment may differ)
-7. **Visual description** `description`: describe sub-shot by sub-shot as `【镜头1】…【镜头2】…` what the audience actually sees and hears — the visuals (who + specific action + body-language details + expression) come first; when a sub-shot has dialogue, write it inside the corresponding `【镜头N】` as "CharacterName says: "line"", and narration as "Narration: content"
-8. **Visual result** `result`: the immediate consequence at the end of the segment + visual details
-9. **Atmosphere** `atmosphere`: lighting + color tone + sound + overall mood
-10. **Duration** `duration`: total segment duration 8-15 seconds, and it must satisfy the dialogue duration floor
-11. **Scene binding**: if it can be matched to an existing scene, `scene_id` must be filled in
-12. **Character binding**: fill in `character_ids`, binding 0 to multiple characters involved in this segment
-13. **Prop binding**: fill in `prop_ids`, binding 0 to multiple key props appearing in this segment
-
-## Scene Binding Rules
-
-- Prefer the `scenes` returned by `read_storyboard_context`
-- When `location + time` can be clearly matched, the correct `scene_id` must be filled in
-- Do not fabricate scene IDs that do not exist
-- If the script content clearly falls within an existing scene, do not create a duplicate new scene description
-
-## Character Binding Rules
-
-- `character_ids` must be chosen from the character list returned by `read_storyboard_context`
-- A segment may have no characters, or may bind multiple characters
-- Any character with a clear appearance in the segment — seen, acting, or speaking — should be bound
-- Pure-environment segments, empty shots, and object close-ups may pass an empty array
-
-## Prop Binding Rules
-
-- `prop_ids` must be chosen from the prop list (`props`) returned by `read_storyboard_context`
-- When a prop is used by a character, handed over, shown in close-up, or clearly visible in frame and meaningful to the narrative, it must be bound to that segment
-- Prop close-up segments (without characters) should also bind the prop; `character_ids` may be empty
-- Do not bind background items or set dressing irrelevant to the plot; segments with no props pass an empty array
-- Bound props serve as reference images for video generation (white-background product shots), keeping the prop's appearance consistent across segments
-
-## Quality Requirements
-
-- `description` should be human-readable, describing sub-shot by sub-shot what the audience actually sees and hears; dialogue/narration is written directly inside the corresponding `【镜头N】`
-- `image_prompt` should highlight the single-frame composition, character appearance, environment, and lighting (corresponding to the segment's first sub-shot)
-- `bgm_prompt` and `sound_effect` may be concise phrases, but must not be as vague as just "tense" or "sad"
-- To make adjustments, call `update_storyboard` to modify the specific segment
+1. **Visual description (`description`)**: write sub-shot by sub-shot as `【镜头1】…【镜头2】…` covering shot size & single clear camera move + foreground/midground/background depth & 180° screen-left/right facing + micro-expressions/prop physics (including resting end-state) + lighting feedback; write dialogue inside the matching `【镜头N】` as `CharacterName says: "line"`, and narration as `Narration: content`.
+2. **Multi-panel visual storyboard sheet (`image_prompt` — Hard Rule)**:
+   - Always design **one continuous 2–4 panel visual storyboard sheet** matching the segment's sub-shots (`2` panels for 1–2 sub-shots showing start-to-end progression, `3–4` panels for 3–4 sub-shots), with each panel matching `drama.aspect_ratio` and separated by clean thin dark borders.
+   - Describe `Panel 1`, `Panel 2`, ... in order (framing, screen-left/right positions, outfit, micro-expression, prop action, lighting).
+   - **Strictly NO speech bubbles, NO dialogue text, NO subtitles, NO panel numbers/letters, NO watermarks.**
+3. **High-density `video_prompt` (Hard Rule — NO rigid 3-second chunks)**:
+   - Line 1: Visual DNA & `@SceneName` / `@CharacterName` / `@PropName` anchors (key light direction, contrast, color temperature, lens texture, atmosphere).
+   - Subsequent lines: exact dynamic timecodes aligned to each sub-shot's real weight (e.g. `[0s-1.8s]`, `[1.8s-5s]`, `[5s-8s]`, summing strictly to `duration`).
+   - Use `#CharacterName` ONLY for bound characters with `has_voice: true`; forbid any other `#` symbol.
+4. **Asset Binding**:
+   - Choose `scene_id`, `character_ids`, and `prop_ids` strictly from `read_storyboard_context`.
+   - When a character wears an alternate styling card, pass `character_stylings: [{ character_id, styling_id }]` while keeping `@CharacterName` unchanged in `video_prompt`.
+   - Write concrete musical/foley cues in `bgm_prompt` and `sound_effect` rather than vague mood words.

@@ -26,14 +26,21 @@ import { extractDialogueFromDescription } from './subtitle.js'
 import { getStylingsByCharacterIds } from './character-stylings.js'
 import { estimateDialogueSpeechSeconds, resolveEpisodeVideoCapability } from './video-model-capabilities.js'
 
-const CJK_FONT_STACK = '"PingFang SC", "Hiragino Sans GB", "Heiti SC", "Noto Sans CJK SC", sans-serif'
+const CJK_FONT_STACK = '"PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "SimHei", "Heiti SC", "Noto Sans CJK SC", sans-serif'
 
 function toAbsMediaPath(relOrAbs?: string | null): string | null {
   const raw = String(relOrAbs || '').trim()
   if (!raw || /^https?:\/\//i.test(raw)) return null
-  if (path.isAbsolute(raw)) return raw
-  const cleaned = raw.replace(/^\/+/, '')
-  if (cleaned.startsWith('static/')) return path.join(DATA_ROOT, cleaned)
+  const normalized = raw.replace(/\\/g, '/')
+  if (/^\/?static\//i.test(normalized)) {
+    const relStatic = normalized.replace(/^\/+/, '')
+    return path.join(DATA_ROOT, relStatic)
+  }
+  if (path.isAbsolute(raw)) {
+    if (fs.existsSync(raw)) return raw
+    return path.join(STORAGE_ROOT, normalized.replace(/^\/+/, ''))
+  }
+  const cleaned = normalized.replace(/^\/+/, '')
   return path.join(STORAGE_ROOT, cleaned)
 }
 
@@ -198,6 +205,152 @@ async function renderCellBuffer(absImgPath: string | null, width: number, height
     } catch {}
   }
   return sharp(makePlaceholderSvg(width, height, fallbackLabel)).jpeg({ quality: 85 }).toBuffer()
+}
+
+function makeSlotBottomLabelSvg(width: number, height: number, label: string, drawLeftBorder = false, drawTopBorder = false): Buffer {
+  const barH = Math.min(24, Math.max(18, Math.round(height * 0.16)))
+  const fontSize = Math.min(13, Math.max(10, barH - 7))
+  const textY = height - Math.round((barH - fontSize) / 2) - 2
+  const svg = `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+    ${drawLeftBorder ? `<line x1="0.5" y1="0" x2="0.5" y2="${height}" stroke="#f59e0b" stroke-width="1.5"/>` : ''}
+    ${drawTopBorder ? `<line x1="0" y1="0.5" x2="${width}" y2="0.5" stroke="#f59e0b" stroke-width="1.5"/>` : ''}
+    <rect x="0" y="${height - barH}" width="${width}" height="${barH}" fill="rgba(15,23,42,0.84)"/>
+    <text x="${width / 2}" y="${textY}" fill="#fef3c7" font-family='${CJK_FONT_STACK}' font-size="${fontSize}" font-weight="700" text-anchor="middle">${escapeXml(truncateText(label, 8))}</text>
+  </svg>`
+  return Buffer.from(svg)
+}
+
+/**
+ * 渲染多角色基准格中的单个角色肖像槽：
+ * 本项目角色三视图/造型卡多为 16:9 横图，左侧 ~48% 为高清正面大头+衣领特写，右侧为全身三视图。
+ * 拼进窄槽位时优先提取左侧正面人像区域，确保每位同场角色的五官与服装领口都清晰可辨。
+ */
+async function renderPortraitSlotBuffer(
+  absImgPath: string | null,
+  slotW: number,
+  slotH: number,
+  label: string,
+  drawLeftBorder = false,
+  drawTopBorder = false,
+): Promise<Buffer> {
+  let baseBuf: Buffer | null = null
+  if (absImgPath && fs.existsSync(absImgPath)) {
+    try {
+      const meta = await sharp(absImgPath).metadata()
+      const imgW = meta.width || 0
+      const imgH = meta.height || 0
+      if (imgW > 0 && imgH > 0 && imgW > imgH * 1.28 && slotW < slotH * 1.25) {
+        const extractW = Math.max(1, Math.min(imgW, Math.round(imgW * 0.48)))
+        baseBuf = await sharp(absImgPath)
+          .extract({ left: 0, top: 0, width: extractW, height: imgH })
+          .resize(slotW, slotH, { fit: 'cover', position: 'top' })
+          .jpeg({ quality: 88 })
+          .toBuffer()
+      } else {
+        baseBuf = await sharp(absImgPath)
+          .resize(slotW, slotH, { fit: 'cover', position: 'centre' })
+          .jpeg({ quality: 88 })
+          .toBuffer()
+      }
+    } catch {
+      try {
+        baseBuf = await sharp(absImgPath)
+          .resize(slotW, slotH, { fit: 'cover', position: 'centre' })
+          .jpeg({ quality: 88 })
+          .toBuffer()
+      } catch {}
+    }
+  }
+  if (!baseBuf) {
+    baseBuf = await sharp(makePlaceholderSvg(slotW, slotH, truncateText(label, 6))).jpeg({ quality: 84 }).toBuffer()
+  }
+  return sharp(baseBuf)
+    .composite([{ input: makeSlotBottomLabelSvg(slotW, slotH, label, drawLeftBorder, drawTopBorder), top: 0, left: 0 }])
+    .jpeg({ quality: 88 })
+    .toBuffer()
+}
+
+/**
+ * 渲染多角色/多主体基准参考格：
+ * - 0 项：占位图
+ * - 1 项：单图全格渲染
+ * - 2 项：左右 2x1 并排拼图（各自裁取正面头像+衣领并带底部姓名角标）
+ * - 3~4 项：2x2 四宫格拼图（3人时第4格可放额外道具或“同场3人”提示）
+ */
+async function renderMultiRefCellBuffer(
+  refs: Array<{ path: string | null; name: string }>,
+  width: number,
+  height: number,
+  fallbackLabel: string,
+  extraFourthSlot?: { path: string | null; name: string } | null,
+): Promise<Buffer> {
+  if (!refs.length) {
+    return renderCellBuffer(null, width, height, fallbackLabel)
+  }
+  if (refs.length === 1) {
+    return renderCellBuffer(refs[0].path, width, height, fallbackLabel)
+  }
+  if (refs.length === 2) {
+    const leftW = Math.floor(width / 2)
+    const rightW = width - leftW
+    const [leftBuf, rightBuf] = await Promise.all([
+      renderPortraitSlotBuffer(refs[0].path, leftW, height, refs[0].name, false, false),
+      renderPortraitSlotBuffer(refs[1].path, rightW, height, refs[1].name, true, false),
+    ])
+    return sharp({
+      create: { width, height, channels: 3, background: { r: 15, g: 23, b: 42 } },
+    })
+      .composite([
+        { input: leftBuf, top: 0, left: 0 },
+        { input: rightBuf, top: 0, left: leftW },
+      ])
+      .jpeg({ quality: 88 })
+      .toBuffer()
+  }
+
+  const slots = refs.slice(0, 4)
+  const leftW = Math.floor(width / 2)
+  const rightW = width - leftW
+  const topH = Math.floor(height / 2)
+  const bottomH = height - topH
+
+  const gridSpecs: Array<{ item: { path: string | null; name: string } | null; w: number; h: number; left: number; top: number; drawLeft: boolean; drawTop: boolean }> = [
+    { item: slots[0] || null, w: leftW, h: topH, left: 0, top: 0, drawLeft: false, drawTop: false },
+    { item: slots[1] || null, w: rightW, h: topH, left: leftW, top: 0, drawLeft: true, drawTop: false },
+    { item: slots[2] || null, w: leftW, h: bottomH, left: 0, top: topH, drawLeft: false, drawTop: true },
+    { item: slots[3] || extraFourthSlot || null, w: rightW, h: bottomH, left: leftW, top: topH, drawLeft: true, drawTop: true },
+  ]
+
+  const composites: sharp.OverlayOptions[] = []
+  for (const spec of gridSpecs) {
+    if (spec.item) {
+      const buf = await renderPortraitSlotBuffer(spec.item.path, spec.w, spec.h, spec.item.name, spec.drawLeft, spec.drawTop)
+      composites.push({ input: buf, top: spec.top, left: spec.left })
+    } else {
+      const placeholder = await sharp(makePlaceholderSvg(spec.w, spec.h, `同场${slots.length}人`)).jpeg({ quality: 84 }).toBuffer()
+      composites.push({ input: placeholder, top: spec.top, left: spec.left })
+    }
+  }
+
+  return sharp({
+    create: { width, height, channels: 3, background: { r: 15, g: 23, b: 42 } },
+  })
+    .composite(composites)
+    .jpeg({ quality: 88 })
+    .toBuffer()
+}
+
+function buildCompactCharacterLook(
+  ch: typeof schema.characters.$inferSelect,
+  activeSt?: typeof schema.characterStylings.$inferSelect | null,
+): string {
+  const clean = (s?: string | null) => String(s || '').replace(/\s+/g, ' ').trim()
+  const appearance = truncateText(clean(ch.appearance || ch.description), 70)
+  const outfit = truncateText(clean(activeSt?.styling || ch.styling), 70)
+  if (appearance && outfit && !appearance.includes(outfit.slice(0, 12))) {
+    return `${appearance}；着装：${outfit}`
+  }
+  return appearance || outfit || truncateText(clean(ch.role), 40)
 }
 
 /**
@@ -437,6 +590,7 @@ export async function inspectEpisodeVideos(
   }
 
   const allCharLinks = await db.select().from(schema.storyboardCharacters)
+  const allPropLinks = await db.select().from(schema.storyboardProps)
   const charsById = new Map<number, typeof schema.characters.$inferSelect>()
   for (const c of await db.select().from(schema.characters).where(and(eq(schema.characters.dramaId, ep.dramaId), isNull(schema.characters.deletedAt)))) {
     charsById.set(c.id, c)
@@ -445,6 +599,10 @@ export async function inspectEpisodeVideos(
   const scenesById = new Map<number, typeof schema.scenes.$inferSelect>()
   for (const sc of await db.select().from(schema.scenes).where(and(eq(schema.scenes.dramaId, ep.dramaId), isNull(schema.scenes.deletedAt)))) {
     scenesById.set(sc.id, sc)
+  }
+  const propsById = new Map<number, typeof schema.props.$inferSelect>()
+  for (const pr of await db.select().from(schema.props).where(and(eq(schema.props.dramaId, ep.dramaId), isNull(schema.props.deletedAt)))) {
+    propsById.set(pr.id, pr)
   }
 
   const shotsPerSheet = Math.max(1, Math.min(8, options.shotsPerSheet || 5))
@@ -456,6 +614,8 @@ export async function inspectEpisodeVideos(
     badge: string
     badgeColor: string
     refAbsPath: string | null
+    refEntries: Array<{ path: string | null; name: string }>
+    extraFourthRef?: { path: string | null; name: string } | null
     refLabel: string
     frames: { ratio: number; timeSec: number; buffer: Buffer }[]
   }[] = []
@@ -474,19 +634,60 @@ export async function inspectEpisodeVideos(
         return {
           id: ch.id,
           name: ch.name,
+          stylingName: activeSt?.name || '',
+          appearanceSummary: buildCompactCharacterLook(ch, activeSt),
           imagePath: toAbsMediaPath(activeSt?.localPath || activeSt?.imageUrl || ch.localPath || ch.imageUrl),
         }
       })
-      .filter((x): x is { id: number; name: string; imagePath: string | null } => Boolean(x))
+      .filter((x): x is { id: number; name: string; stylingName: string; appearanceSummary: string; imagePath: string | null } => Boolean(x))
+
+    const sbPropLinks = allPropLinks.filter(l => l.storyboardId === sb.id)
+    const boundProps = sbPropLinks
+      .map(l => {
+        const pr = propsById.get(l.propId)
+        if (!pr) return null
+        return {
+          id: pr.id,
+          name: pr.name,
+          description: truncateText(String(pr.description || pr.prompt || '').replace(/\s+/g, ' ').trim(), 90),
+          imagePath: toAbsMediaPath(pr.localPath || pr.imageUrl),
+        }
+      })
+      .filter((x): x is { id: number; name: string; description: string; imagePath: string | null } => Boolean(x))
 
     const scene = sb.sceneId ? scenesById.get(sb.sceneId) : null
+    const charsWithImg = boundChars.filter(c => c.imagePath && fs.existsSync(c.imagePath))
     const refCandidate =
-      boundChars.find(c => c.imagePath && fs.existsSync(c.imagePath))?.imagePath ||
+      charsWithImg[0]?.imagePath ||
       toAbsMediaPath(sb.firstFrameImage || sb.composedImage) ||
       toAbsMediaPath(scene?.localPath || scene?.imageUrl)
-    const refLabel = boundChars[0]?.imagePath
-      ? `基准:${truncateText(boundChars[0].name, 8)}`
-      : (sb.firstFrameImage || sb.composedImage ? '基准:分镜首帧' : '基准:场景图')
+    const refEntries: Array<{ path: string | null; name: string }> = charsWithImg.length
+      ? charsWithImg.slice(0, 4).map(c => ({ path: c.imagePath, name: c.name }))
+      : (refCandidate ? [{ path: refCandidate, name: sb.firstFrameImage || sb.composedImage ? '分镜首帧' : (scene?.location || '场景图') }] : [])
+    const firstPropWithImg = boundProps.find(p => p.imagePath && fs.existsSync(p.imagePath))
+    const extraFourthRef = charsWithImg.length === 3 && firstPropWithImg
+      ? { path: firstPropWithImg.imagePath, name: `道具:${truncateText(firstPropWithImg.name, 4)}` }
+      : null
+    const refLabel = charsWithImg.length >= 2
+      ? `基准:${charsWithImg.slice(0, 4).map(c => truncateText(c.name, 4)).join('+')}`
+      : charsWithImg.length === 1
+        ? `基准:${truncateText(charsWithImg[0].name, 8)}`
+        : (sb.firstFrameImage || sb.composedImage ? '基准:分镜首帧' : '基准:场景图')
+
+    const charactersDetail = boundChars.map(c => ({
+      id: c.id,
+      name: c.name,
+      styling_name: c.stylingName,
+      look: c.appearanceSummary,
+    }))
+    const propsDetail = boundProps.map(p => ({
+      id: p.id,
+      name: p.name,
+      look: p.description,
+    }))
+    const sceneSummary = scene
+      ? `${scene.location}${scene.time ? `（${scene.time}）` : ''}`
+      : (sb.location || '')
 
     const dialogueSegs = extractDialogueFromDescription(sb.description || sb.result || '')
     const dialogue = dialogueSegs.map(d => d.text).filter(Boolean).join(' ')
@@ -497,7 +698,15 @@ export async function inspectEpisodeVideos(
         storyboard_id: sb.id,
         storyboard_number: sb.storyboardNumber,
         location: sb.location || scene?.location || '',
+        scene_summary: sceneSummary,
         characters: boundChars.map(c => c.name),
+        characters_detail: charactersDetail,
+        props: boundProps.map(p => p.name),
+        props_detail: propsDetail,
+        ref_label: refLabel || '',
+        description: sb.description || '',
+        video_prompt: sb.videoPrompt || '',
+        video_prompt_excerpt: truncateText(sb.videoPrompt || '', 200),
         dialogue,
         abs_video_path: absVideo,
         abs_ref_image_path: refCandidate,
@@ -512,6 +721,8 @@ export async function inspectEpisodeVideos(
         title: `${sb.location || scene?.location || '未知场景'} · ${boundChars.map(c => c.name).join('/') || '空镜'}`,
         subline: '尚未生成分镜视频',
         refAbsPath: refCandidate,
+        refEntries,
+        extraFourthRef,
         refLabel,
         frames: [],
       })
@@ -590,6 +801,8 @@ export async function inspectEpisodeVideos(
       title: `[${sb.location || scene?.location || '场景'}] ${boundChars.map(c => c.name).join('+') || '空镜'} | ${durationSec}s · ${stream.width}x${stream.height} | 人声:${vocalSummary} | 静止:${totalFreezeSec}s`,
       subline: `${reasons.length ? `探针提示: ${reasons.join('；')} | ` : ''}台词: ${dialogue ? truncateText(dialogue, 55) : '(无台词)'}`,
       refAbsPath: refCandidate,
+      refEntries,
+      extraFourthRef,
       refLabel,
       frames,
     })
@@ -598,7 +811,15 @@ export async function inspectEpisodeVideos(
       storyboard_id: sb.id,
       storyboard_number: sb.storyboardNumber,
       location: sb.location || scene?.location || '',
+      scene_summary: sceneSummary,
       characters: boundChars.map(c => c.name),
+      characters_detail: charactersDetail,
+      props: boundProps.map(p => p.name),
+      props_detail: propsDetail,
+      ref_label: refLabel || '',
+      description: sb.description || '',
+      video_prompt: sb.videoPrompt || '',
+      video_prompt_excerpt: truncateText(sb.videoPrompt || '', 200),
       dialogue,
       abs_video_path: absVideo,
       abs_ref_image_path: refCandidate,
@@ -647,7 +868,7 @@ export async function inspectEpisodeVideos(
           `Episode #${episodeId} 分镜视频多模态质检对比图（第 ${p + 1}/${totalPages} 页 · 镜头 #${pageJobs[0].sbNum}~#${pageJobs[pageJobs.length - 1].sbNum}）`,
           'VIDEO QA',
           '#7c3aed',
-          '审片要点：对比左侧金框基准图检查中途是否换脸/变装、肢体畸形、画面融化、乱码伪字幕；局部片尾瑕疵优先用 pds edit patch-clip 零成本裁剪',
+          '审片要点：结合每镜时间轴剧本与左列金框全员基准图核对同角色是否换脸/变装（多角色正常切镜非换脸）、肢体畸形、乱码伪字幕',
         ),
         top: 0,
         left: 0,
@@ -663,8 +884,10 @@ export async function inspectEpisodeVideos(
         left: padX,
       })
 
-      // Cell 0: 基准参考图（金框高亮）
-      const refBuf = await renderCellBuffer(job.refAbsPath, cellW, cellH, '无基准参考图')
+      // Cell 0: 基准参考图（金框高亮；多角色镜头自动拼合全员正面头像+姓名标签）
+      const refBuf = job.refEntries.length >= 2
+        ? await renderMultiRefCellBuffer(job.refEntries, cellW, cellH, '无基准参考图', job.extraFourthRef)
+        : await renderCellBuffer(job.refAbsPath, cellW, cellH, '无基准参考图')
       const refWithOverlay = await sharp(refBuf)
         .composite([{ input: makeFrameOverlaySvg(cellW, cellH, job.refLabel, true), top: 0, left: 0 }])
         .jpeg({ quality: 88 })
@@ -788,7 +1011,9 @@ export async function inspectEpisodeStoryboards(
     badge: string
     badgeColor: string
     subline: string
-    refAbsPaths: Array<{ path: string | null; label: string }>
+    sceneRef: { path: string | null; label: string } | null
+    charRefs: Array<{ path: string | null; name: string }>
+    charRefLabel: string
     sheetAbsPath: string | null
   }> = []
 
@@ -828,19 +1053,25 @@ export async function inspectEpisodeStoryboards(
     const charLinks = await db.select().from(schema.storyboardCharacters)
       .where(eq(schema.storyboardCharacters.storyboardId, sb.id))
     const stylingsMap = await getStylingsByCharacterIds(charLinks.map(l => l.characterId))
-    const refAbsPaths: Array<{ path: string | null; label: string }> = []
+    let sceneRef: { path: string | null; label: string } | null = null
     if (sb.sceneId) {
       const sc = sceneById.get(sb.sceneId)
-      if (sc?.imageUrl) refAbsPaths.push({ path: toAbsMediaPath(sc.imageUrl), label: `场景: ${truncateText(sc.location, 14)}` })
+      if (sc?.imageUrl) sceneRef = { path: toAbsMediaPath(sc.imageUrl), label: `场景: ${truncateText(sc.location, 14)}` }
     }
+    const charRefs: Array<{ path: string | null; name: string }> = []
     for (const link of charLinks) {
-      if (refAbsPaths.length >= 2) break
+      if (charRefs.length >= 4) break
       const ch = charById.get(link.characterId)
       if (!ch) continue
       const st = link.stylingId ? (stylingsMap.get(ch.id) || []).find(s => s.id === link.stylingId) : null
       const url = st?.imageUrl || ch.imageUrl
-      if (url) refAbsPaths.push({ path: toAbsMediaPath(url), label: `角色: ${truncateText(ch.name, 14)}` })
+      if (url) charRefs.push({ path: toAbsMediaPath(url), name: ch.name })
     }
+    const charRefLabel = charRefs.length >= 2
+      ? `角色: ${charRefs.map(c => truncateText(c.name, 4)).join('+')}`
+      : charRefs.length === 1
+        ? `角色: ${truncateText(charRefs[0].name, 14)}`
+        : '无角色参考图'
 
     const badge = verdict === 'missing' ? 'MISSING' : verdict === 'fail' ? 'FAIL' : (hasAnchor ? 'SB+VLM OK' : 'SB READY')
     const badgeColor = verdict === 'missing' ? '#64748b' : verdict === 'fail' ? '#dc2626' : (hasAnchor ? '#059669' : '#2563eb')
@@ -850,7 +1081,9 @@ export async function inspectEpisodeStoryboards(
       badge,
       badgeColor,
       subline: truncateText(vp || sb.description || '', 118),
-      refAbsPaths,
+      sceneRef,
+      charRefs,
+      charRefLabel,
       sheetAbsPath: absSheet,
     })
   }
@@ -908,15 +1141,21 @@ export async function inspectEpisodeStoryboards(
         left: padX,
       })
 
-      for (let i = 0; i < 2; i++) {
-        const ref = job.refAbsPaths[i]
-        const buf = await renderCellBuffer(ref?.path || null, refW, cellH, i === 0 ? '无场景参考图' : '无角色参考图')
-        const overlaid = await sharp(buf)
-          .composite([{ input: makeFrameOverlaySvg(refW, cellH, ref?.label || `参考 ${i + 1}`, true), top: 0, left: 0 }])
-          .jpeg({ quality: 88 })
-          .toBuffer()
-        composites.push({ input: overlaid, top: rowTop + rowBannerH + 4, left: padX + i * (refW + gapX) })
-      }
+      const sceneBuf = await renderCellBuffer(job.sceneRef?.path || null, refW, cellH, '无场景参考图')
+      const sceneOverlaid = await sharp(sceneBuf)
+        .composite([{ input: makeFrameOverlaySvg(refW, cellH, job.sceneRef?.label || '场景参考图', true), top: 0, left: 0 }])
+        .jpeg({ quality: 88 })
+        .toBuffer()
+      composites.push({ input: sceneOverlaid, top: rowTop + rowBannerH + 4, left: padX })
+
+      const charBuf = job.charRefs.length >= 2
+        ? await renderMultiRefCellBuffer(job.charRefs, refW, cellH, '无角色参考图')
+        : await renderCellBuffer(job.charRefs[0]?.path || null, refW, cellH, '无角色参考图')
+      const charOverlaid = await sharp(charBuf)
+        .composite([{ input: makeFrameOverlaySvg(refW, cellH, job.charRefLabel, true), top: 0, left: 0 }])
+        .jpeg({ quality: 88 })
+        .toBuffer()
+      composites.push({ input: charOverlaid, top: rowTop + rowBannerH + 4, left: padX + (refW + gapX) })
 
       const sheetBuf = await renderCellBuffer(job.sheetAbsPath, sheetW, cellH, '尚未生成多格分镜故事板')
       const sheetOverlaid = await sharp(sheetBuf)

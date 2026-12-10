@@ -78,3 +78,42 @@ test('Tuotu Office relay has a dedicated brand panel separated from custom AI co
   assert.match(modelSelect, /自定义 \/ 第三方直连/)
   assert.match(episode, /isTuotu:\s*tuotu/)
 })
+
+test('Create Project modal links drama language to live-action style defaults while preserving manual override', () => {
+  const indexVue = read('../app/pages/index.vue')
+  assert.match(indexVue, /function preferredLiveStyleForLanguage\(lang, presets\)/)
+  assert.match(indexVue, /live-western/)
+  assert.match(indexVue, /live-urban/)
+  assert.match(indexVue, /const styleManuallyTouched = ref\(false\)/)
+  assert.match(indexVue, /@update:model-value="onManualStyleSelect"/)
+  assert.match(indexVue, /function openCreateDialog\(\)/)
+})
+
+test('StoryboardBlueprintPanel supports sequence scene-state lock, character posture lock, and one-click sequence sync', () => {
+  const panel = read('../app/components/episode/StoryboardBlueprintPanel.vue')
+  const episode = read('../app/views/drama/episode.vue')
+  const useApi = read('../app/composables/useApi.ts')
+
+  assert.match(panel, /draftPlan\.sub_zone/)
+  assert.match(panel, /draftPlan\.crowd_state/)
+  assert.match(panel, /draftPlan\.camera_axis/)
+  assert.match(panel, /draftPlan\.background_behind_subject/)
+  assert.match(panel, /v-model="el\.posture"/)
+  assert.match(panel, /syncSequenceCanvasPlan/)
+  assert.match(episode, /syncShotSequenceStaging/)
+  assert.match(useApi, /syncSequenceStaging/)
+})
+
+test('Episode Studio groups shots by sequence/sub-zone, enforces prev_tail_gate in UI, and exposes staging canvas quick trigger', () => {
+  const episode = read('../app/views/drama/episode.vue')
+  const panel = read('../app/components/episode/StoryboardBlueprintPanel.vue')
+
+  assert.match(episode, /const shotGroupBySequence = ref\(true\)/)
+  assert.match(episode, /const videoSequenceGroups = computed\(/)
+  assert.match(episode, /const selectedShotSequenceInfo = computed\(/)
+  assert.match(episode, /shot-seq-group/)
+  assert.match(episode, /shot-seq-cut-divider/)
+  assert.match(episode, /openSequenceStaging/)
+  assert.match(episode, /prev_tail_gate\?\.allowed === false/)
+  assert.match(panel, /defineExpose\(\{\s*openCanvasModal\s*\}\)/)
+})

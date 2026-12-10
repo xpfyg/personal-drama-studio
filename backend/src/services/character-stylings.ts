@@ -50,6 +50,6 @@ export async function serializeCharactersWithStylings(chars: CharacterRow[]) {
 export function buildAnchoredStylingImagePrompt(basePrompt: string, hasReferencePortrait: boolean): string {
   const clean = (basePrompt || '').trim()
   if (!hasReferencePortrait || !clean) return clean
-  const anchorDirective = 'Strictly preserve the exact same facial features, face structure, eye shape, age impression, and body proportions of the character from the reference turnaround sheet; only replace hairstyle, clothing, makeup, and accessories with the new styling'
+  const anchorDirective = 'Strictly preserve the exact same facial features, face structure, eye shape, age impression, and body proportions of the character from the reference character sheet; only replace hairstyle, clothing, makeup, and accessories with the new styling'
   return `${anchorDirective}, ${clean}`
 }

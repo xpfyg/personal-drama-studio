@@ -41,7 +41,7 @@ const MODEL_PROVIDER_HINTS: [RegExp, string][] = [
   [/claude/i, 'claude'],
   [/gemini/i, 'gemini'],
   [/kimi|moonshot/i, 'moonshot'],
-  [/qwen|^wan[\d.-]/i, 'qwen'],
+  [/qwen|^wan[\d.-]|^happywan/i, 'qwen'],
   [/glm|zhipu|chatglm/i, 'zhipu'],
   [/^(?:doubao-)?(?:seedream|seedance)/i, 'volcengine'],
   [/minimax/i, 'minimax'],

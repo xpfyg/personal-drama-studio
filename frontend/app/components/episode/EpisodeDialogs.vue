@@ -124,6 +124,36 @@
           <span>Firemux 预估费用</span>
           <strong class="mono" style="color:var(--accent-text, var(--accent))">{{ batchVideoEstimate.label }}</strong>
         </div>
+        <div class="batch-video-mode-box">
+          <div class="batch-video-mode-title">{{ isZh ? '视频生成策略（同集默认顺序链式）' : 'Video Generation Strategy' }}</div>
+          <div class="batch-video-mode-grid">
+            <button
+              type="button"
+              :class="['batch-mode-opt', { 'is-active': videoRenderMode === 'sequential' }]"
+              @click="$emit('update:videoRenderMode', 'sequential')"
+            >
+              <div class="batch-mode-opt-head">
+                <strong>{{ isZh ? '顺序链式生成' : 'Sequential Chain' }}</strong>
+                <span class="tag tag-accent">{{ isZh ? '默认推荐' : 'Default' }}</span>
+              </div>
+              <span class="batch-mode-opt-desc">
+                {{ isZh ? '按镜号逐镜生成，自动提取上一镜结尾帧衔接到下一镜提示词上下文与 @上一镜尾帧 参考图，动作与光影最连贯' : 'Renders shot-by-shot, extracting each ending frame into the next shot prompt & @PrevTail reference for maximum continuity' }}
+              </span>
+            </button>
+            <button
+              type="button"
+              :class="['batch-mode-opt', { 'is-active': videoRenderMode === 'concurrent' }]"
+              @click="$emit('update:videoRenderMode', 'concurrent')"
+            >
+              <div class="batch-mode-opt-head">
+                <strong>{{ isZh ? '并发快速生成' : 'Concurrent Batch' }}</strong>
+              </div>
+              <span class="batch-mode-opt-desc">
+                {{ isZh ? '多镜同时下发渲染，速度最快（仅复用已有角色/场景定妆卡，不等待前镜尾帧衔接）' : 'Submits all shots in parallel for maximum speed without waiting for previous ending frames' }}
+              </span>
+            </button>
+          </div>
+        </div>
         <p class="batch-video-note">{{ t('episode.vid.confirmNote') }}</p>
       </div>
       <footer class="dialog-foot">
@@ -152,6 +182,7 @@ const props = defineProps<{
   batchVideoEstimate?: { usd: number; cny: number; label: string; breakdown: string } | null
   effectiveVideoModelLabel: string
   episodeResolutionLabel: string
+  videoRenderMode?: 'sequential' | 'concurrent'
   formatHistoryTime: (iso: string) => string
 }>()
 
@@ -163,9 +194,11 @@ defineEmits<{
   (e: 'saveAssetCreate'): void
   (e: 'closeBatchConfirm'): void
   (e: 'confirmBatchVideos'): void
+  (e: 'update:videoRenderMode', mode: 'sequential' | 'concurrent'): void
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const isZh = computed(() => String(locale.value || '').startsWith('zh'))
 
 const shotVideoUrl = computed(() => {
   const s = props.previewShot

@@ -4,7 +4,7 @@
  * 官方协议：
  * - POST /api/v1/services/aigc/video-generation/video-synthesis
  * - GET  /api/v1/tasks/{task_id}
- * - 仅支持 wan3.0-video-prime / wan3.0-video
+ * - 支持 wan3.0-video-prime / wan3.0-video / happywan-prime 等 Wan 3.0 系列模型
  * - 请求体为 { model, input: { prompt, media }, parameters }
  * - 异步响应为 { output: { task_id, task_status }, request_id }
  */
@@ -18,7 +18,11 @@ import type {
 } from './types'
 import { joinProviderUrl } from './url'
 
-const SUPPORTED_MODELS = new Set(['wan3.0-video-prime', 'wan3.0-video'])
+const SUPPORTED_MODELS = new Set(['wan3.0-video-prime', 'wan3.0-video', 'happywan-prime', 'happywan'])
+
+function isSupportedWan3Model(model: string): boolean {
+  return SUPPORTED_MODELS.has(model) || /^(?:wan3\.0-video|happywan)(?:-[\w.]+)?$/i.test(model)
+}
 const DEFAULT_MODEL = 'wan3.0-video'
 const PROMPT_MAX_CHARS = 20_000
 const MAX_SEED = 2_147_483_647
@@ -92,8 +96,8 @@ export class AliyunWanVideoAdapter implements VideoProviderAdapter {
 
   buildGenerateRequest(config: AIConfig, record: VideoGenerationRecord): ProviderRequest {
     const model = cleanUrl(record.model || config.model || DEFAULT_MODEL)
-    if (!SUPPORTED_MODELS.has(model)) {
-      throw new Error(`Wan 3.0 仅支持 wan3.0-video-prime 或 wan3.0-video，当前: ${model}`)
+    if (!isSupportedWan3Model(model)) {
+      throw new Error(`Wan 3.0 仅支持 wan3.0-video / wan3.0-video-prime / happywan* 系列模型，当前: ${model}`)
     }
 
     // 官方对超过 20000 字符的部分自动截断；同时将项目内部 @图片N / 音色参考音频N 标记转为官方的 图N / 音频N 引用。

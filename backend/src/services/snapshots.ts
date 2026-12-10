@@ -21,12 +21,15 @@ interface StoryboardSnapshotItem {
   result: string | null
   atmosphere: string | null
   imagePrompt: string | null
+  blockingPrompt?: string | null
   videoPrompt: string | null
   bgmPrompt: string | null
   soundEffect: string | null
   description: string | null
   duration: number | null
   composedImage: string | null
+  blockingImage?: string | null
+  stagingJson?: string | null
   firstFrameImage: string | null
   lastFrameImage: string | null
   referenceImages: string | null
@@ -126,12 +129,15 @@ export async function captureStoryboardsSnapshot(episodeId: number, label = '重
       result: sb.result,
       atmosphere: sb.atmosphere,
       imagePrompt: sb.imagePrompt,
+      blockingPrompt: sb.blockingPrompt ?? null,
       videoPrompt: sb.videoPrompt,
       bgmPrompt: sb.bgmPrompt,
       soundEffect: sb.soundEffect,
       description: sb.description,
       duration: sb.duration,
       composedImage: sb.composedImage,
+      blockingImage: sb.blockingImage ?? null,
+      stagingJson: sb.stagingJson ?? null,
       firstFrameImage: sb.firstFrameImage,
       lastFrameImage: sb.lastFrameImage,
       referenceImages: sb.referenceImages,
@@ -241,12 +247,15 @@ export async function restoreEpisodeSnapshot(episodeId: number, snapshotId: numb
           result: item.result,
           atmosphere: item.atmosphere,
           imagePrompt: item.imagePrompt,
+          blockingPrompt: item.blockingPrompt ?? null,
           videoPrompt: item.videoPrompt,
           bgmPrompt: item.bgmPrompt,
           soundEffect: item.soundEffect,
           description: item.description,
           duration: item.duration ?? 10,
           composedImage: item.composedImage,
+          blockingImage: item.blockingImage ?? null,
+          stagingJson: item.stagingJson ?? null,
           firstFrameImage: item.firstFrameImage,
           lastFrameImage: item.lastFrameImage,
           referenceImages: item.referenceImages,

@@ -107,3 +107,21 @@ test('sanitizeRewrittenVideoPrompt strips invalid #tokens while preserving valid
   assert.equal(resolved.hasVoiceReferences, true)
   assert.deepEqual(resolved.audioUrls, ['static/voices/leo.mp3'])
 })
+
+test('sanitizeRewrittenVideoPrompt auto-restores missing #CharacterName voice tags when VLM omits #', () => {
+  const raw = '@故事板，@出租屋，@小舟\n[0s-5s] 小舟（发干）说：「……什么叫对人类的最后确认？」\n[5s-10s] AI面试官说：「依法告知：该岗位取消。」'
+  const clean = sanitizeRewrittenVideoPrompt(raw, {
+    validVoiceNames: new Set(['小舟', 'AI面试官']),
+    hasStoryboardImage: true,
+    language: 'zh',
+    description: '【镜头1】小舟说：「……什么叫对人类的最后确认？」【镜头2】AI面试官说：「依法告知：该岗位取消。」',
+  })
+  assert.ok(clean.includes('#小舟'), `expected #小舟 restored in: ${clean}`)
+  assert.ok(clean.includes('#AI面试官'), `expected #AI面试官 restored in: ${clean}`)
+  const resolved = resolveVoiceMentions(clean, [
+    { name: '小舟', voiceAudioUrl: 'static/uploads/xiaozhou.mp3', bound: true },
+    { name: 'AI面试官', voiceAudioUrl: 'static/uploads/ai.mp3', bound: true },
+  ])
+  assert.equal(resolved.hasVoiceReferences, true)
+  assert.equal(resolved.audioUrls.length, 2)
+})

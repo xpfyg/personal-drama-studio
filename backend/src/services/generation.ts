@@ -13,19 +13,23 @@ import { isMediaRelayReady, uploadLocalMediaToRelay } from './media-relay.js'
 import { getActiveConfig, getConfigById } from './ai.js'
 import { now } from '../utils/response.js'
 import { downloadFile, fetchImageAsCompressedDataUrl, generateImageThumb, readImageAsCompressedDataUrl, readImageAsDataUrl, saveBase64Image } from '../utils/storage.js'
-import { extractVideoPoster } from '../utils/video-poster.js'
+import { extractVideoPoster, extractVideoTailFrame } from '../utils/video-poster.js'
 import { getImageAdapter, getVideoAdapter } from './adapters/registry.js'
 import type { AIConfig } from './adapters/types.js'
 import { calculateFiremuxImageCost, calculateFiremuxVideoCost, isFiremuxBaseUrl, type FiremuxCostResult } from './firemux-pricing.js'
 import { signPublicStaticUrl } from '../middleware/auth.js'
 import { buildChannelKey, defaultConcurrencyLimit, isChannelTaskActive, scheduleChannelTask } from './task-queue.js'
 import { logTaskError, logTaskPayload, logTaskProgress, logTaskStart, logTaskSuccess, logTaskWarn, redactUrl } from '../utils/task-logger.js'
-import { triggerAutoStoryboardPromptRewrite } from './storyboard-pipeline.js'
+import { generateStoryboardSheet, triggerAutoStoryboardPromptRewrite } from './storyboard-pipeline.js'
 
 type TaskType = 'image' | 'video'
 
 const activeTasks = new Set<number>()
 const videoSubmissions = new Set<number>()
+
+export function isGenerationTaskActive(id: number): boolean {
+  return activeTasks.has(id) || isChannelTaskActive(id)
+}
 
 function enqueueGenerationTask(id: number, type: TaskType, config: AIConfig, job: () => Promise<void>) {
   if (activeTasks.has(id) || isChannelTaskActive(id)) return
@@ -82,6 +86,7 @@ interface GenerateImageParams {
   frameType?: string
   configId?: number
   autoRewritePrompt?: boolean
+  autoGenerateStoryboard?: boolean
   visionModel?: string
   visionConfigId?: number
 }
@@ -133,6 +138,7 @@ export async function generateImage(params: GenerateImageParams): Promise<number
     stylingId: params.stylingId,
     referenceImages: params.referenceImages,
     autoRewritePrompt: params.autoRewritePrompt,
+    autoGenerateStoryboard: params.autoGenerateStoryboard,
     visionModel: params.visionModel,
     visionConfigId: params.visionConfigId,
   })
@@ -657,8 +663,24 @@ export async function writeBackImageAssets(record: SysTaskRecord, localPath: str
       const sbUpdate: Record<string, any> = { updatedAt: now() }
       if (frameType === 'first_frame') sbUpdate.firstFrameImage = localPath
       else if (frameType === 'last_frame') sbUpdate.lastFrameImage = localPath
+      else if (frameType === 'blocking') sbUpdate.blockingImage = localPath
       else sbUpdate.composedImage = localPath
       await db.update(schema.storyboards).set(sbUpdate).where(eq(schema.storyboards.id, record.storyboardId))
+      // 站位骨架图（图2）落盘后，若开启了联动绘制分镜故事板，自动接力生成图1 叙事多格分镜故事板
+      if (frameType === 'blocking' && params.autoGenerateStoryboard === true) {
+        void generateStoryboardSheet(record.storyboardId, {
+          model: record.model || undefined,
+          configId: record.configId ?? undefined,
+          autoRewritePrompt: params.autoRewritePrompt !== false,
+          visionModel: params.visionModel,
+          visionConfigId: params.visionConfigId,
+        }).catch((err: any) => {
+          logTaskError('ImageTask', 'blocking-chain-storyboard-failed', {
+            storyboardId: record.storyboardId,
+            error: err?.message,
+          })
+        })
+      }
       // 故事板成图落盘后，若开启了自动重写提示词，立即异步接力调用 VLM 看图精写高密度 video_prompt
       if (frameType === 'composed' && params.autoRewritePrompt === true) {
         void triggerAutoStoryboardPromptRewrite(record.storyboardId, {
@@ -686,10 +708,11 @@ export async function writeBackImageAssets(record: SysTaskRecord, localPath: str
   }
 }
 
-/** 分镜图片回写的帧位：首帧/尾帧/合成图写不同列，只有同帧位才互相覆盖 */
-function imageFrameSlot(frameType: unknown): 'first_frame' | 'last_frame' | 'composed' {
+/** 分镜图片回写的帧位：首帧/尾帧/站位骨架/合成图写不同列，只有同帧位才互相覆盖 */
+function imageFrameSlot(frameType: unknown): 'first_frame' | 'last_frame' | 'blocking' | 'composed' {
   if (frameType === 'first_frame') return 'first_frame'
   if (frameType === 'last_frame') return 'last_frame'
+  if (frameType === 'blocking') return 'blocking'
   return 'composed'
 }
 
@@ -700,7 +723,7 @@ function imageFrameSlot(frameType: unknown): 'first_frame' | 'last_frame' | 'com
  * 图片回写原先没有：同一资产同时提交两次生图时，先完成的旧任务会把新结果覆盖回旧图。
  * 同一分镜的不同帧位写不同列，互不覆盖，仍各自回写。
  */
-async function hasNewerImageTask(record: SysTaskRecord, condition: SQL<unknown>, frameType?: 'first_frame' | 'last_frame' | 'composed'): Promise<boolean> {
+async function hasNewerImageTask(record: SysTaskRecord, condition: SQL<unknown>, frameType?: 'first_frame' | 'last_frame' | 'blocking' | 'composed'): Promise<boolean> {
   const rows = await db.select({ id: schema.sysTask.id, params: schema.sysTask.params })
     .from(schema.sysTask)
     .where(and(eq(schema.sysTask.type, 'image'), gt(schema.sysTask.id, record.id), condition))
@@ -758,12 +781,18 @@ async function handleVideoComplete(
       ? record.localPath : await downloadVideo(videoUrl, record.id, { headers: downloadHeaders })
     await db.update(schema.sysTask).set({ localPath, stage: 'saving', updatedAt: now() }).where(eq(schema.sysTask.id, record.id))
     await extractVideoPoster(localPath)
+    const tailFramePath = await extractVideoTailFrame(localPath)
     // 完成状态与业务回写原子提交；恢复旧任务不能覆盖用户后来生成的视频。
     db.transaction(tx => {
       const newer = record.storyboardId ? tx.select({ id: schema.sysTask.id }).from(schema.sysTask)
         .where(and(eq(schema.sysTask.storyboardId, record.storyboardId), eq(schema.sysTask.type, 'video'), gt(schema.sysTask.id, record.id))).get() : null
       if (record.storyboardId && !newer) tx.update(schema.storyboards)
-        .set({ videoUrl: localPath, duration: duration || undefined, updatedAt: now() })
+        .set({
+          videoUrl: localPath,
+          ...(tailFramePath ? { lastFrameImage: tailFramePath } : {}),
+          duration: duration || undefined,
+          updatedAt: now(),
+        })
         .where(eq(schema.storyboards.id, record.storyboardId)).run()
       tx.update(schema.sysTask).set({
         localPath,
@@ -904,7 +933,7 @@ async function normalizeReferenceImages(refs: string[] | null | undefined): Prom
     return value
   }))
 
-  return normalized.filter((item): item is string => !!item).slice(0, 6)
+  return normalized.filter((item): item is string => !!item).slice(0, 8)
 }
 
 async function normalizeVideoReferenceUrl(value: string | null | undefined): Promise<string | null> {

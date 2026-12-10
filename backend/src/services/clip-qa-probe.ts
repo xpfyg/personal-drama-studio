@@ -15,8 +15,10 @@ import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { ffmpeg, checkFfmpegSuite } from '../utils/ffmpeg.js'
 import { probeClipStream } from './ffmpeg-merge.js'
 import { extractDialogueFromDescription, splitDialogueIntoShortClauses } from './subtitle.js'
-import { inferMoodFromSceneText, listBgmTracks } from './bgm-library.js'
+import { inferMoodFromSceneText, listBgmTracks, selectBestBgmTrack } from './bgm-library.js'
+import { buildAutoSfxClipsForTimeline, listSfxTracks } from './sfx-library.js'
 import { getActiveConfig, getTextProviderBaseUrl } from './ai.js'
+import { resolveVisionModelCandidates } from './storyboard-pipeline.js'
 import {
   DEFAULT_DUCKING_CONFIG,
   clamp,
@@ -142,8 +144,12 @@ export async function runFfmpegSignalProbe(absPath: string, durationSec: number,
   }
 }
 
-/** 尝试调用 OpenAI 兼容 /audio/transcriptions 获取词级/段级时间戳（仅在端点支持时生效，失败静默降级） */
-async function tryCloudAsrSegments(absPath: string): Promise<{ start: number; end: number; text: string }[] | null> {
+/** 尝试调用 OpenAI 兼容 /audio/transcriptions 或多模态 omni 听音模型获取精准人声段级时间戳（失败静默降级） */
+async function tryCloudAsrSegments(
+  absPath: string,
+  durationSec = 10,
+  expectedDialogue: { speaker?: string; text: string }[] = [],
+): Promise<{ start: number; end: number; text: string }[] | null> {
   try {
     const cfg = await getActiveConfig('text')
     if (!cfg || !cfg.apiKey) return null
@@ -168,28 +174,105 @@ async function tryCloudAsrSegments(absPath: string): Promise<{ start: number; en
       })
       const buf = await fsp.readFile(tmpAudio)
       const base = getTextProviderBaseUrl(cfg).replace(/\/+$/, '')
-      const fd = new FormData()
-      fd.append('file', new Blob([buf], { type: 'audio/mpeg' }), 'clip.mp3')
-      fd.append('model', 'whisper-1')
-      fd.append('response_format', 'verbose_json')
 
-      const resp = await fetch(`${base}/audio/transcriptions`, {
+      // 1) 优先尝试标准 /audio/transcriptions (whisper-1)
+      try {
+        const fd = new FormData()
+        fd.append('file', new Blob([buf], { type: 'audio/mpeg' }), 'clip.mp3')
+        fd.append('model', 'whisper-1')
+        fd.append('response_format', 'verbose_json')
+
+        const resp = await fetch(`${base}/audio/transcriptions`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${cfg.apiKey}` },
+          body: fd,
+          signal: AbortSignal.timeout(6_000),
+        })
+        if (resp.ok) {
+          const json: any = await resp.json()
+          const segs = Array.isArray(json?.segments) ? json.segments : []
+          if (segs.length) {
+            return segs
+              .map((s: any) => ({
+                start: Number(s.start) || 0,
+                end: Number(s.end) || 0,
+                text: String(s.text || '').trim(),
+              }))
+              .filter((s: any) => s.end > s.start && s.text)
+          }
+        }
+      } catch { /* fallback to omni audio */ }
+
+      // 2) 回退到已配置的全模态听音模型（如 qwen3.8-omni-flash / qwen3.5-omni-plus）直接听音频拿精确说话起止秒数
+      const textRows = (await db.select().from(schema.aiServiceConfigs)
+        .where(eq(schema.aiServiceConfigs.serviceType, 'text')))
+        .filter(r => r.isActive && (r.provider || '').toLowerCase() === 'openai')
+        .sort((a, b) => (b.priority || 0) - (a.priority || 0))
+      let omniCfg: { baseUrl: string; apiKey: string; model: string } | null = null
+      for (const row of textRows) {
+        let models: string[] = []
+        try {
+          const parsed = row.model ? JSON.parse(row.model) : []
+          models = Array.isArray(parsed) ? parsed.map(String) : []
+        } catch {}
+        const omni = models.find(m => /omni-flash/i.test(m) && !/realtime/i.test(m))
+          || models.find(m => /omni/i.test(m) && !/realtime/i.test(m))
+        if (omni) {
+          omniCfg = { baseUrl: row.baseUrl, apiKey: row.apiKey, model: omni }
+          break
+        }
+      }
+      if (!omniCfg) return null
+
+      const dataUrl = `data:audio/mp3;base64,${buf.toString('base64')}`
+      const refLines = expectedDialogue.map(d => `${d.speaker ? `${d.speaker}: ` : ''}${d.text}`).join(' / ')
+      const omniBase = getTextProviderBaseUrl({
+        provider: 'openai',
+        baseUrl: omniCfg.baseUrl,
+        apiKey: omniCfg.apiKey,
+        model: omniCfg.model,
+      }).replace(/\/+$/, '')
+
+      const omniResp = await fetch(`${omniBase}/chat/completions`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.apiKey}` },
-        body: fd,
-        signal: AbortSignal.timeout(10_000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${omniCfg.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: omniCfg.model,
+          temperature: 0.1,
+          max_tokens: 1500,
+          messages: [{
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `请仔细听这段总长 ${durationSec.toFixed(2)} 秒的短剧音频。只标记真实有人开口说台词的时间段（忽略敲门声、推门声、脚步声、提示音、鼓掌、静音和环境底噪）。参考剧本台词：${refLines || '无'}。请仅输出一个合法 JSON 数组，格式：[{"start":0.5,"end":2.3,"text":"实际听到的台词"}]，不要输出其他任何说明文字。`,
+              },
+              {
+                type: 'input_audio',
+                input_audio: { data: dataUrl, format: 'mp3' },
+              },
+            ],
+          }],
+        }),
+        signal: AbortSignal.timeout(30_000),
       })
-      if (!resp.ok) return null
-      const json: any = await resp.json()
-      const segs = Array.isArray(json?.segments) ? json.segments : []
-      if (!segs.length) return null
-      return segs
+      if (!omniResp.ok) return null
+      const omniJson: any = await omniResp.json()
+      const rawContent = String(omniJson?.choices?.[0]?.message?.content || '').trim()
+      const arrMatch = rawContent.match(/\[[\s\S]*\]/)
+      if (!arrMatch) return null
+      const parsed = JSON.parse(arrMatch[0])
+      if (!Array.isArray(parsed) || !parsed.length) return null
+      return parsed
         .map((s: any) => ({
-          start: Number(s.start) || 0,
-          end: Number(s.end) || 0,
+          start: clamp(Number(s.start) || 0, 0, durationSec),
+          end: clamp(Number(s.end) || 0, 0, durationSec),
           text: String(s.text || '').trim(),
         }))
-        .filter((s: any) => s.end > s.start && s.text)
+        .filter((s: any) => s.end > s.start + 0.12 && s.text)
     } finally {
       await fsp.rm(tmpAudio, { force: true }).catch(() => {})
     }
@@ -198,21 +281,15 @@ async function tryCloudAsrSegments(absPath: string): Promise<{ start: number; en
   }
 }
 
-/** 尝试对 3x3 胶片网格图进行视觉 VLM 审片（仅当配置了多模态视觉模型时执行，纯文本模型自动跳过） */
+/** 尝试对 3x3 胶片网格图进行视觉 VLM 审片（自动从已启用配置中选取多模态视觉模型，不受纯文本主模型限制） */
 async function tryVisualContactSheetQa(
   absPath: string,
   durationSec: number,
   description: string,
 ): Promise<{ visualScore: number; usable: boolean; recommendedOutSec?: number; note: string } | null> {
   try {
-    const cfg = await getActiveConfig('text')
-    if (!cfg || !cfg.apiKey) return null
-    const provider = cfg.provider.toLowerCase()
-    const model = cfg.model || ''
-    const isVisionCapable =
-      provider === 'gemini' ||
-      /gpt-4o|gpt-4\.1|vision|vl|gemini|claude-3|claude-sonnet|claude-4|qwen(?:3\.[5-9]|4)|omni/i.test(model)
-    if (!isVisionCapable) return null
+    const candidates = await resolveVisionModelCandidates()
+    if (!candidates.length) return null
 
     const tempDir = path.join(STORAGE_ROOT, 'temp')
     await fsp.mkdir(tempDir, { recursive: true })
@@ -229,70 +306,104 @@ async function tryVisualContactSheetQa(
       })
       if (!fs.existsSync(sheetPath)) return null
       const imgB64 = (await fsp.readFile(sheetPath)).toString('base64')
-      const base = getTextProviderBaseUrl(cfg).replace(/\/+$/, '')
+      const promptStr = `这是一段 ${durationSec.toFixed(1)} 秒短剧分镜按时间均匀抽取的 3x3 胶片网格图（左上到右下）。预期描述：${description.slice(0, 300)}。请仅输出一行 JSON：{"visualScore":1到10,"usable":true或false,"recommendedOutSec":可选数字或null,"note":"20字以内中文评语"}`
 
-      if (provider === 'gemini') {
-        const url = `${base}/models/${model}:generateContent`
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: { 'x-goog-api-key': cfg.apiKey, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{
-              parts: [
-                {
-                  text: `这是一段 ${durationSec.toFixed(1)} 秒短剧分镜按时间均匀抽取的 3x3 胶片网格图（从左上到右下）。预期分镜描述：${description.slice(0, 300)}。请仅输出一行 JSON：{"visualScore":1到10,"usable":true或false,"recommendedOutSec":可选数字或null,"note":"20字以内中文评语"}`,
-                },
-                { inlineData: { mimeType: 'image/jpeg', data: imgB64 } },
-              ],
-            }],
-          }),
-          signal: AbortSignal.timeout(15_000),
-        })
-        if (!resp.ok) return null
-        const json: any = await resp.json()
-        const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || ''
-        const m = raw.match(/\{[\s\S]*\}/)
-        if (!m) return null
-        const parsed = JSON.parse(m[0])
-        return {
-          visualScore: clamp(Number(parsed.visualScore) || 7, 1, 10),
-          usable: parsed.usable !== false,
-          recommendedOutSec: Number.isFinite(Number(parsed.recommendedOutSec)) ? Number(parsed.recommendedOutSec) : undefined,
-          note: String(parsed.note || '').trim(),
-        }
-      }
+      for (const cand of candidates.slice(0, 2)) {
+        const cfg = cand.config
+        const model = cand.model
+        if (!cfg.apiKey) continue
+        const provider = String(cfg.provider || '').toLowerCase()
+        const base = getTextProviderBaseUrl(cfg).replace(/\/+$/, '')
 
-      if (provider === 'openai') {
-        const resp = await fetch(`${base}/chat/completions`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model,
-            max_tokens: 200,
-            messages: [{
-              role: 'user',
-              content: [
-                {
-                  type: 'text',
-                  text: `这是一段 ${durationSec.toFixed(1)} 秒短剧分镜按时间均匀抽取的 3x3 胶片网格图（左上到右下）。预期描述：${description.slice(0, 300)}。请仅输出一行 JSON：{"visualScore":1到10,"usable":true或false,"recommendedOutSec":可选数字或null,"note":"20字以内中文评语"}`,
-                },
-                { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imgB64}` } },
-              ],
-            }],
-          }),
-          signal: AbortSignal.timeout(15_000),
-        })
-        if (!resp.ok) return null
-        const json: any = await resp.json()
-        const raw = json?.choices?.[0]?.message?.content || ''
-        const m = raw.match(/\{[\s\S]*\}/)
-        if (!m) return null
-        const parsed = JSON.parse(m[0])
-        return {
-          visualScore: clamp(Number(parsed.visualScore) || 7, 1, 10),
-          usable: parsed.usable !== false,
-          recommendedOutSec: Number.isFinite(Number(parsed.recommendedOutSec)) ? Number(parsed.recommendedOutSec) : undefined,
-          note: String(parsed.note || '').trim(),
+        try {
+          let raw = ''
+          if (provider === 'gemini') {
+            const url = `${base}/models/${model}:generateContent`
+            const resp = await fetch(url, {
+              method: 'POST',
+              headers: { 'x-goog-api-key': cfg.apiKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{
+                  parts: [
+                    { text: promptStr },
+                    { inlineData: { mimeType: 'image/jpeg', data: imgB64 } },
+                  ],
+                }],
+              }),
+              signal: AbortSignal.timeout(25_000),
+            })
+            if (!resp.ok) continue
+            const json: any = await resp.json()
+            raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || ''
+          } else if (provider === 'anthropic') {
+            const resp = await fetch(`${base}/messages`, {
+              method: 'POST',
+              headers: {
+                'x-api-key': cfg.apiKey,
+                'anthropic-version': '2023-06-01',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                model,
+                max_tokens: 400,
+                messages: [{
+                  role: 'user',
+                  content: [
+                    { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imgB64 } },
+                    { type: 'text', text: promptStr },
+                  ],
+                }],
+              }),
+              signal: AbortSignal.timeout(25_000),
+            })
+            if (!resp.ok) continue
+            const json: any = await resp.json()
+            raw = (json?.content || []).map((c: any) => c?.text || '').join('')
+          } else {
+            const buildPayload = (withThinkingFlag: boolean) => ({
+              model,
+              max_tokens: 400,
+              ...(withThinkingFlag && /qwen/i.test(model) ? { enable_thinking: false } : {}),
+              messages: [{
+                role: 'user',
+                content: [
+                  { type: 'text', text: promptStr },
+                  { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imgB64}` } },
+                ],
+              }],
+            })
+            let resp = await fetch(`${base}/chat/completions`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify(buildPayload(true)),
+              signal: AbortSignal.timeout(25_000),
+            })
+            if (resp.status === 400) {
+              const errTxt = await resp.clone().text().catch(() => '')
+              if (/enable_thinking|thinking/i.test(errTxt)) {
+                resp = await fetch(`${base}/chat/completions`, {
+                  method: 'POST',
+                  headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
+                  body: JSON.stringify(buildPayload(false)),
+                  signal: AbortSignal.timeout(25_000),
+                })
+              }
+            }
+            if (!resp.ok) continue
+            const json: any = await resp.json()
+            raw = json?.choices?.[0]?.message?.content || ''
+          }
+          const m = raw.match(/\{[\s\S]*\}/)
+          if (!m) continue
+          const parsed = JSON.parse(m[0])
+          return {
+            visualScore: clamp(Number(parsed.visualScore) || 7, 1, 10),
+            usable: parsed.usable !== false,
+            recommendedOutSec: Number.isFinite(Number(parsed.recommendedOutSec)) ? Number(parsed.recommendedOutSec) : undefined,
+            note: String(parsed.note || '').trim(),
+          }
+        } catch {
+          continue
         }
       }
       return null
@@ -365,7 +476,7 @@ function alignScriptClausesToWindows(
 /** 探测单个分镜视频的三层 QA 指标与推荐剪辑点 */
 export async function probeStoryboardClipQa(
   sb: typeof schema.storyboards.$inferSelect,
-  options: { enableCloudProbe?: boolean } = {},
+  options: { enableCloudProbe?: boolean; isEndingHookShot?: boolean } = {},
 ): Promise<ClipQaReportItem> {
   const videoUrl = sb.videoUrl || sb.composedVideoUrl || ''
   const absPath = videoUrl ? toAbsPath(videoUrl) : ''
@@ -423,7 +534,7 @@ export async function probeStoryboardClipQa(
   let asrSource: 'cloud_asr' | 'acoustic_envelope' | 'none' = probe.hasAudio ? 'acoustic_envelope' : 'none'
   let speechWindows = signals.vocalBursts
   if (options.enableCloudProbe !== false && expectedDialogue.length > 0 && probe.hasAudio) {
-    const cloudSegs = await tryCloudAsrSegments(absPath)
+    const cloudSegs = await tryCloudAsrSegments(absPath, durationSec, expectedDialogue)
     if (cloudSegs && cloudSegs.length > 0) {
       asrSource = 'cloud_asr'
       speechWindows = cloudSegs.map(s => ({ start: s.start, end: s.end }))
@@ -476,47 +587,83 @@ export async function probeStoryboardClipQa(
       inSec = Math.min(0.2, Math.max(0, firstVoice - 0.2))
     }
 
-    // 台词结束后留 0.55s 情绪余韵，切掉多余发呆/乱动尾巴
-    let targetOut = Math.min(durationSec, lastVoice + 0.55)
-    if (orphanTailCutSec !== null && orphanTailCutSec > lastVoice + 0.15) {
-      targetOut = Math.min(targetOut, orphanTailCutSec - 0.08)
-      notes.push(`剔除片尾碎闪切镜(${orphanTailCutSec.toFixed(2)}s)`)
-    }
-    if (tailFreeze && tailFreeze.start > lastVoice + 0.2) {
-      targetOut = Math.min(targetOut, tailFreeze.start + 0.1)
-      notes.push(`掐片尾静帧`)
-    }
-    if (vlmResult?.recommendedOutSec && vlmResult.recommendedOutSec > lastVoice + 0.15) {
-      targetOut = Math.min(targetOut, vlmResult.recommendedOutSec)
-    }
-    outSec = clamp(targetOut, inSec + 1.5, durationSec)
-    if (durationSec - outSec >= 0.45) {
-      notes.push(`掐片尾余白 ${(durationSec - outSec).toFixed(2)}s`)
+    const isEndingHook = Boolean(options.isEndingHookShot)
+    if (isEndingHook) {
+      // 压轴结尾钩子镜：严禁套用“台词后 0.55s 掐尾”，完整保留台词落音后的揭示动作与悬念余韵
+      let targetOut = durationSec
+      if (orphanTailCutSec !== null && orphanTailCutSec >= durationSec - 0.6 && orphanTailCutSec > lastVoice + 0.8) {
+        targetOut = Math.min(targetOut, orphanTailCutSec - 0.08)
+        notes.push(`剔除片尾碎闪切镜(${orphanTailCutSec.toFixed(2)}s)`)
+      }
+      if (tailFreeze && (tailFreeze.end - tailFreeze.start) > 2.8 && tailFreeze.start > lastVoice + 0.5) {
+        targetOut = Math.min(targetOut, tailFreeze.start + 1.8)
+        notes.push('保护片尾钩子定格余韵（保留 1.8s）')
+      }
+      outSec = clamp(targetOut, inSec + 1.5, durationSec)
+      if (outSec > lastVoice + 0.8) {
+        notes.push('保护片尾钩子完整余韵')
+      }
+    } else {
+      // 台词结束后留 0.55s 情绪余韵，切掉多余发呆/乱动尾巴
+      let targetOut = Math.min(durationSec, lastVoice + 0.55)
+      if (orphanTailCutSec !== null && orphanTailCutSec > lastVoice + 0.15) {
+        targetOut = Math.min(targetOut, orphanTailCutSec - 0.08)
+        notes.push(`剔除片尾碎闪切镜(${orphanTailCutSec.toFixed(2)}s)`)
+      }
+      if (tailFreeze && tailFreeze.start > lastVoice + 0.2) {
+        targetOut = Math.min(targetOut, tailFreeze.start + 0.1)
+        notes.push(`掐片尾静帧`)
+      }
+      if (vlmResult?.recommendedOutSec && vlmResult.recommendedOutSec > lastVoice + 0.15) {
+        targetOut = Math.min(targetOut, vlmResult.recommendedOutSec)
+      }
+      outSec = clamp(targetOut, inSec + 1.5, durationSec)
+      if (durationSec - outSec >= 0.45) {
+        notes.push(`掐片尾余白 ${(durationSec - outSec).toFixed(2)}s`)
+      }
     }
     speed = 1.0
   } else {
-    // 无台词镜头（空镜/环境/转场/情绪特写）：收紧首尾冗余并适度提速，拉紧短剧节奏
-    inSec = headFreeze ? Math.min(1.2, headFreeze.end) : Math.min(0.35, durationSec * 0.04)
-    let targetOut = durationSec - 0.35
-    if (orphanTailCutSec !== null) {
-      targetOut = Math.min(targetOut, orphanTailCutSec - 0.08)
-      notes.push(`剔除片尾碎闪(${orphanTailCutSec.toFixed(2)}s)`)
-    }
-    if (tailFreeze && tailFreeze.start > inSec + 2.0) {
-      targetOut = Math.min(targetOut, tailFreeze.start + 0.1)
-      notes.push('掐片尾静帧')
-    }
-    // 10s 以上纯氛围/无对白镜头收紧至核心 7.5s-9.2s 有效表演段
-    const maxNonDialogueSpan = durationSec >= 11 ? 8.6 : durationSec >= 8 ? 7.2 : durationSec
-    if (targetOut - inSec > maxNonDialogueSpan) {
-      targetOut = inSec + maxNonDialogueSpan
-      notes.push(`收紧无对白空镜至 ${(targetOut - inSec).toFixed(1)}s`)
-    }
-    outSec = clamp(targetOut, inSec + 2.0, durationSec)
-    // 场景交代或慢节奏空镜给予 1.15x 轻提速（最后压轴悬念镜保留 1.0x 压迫感）
-    if (signals.internalSceneCuts.length <= 2 && durationSec >= 10) {
-      speed = 1.15
-      notes.push('空镜 1.15x 提速')
+    const isEndingHook = Boolean(options.isEndingHookShot)
+    if (isEndingHook) {
+      // 压轴无对白结尾钩子镜：严禁强压时长或提速，完整保留悬念揭示与定格留白
+      inSec = headFreeze ? Math.min(0.6, headFreeze.end) : 0
+      let targetOut = durationSec
+      if (orphanTailCutSec !== null && orphanTailCutSec >= durationSec - 0.6) {
+        targetOut = Math.min(targetOut, orphanTailCutSec - 0.08)
+        notes.push(`剔除片尾碎闪(${orphanTailCutSec.toFixed(2)}s)`)
+      }
+      if (tailFreeze && (tailFreeze.end - tailFreeze.start) > 2.8 && tailFreeze.start > inSec + 2.0) {
+        targetOut = Math.min(targetOut, tailFreeze.start + 1.8)
+        notes.push('保护片尾钩子定格余韵（保留 1.8s）')
+      }
+      outSec = clamp(targetOut, inSec + 2.0, durationSec)
+      speed = 1.0
+      notes.push('压轴结尾钩子镜保持 1.0x 原速完整留白')
+    } else {
+      // 无台词镜头（空镜/环境/转场/情绪特写）：收紧首尾冗余并适度提速，拉紧短剧节奏
+      inSec = headFreeze ? Math.min(1.2, headFreeze.end) : Math.min(0.35, durationSec * 0.04)
+      let targetOut = durationSec - 0.35
+      if (orphanTailCutSec !== null) {
+        targetOut = Math.min(targetOut, orphanTailCutSec - 0.08)
+        notes.push(`剔除片尾碎闪(${orphanTailCutSec.toFixed(2)}s)`)
+      }
+      if (tailFreeze && tailFreeze.start > inSec + 2.0) {
+        targetOut = Math.min(targetOut, tailFreeze.start + 0.1)
+        notes.push('掐片尾静帧')
+      }
+      // 10s 以上纯氛围/无对白镜头收紧至核心 7.5s-9.2s 有效表演段
+      const maxNonDialogueSpan = durationSec >= 11 ? 8.6 : durationSec >= 8 ? 7.2 : durationSec
+      if (targetOut - inSec > maxNonDialogueSpan) {
+        targetOut = inSec + maxNonDialogueSpan
+        notes.push(`收紧无对白空镜至 ${(targetOut - inSec).toFixed(1)}s`)
+      }
+      outSec = clamp(targetOut, inSec + 2.0, durationSec)
+      // 场景交代或慢节奏空镜给予 1.15x 轻提速（最后压轴悬念镜保留 1.0x 压迫感）
+      if (signals.internalSceneCuts.length <= 2 && durationSec >= 10) {
+        speed = 1.15
+        notes.push('空镜 1.15x 提速')
+      }
     }
   }
 
@@ -581,11 +728,15 @@ export async function buildSmartEpisodeTimeline(
 
   if (!sbs.length) throw new Error('当前集还没有已生成的分镜视频')
 
-  // 按顺序探测所有分镜（并发 3 个避免 CPU 峰值过高）
+  // 按顺序探测所有分镜（并发 3 个避免 CPU 峰值过高）；最后一镜标记为压轴结尾钩子镜受保护
+  const lastSbId = sbs[sbs.length - 1]?.id
   const qaReport: ClipQaReportItem[] = []
   for (let i = 0; i < sbs.length; i += 3) {
     const batch = sbs.slice(i, i + 3)
-    const results = await Promise.all(batch.map(sb => probeStoryboardClipQa(sb, options)))
+    const results = await Promise.all(batch.map(sb => probeStoryboardClipQa(sb, {
+      ...options,
+      isEndingHookShot: sb.id === lastSbId,
+    })))
     qaReport.push(...results)
   }
 
@@ -656,48 +807,68 @@ export async function buildSmartEpisodeTimeline(
     bgmClips: [],
   })
 
-  // 情绪分段配乐：按相邻镜头情绪合并成 1~3 段自然音乐弧线
+  // 情绪分段配乐：按相邻镜头情绪合并成 1~3 段自然音乐弧线，结合 bgm_prompt/氛围/乐器标签精准选曲
   const allBgm = await listBgmTracks()
-  const pickBgmByMood = (mood: string) =>
-    allBgm.find(b => b.mood === mood && b.source !== 'builtin')
-    || allBgm.find(b => b.mood === mood)
-    || allBgm[0]
 
   const shotMoods = prelim.videoClips.map((clip, idx) => {
     const sb = sbs[idx]
+    const bgmHint = sb.bgmPrompt || ''
+    const sceneText = [sb.title, sb.location, sb.atmosphere, sb.description, sb.result].filter(Boolean).join(' ')
     return {
-      mood: inferMoodFromSceneText(`${sb.location || ''} ${sb.atmosphere || ''} ${sb.description || ''}`),
+      mood: inferMoodFromSceneText(`${bgmHint} ${bgmHint} ${sceneText}`),
+      bgmHint,
+      sceneText,
       start: clip.timelineStartSec,
       end: clip.timelineEndSec,
     }
   })
 
   // 合并相邻同情绪片段，并把 < 8s 的孤立短情绪段并入相邻段，避免 BGM 切得太碎
-  const moodBlocks: { mood: string; start: number; end: number }[] = []
+  const moodBlocks: { mood: string; bgmHints: string[]; sceneTexts: string[]; start: number; end: number }[] = []
   for (const sm of shotMoods) {
     const last = moodBlocks[moodBlocks.length - 1]
     if (last && last.mood === sm.mood) {
       last.end = sm.end
+      if (sm.bgmHint) last.bgmHints.push(sm.bgmHint)
+      if (sm.sceneText) last.sceneTexts.push(sm.sceneText)
     } else {
-      moodBlocks.push({ ...sm })
+      moodBlocks.push({
+        mood: sm.mood,
+        bgmHints: sm.bgmHint ? [sm.bgmHint] : [],
+        sceneTexts: sm.sceneText ? [sm.sceneText] : [],
+        start: sm.start,
+        end: sm.end,
+      })
     }
   }
   for (let i = moodBlocks.length - 1; i >= 0; i--) {
     if (moodBlocks.length > 1 && moodBlocks[i].end - moodBlocks[i].start < 8) {
       if (i > 0) {
         moodBlocks[i - 1].end = moodBlocks[i].end
+        moodBlocks[i - 1].bgmHints.push(...moodBlocks[i].bgmHints)
+        moodBlocks[i - 1].sceneTexts.push(...moodBlocks[i].sceneTexts)
         moodBlocks.splice(i, 1)
       } else {
         moodBlocks[1].start = moodBlocks[0].start
+        moodBlocks[1].bgmHints.unshift(...moodBlocks[0].bgmHints)
+        moodBlocks[1].sceneTexts.unshift(...moodBlocks[0].sceneTexts)
         moodBlocks.splice(0, 1)
       }
     }
   }
 
+  const usedTrackIds = new Set<number>()
   const bgmClips: TimelineBgmClip[] = moodBlocks
     .map((blk, idx) => {
-      const track = pickBgmByMood(blk.mood)
+      const track = selectBestBgmTrack(allBgm, {
+        mood: blk.mood,
+        bgmPrompt: blk.bgmHints.join(' '),
+        sceneText: blk.sceneTexts.join(' '),
+        targetDurationSec: blk.end - blk.start,
+        usedTrackIds,
+      })
       if (!track) return null
+      usedTrackIds.add(track.id)
       // 相邻两段 BGM 之间留 0.8s 柔和交叉重叠
       const start = idx === 0 ? 0 : Math.max(0, round3(blk.start - 0.4))
       const end = idx === moodBlocks.length - 1 ? prelim.totalDurationSec : Math.min(prelim.totalDurationSec, round3(blk.end + 0.4))
@@ -717,9 +888,13 @@ export async function buildSmartEpisodeTimeline(
     })
     .filter(Boolean) as TimelineBgmClip[]
 
+  const allSfx = await listSfxTracks()
+  const sfxClips = buildAutoSfxClipsForTimeline(sbs, prelim.videoClips, allSfx)
+
   const finalTimeline = recomputeTimelineMasterClock({
     ...prelim,
     bgmClips,
+    sfxClips,
   })
 
   return { timeline: finalTimeline, qaReport }

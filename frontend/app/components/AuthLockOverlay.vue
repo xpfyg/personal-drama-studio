@@ -77,7 +77,7 @@ onMounted(checkAuth)
 
 <style scoped>
 .auth-lock-overlay {
-  z-index: 9999;
+  z-index: var(--z-blocking, 10100);
 }
 .auth-lock-dialog {
   width: min(420px, calc(100vw - 32px));

@@ -116,12 +116,15 @@ export const sqliteSchemaStatements = [
     result TEXT,
     atmosphere TEXT,
     image_prompt TEXT,
+    blocking_prompt TEXT,
     video_prompt TEXT,
     bgm_prompt TEXT,
     sound_effect TEXT,
     description TEXT,
     duration INTEGER DEFAULT 0,
     composed_image TEXT,
+    blocking_image TEXT,
+    staging_json TEXT,
     first_frame_image TEXT,
     last_frame_image TEXT,
     reference_images TEXT,
@@ -361,6 +364,68 @@ export const sqliteSchemaStatements = [
   )`,
 
   `CREATE INDEX IF NOT EXISTS idx_bgm_tracks_mood ON bgm_tracks (mood, source)`,
+
+  // 短剧常用音效库（精选免费真实拟音 + 用户上传智能打标）
+  `CREATE TABLE IF NOT EXISTS sfx_tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    tags TEXT,
+    duration_sec REAL DEFAULT 2.0,
+    audio_url TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'curated',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_sfx_tracks_category ON sfx_tracks (category, source)`,
+
+  // 跨剧复用角色音色库（精选免费参考音色 + 角色上传自动入库 + TTS 沉淀）
+  `CREATE TABLE IF NOT EXISTS voice_tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    gender TEXT NOT NULL DEFAULT 'neutral',
+    language TEXT NOT NULL DEFAULT 'zh',
+    tags TEXT,
+    sample_text TEXT,
+    duration_sec REAL DEFAULT 3.8,
+    audio_url TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'curated',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_voice_tracks_meta ON voice_tracks (language, gender, source)`,
+
+  // 全局导演 Agent 助手会话与消息表（支持跨剧集多会话持久化、三工作模式、待确认卡点与后台运行进度恢复）
+  `CREATE TABLE IF NOT EXISTS assistant_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT '新对话',
+    drama_id INTEGER,
+    episode_id INTEGER,
+    mode TEXT NOT NULL DEFAULT 'advisor',
+    status TEXT NOT NULL DEFAULT 'idle',
+    pending_checkpoint_json TEXT,
+    active_run_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_assistant_sessions_drama_id ON assistant_sessions (drama_id, updated_at)`,
+
+  `CREATE TABLE IF NOT EXISTS assistant_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    mode TEXT,
+    page_context_json TEXT,
+    cards_json TEXT,
+    tool_calls_json TEXT,
+    reasoning_text TEXT,
+    cost_json TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_assistant_messages_session_id ON assistant_messages (session_id, id)`,
 ]
 
 /**
@@ -371,42 +436,52 @@ export const sqliteSchemaStatements = [
  */
 export const stylePresetSeeds = [
   {
-    name: '3D 漫剧', value: '3d', sortOrder: 1,
+    name: '现代都市真人剧', value: 'live-urban', sortOrder: 1,
+    prompt: 'photorealistic live-action modern urban drama film still, shot on ARRI Alexa 35 with Cooke S7/i 50mm & 85mm cinema prime lens, fictional East Asian television drama actor casting, original non-celebrity facial features, natural human skin texture with subtle pores and realistic subsurface scattering, authentic hair strands, tailored modern urban wardrobe with realistic fabric weave and drape, crisp commercial cinema three-point lighting with clean catchlights and soft rim light, shallow depth of field with natural optical bokeh, refined modern film color grading, real-world architectural environments, consistent actor identity across shots, avoid 3D CGI render, avoid game-engine look, avoid anime or 2D illustration, avoid plastic waxy airbrushed beauty-filter skin, avoid real celebrity lookalike',
+    description: '国内现代豪门/职场/甜宠实拍质感，东亚真人演员骨相、通透商业影视布光与真实肤质面料',
+  },
+  {
+    name: '海外欧美真人短剧', value: 'live-western', sortOrder: 2,
+    prompt: 'photorealistic Hollywood live-action vertical drama film still, ReelShort and DramaBox premium cinema look, shot on ARRI Alexa Mini LF with anamorphic cinema prime lens, fictional Western live-action drama actor casting, original non-celebrity sculpted facial features, natural human skin texture with fine pores and lifelike micro-details, authentic hair texture, luxury contemporary wardrobe with realistic fabric drape, dramatic high-contrast cinematic key and warm-cool rim lighting, rich filmic color grading with deep shadows and subtle 35mm film grain, creamy optical bokeh, real-world upscale environments, consistent actor identity across shots, avoid 3D CGI render, avoid game-engine look, avoid anime or comic illustration, avoid plastic over-smoothed skin, avoid real celebrity lookalike',
+    description: '海外 ReelShort / DramaBox 实拍短剧质感，欧美真人演员面孔与好莱坞高反差戏剧化电影光影',
+  },
+  {
+    name: '3D 漫剧', value: '3d', sortOrder: 3,
     prompt: 'high-quality 3D CG animation still, modern game-engine cinematic render, Unreal Engine and Pixar grade quality, semi-realistic stylized characters with refined facial features, clean sculpted anatomy, detailed skin shader with subtle subsurface scattering, PBR materials with crisp detailed textures, volumetric cinematic lighting with soft rim light, rich depth of field, polished film color grading, detailed environment art, sharp focus, consistent character design across shots, avoid flat lighting, avoid plastic waxy skin, avoid low-poly blurry look, avoid 2D flat cel shading, avoid anime line art',
     description: '游戏引擎级 3D 渲染，半写实角色，当前短剧主流的 3D 漫剧质感',
   },
   {
-    name: '日漫赛璐璐', value: 'anime', sortOrder: 2,
+    name: '日漫赛璐璐', value: 'anime', sortOrder: 4,
     prompt: 'Japanese TV anime style, clean cel shading with hard-edged shadow shapes, crisp uniform black line art, vivid saturated color palette, expressive large-eyed character design with on-model proportions, detailed hand-painted anime backgrounds, dramatic anime key lighting with screentone highlights, key-visual poster quality, consistent character design across shots, avoid 3D CGI look, avoid painterly soft blending, avoid watercolor texture, avoid photorealism, avoid thick western comic outlines',
     description: '日式赛璐璐动画风格',
   },
   {
-    name: '吉卜力手绘', value: 'ghibli', sortOrder: 3,
+    name: '吉卜力手绘', value: 'ghibli', sortOrder: 5,
     prompt: 'Studio Ghibli hand-drawn animation style, soft painterly brushwork with organic hand-crafted line quality, lush warm watercolor painted backgrounds, gentle natural daylight with nostalgic warm glow, muted earthy natural color palette, whimsical cozy storybook atmosphere, subtle film-grain softness, theatrical background art quality, consistent character design across shots, avoid hard cel shading, avoid 3D render look, avoid neon over-saturated colors, avoid sharp digital edges, avoid photorealism',
     description: '吉卜力手绘治愈风',
   },
   {
-    name: '水彩绘本', value: 'watercolor', sortOrder: 4,
+    name: '水彩绘本', value: 'watercolor', sortOrder: 6,
     prompt: 'delicate watercolor storybook illustration, soft translucent color washes, visible cold-press paper texture, fluid hand-painted brushstrokes with gentle pigment bleeds, light airy atmosphere, harmonious pastel palette, whimsical children book charm, loose expressive edges, consistent character design across shots, avoid bold black outlines, avoid digital airbrush look, avoid harsh contrast, avoid 3D rendering, avoid photorealism',
     description: '水彩插画质感',
   },
   {
-    name: '美式漫画', value: 'comic', sortOrder: 5,
+    name: '美式漫画', value: 'comic', sortOrder: 7,
     prompt: 'Western graphic-novel comic book style, bold confident black ink outlines, halftone dot shading and screentone gradients, dynamic saturated colors with dramatic contrast, dramatic spotlight lighting, flat graphic print look, sharp inking details, dynamic cinematic composition, consistent character design across shots, avoid painterly soft blending, avoid watercolor washes, avoid photorealistic rendering, avoid 3D CGI look, avoid anime cel shading',
     description: '美式漫画粗线条风格',
   },
   {
-    name: '国风 2.5D', value: 'guofeng', sortOrder: 7,
+    name: '国风 2.5D', value: 'guofeng', sortOrder: 8,
     prompt: 'Chinese guofeng 2.5D illustration style, semi-realistic donghua-quality character art, elegant flowing line work, rich traditional Chinese aesthetic elements, layered ink-wash inspired atmospheric backgrounds, refined silk and fabric textures, soft luminous lighting with gentle haze, sophisticated muted jewel-tone palette, xianxia drama poster quality, consistent character design across shots, avoid flat cel shading, avoid western comic ink style, avoid photorealism, avoid plastic 3D look, avoid modern clothing and props unless specified',
     description: '国风动画/仙侠剧质感，2.5D 半写实',
   },
   {
-    name: '韩系网漫', value: 'webtoon', sortOrder: 8,
+    name: '韩系网漫', value: 'webtoon', sortOrder: 9,
     prompt: 'Korean webtoon manhwa style, clean digital painting with soft gradient shading, slim elegant character proportions, large expressive eyes with detailed highlights, soft glowing skin rendering, romantic dreamy lighting, modern pastel-to-vivid color palette, detailed fashion and fabric rendering, webtoon key visual quality, consistent character design across shots, avoid heavy black ink outlines, avoid halftone dots, avoid 3D render look, avoid watercolor paper texture, avoid chibi proportions',
     description: '韩国条漫/网漫精致上色风',
   },
   {
-    name: '黑白漫画', value: 'noir', sortOrder: 9,
+    name: '黑白漫画', value: 'noir', sortOrder: 10,
     prompt: 'black and white manga illustration, high-contrast monochrome ink work, dynamic hatching and cross-hatching shading, bold solid blacks with dramatic negative space, screentone gray gradation, expressive confident ink linework, cinematic noir lighting, professional manga page quality, consistent character design across shots, strictly no color, avoid grayscale blur smudging, avoid painterly soft edges, avoid photorealism, avoid 3D render look',
     description: '黑白漫/ Noir 高对比墨水风',
   },
@@ -438,6 +513,8 @@ const REMOVED_SEED_PROMPTS: Record<string, string> = {
 const SEED_SQL = 'INSERT INTO style_presets ("name", "value", "prompt", "description", "sort_order", "is_active", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, 1, ?, ? WHERE NOT EXISTS (SELECT 1 FROM style_presets WHERE value = ?)'
 // 内容寻址升级：命中旧种子原文才更新（用户在设置页改过的行不动）
 const UPGRADE_SQL = 'UPDATE style_presets SET "name" = ?, "prompt" = ?, "description" = ?, "sort_order" = ?, "updated_at" = ? WHERE "value" = ? AND "prompt" = ?'
+// 未被用户修改过 prompt 的种子行同步排序位次（确保新增置顶预设后排序无冲突）
+const SYNC_ORDER_SQL = 'UPDATE style_presets SET "sort_order" = ?, "updated_at" = ? WHERE "value" = ? AND "prompt" = ? AND "sort_order" != ?'
 // 内容寻址下架：命中下架种子原文才删除
 const REMOVE_SQL = 'DELETE FROM style_presets WHERE "value" = ? AND "prompt" = ?'
 
@@ -450,10 +527,13 @@ export function initSqliteSchema(sqlite: Database.Database) {
   for (const [name, type] of Object.entries({ config_id: 'INTEGER', config_base_url: 'TEXT', stage: 'TEXT', error_code: 'TEXT', styling_id: 'INTEGER', cost_info: 'TEXT' })) {
     if (!taskColumns.has(name)) sqlite.exec(`ALTER TABLE sys_task ADD COLUMN ${name} ${type}`)
   }
-  // 角色音色由用户上传；旧库补充可空字段，不修改已有角色和图片。
+  // 角色音色由用户上传或从音色库选绑；旧库补充可空字段，不修改已有角色和图片。
   const characterColumns = new Set((sqlite.prepare('PRAGMA table_info(characters)').all() as { name: string }[]).map(c => c.name))
   for (const name of ['voice_audio_url', 'voice_audio_name']) {
     if (!characterColumns.has(name)) sqlite.exec(`ALTER TABLE characters ADD COLUMN ${name} TEXT`)
+  }
+  if (!characterColumns.has('voice_library_id')) {
+    sqlite.exec('ALTER TABLE characters ADD COLUMN voice_library_id INTEGER')
   }
   // 分镜级角色造型卡选择：旧库补充可空 styling_id（NULL 代表使用角色默认主造型）
   const sbCharColumns = new Set((sqlite.prepare('PRAGMA table_info(storyboard_characters)').all() as { name: string }[]).map(c => c.name))
@@ -470,12 +550,24 @@ export function initSqliteSchema(sqlite: Database.Database) {
   if (!mergeColumns.has('timeline_json')) {
     sqlite.exec('ALTER TABLE video_merges ADD COLUMN timeline_json TEXT')
   }
+  // 分镜站位骨架故事板（图2《场景与走位设计》）及结构化站位/机位数据列
+  const sbColumns = new Set((sqlite.prepare('PRAGMA table_info(storyboards)').all() as { name: string }[]).map(c => c.name))
+  for (const col of ['blocking_prompt', 'blocking_image', 'staging_json']) {
+    if (!sbColumns.has(col)) sqlite.exec(`ALTER TABLE storyboards ADD COLUMN ${col} TEXT`)
+  }
+  // 全局导演助手消息表补充深度思考正文列（支持前端默认收起、展开查看完整推理）
+  const assistantMsgColumns = new Set((sqlite.prepare('PRAGMA table_info(assistant_messages)').all() as { name: string }[]).map(c => c.name))
+  if (!assistantMsgColumns.has('reasoning_text')) {
+    sqlite.exec('ALTER TABLE assistant_messages ADD COLUMN reasoning_text TEXT')
+  }
   const insertSeed = sqlite.prepare(SEED_SQL)
   const upgradeSeed = sqlite.prepare(UPGRADE_SQL)
+  const syncOrderSeed = sqlite.prepare(SYNC_ORDER_SQL)
   const removeSeed = sqlite.prepare(REMOVE_SQL)
   for (const s of stylePresetSeeds) {
     const ts = new Date().toISOString()
     insertSeed.run(s.name, s.value, s.prompt, s.description, s.sortOrder, ts, ts, s.value)
+    syncOrderSeed.run(s.sortOrder, ts, s.value, s.prompt, s.sortOrder)
     const legacyPrompt = LEGACY_SEED_PROMPTS[s.value]
     if (legacyPrompt) {
       const res = upgradeSeed.run(s.name, s.prompt, s.description, s.sortOrder, ts, s.value, legacyPrompt)

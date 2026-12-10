@@ -59,6 +59,20 @@ export interface TimelineBgmClip {
   fadeOutSec: number
 }
 
+export interface TimelineSfxClip {
+  id: string
+  sfxId?: number
+  title: string
+  category: string
+  audioUrl: string
+  timelineStartSec: number
+  timelineEndSec: number
+  sourceOffsetSec: number
+  volume: number // 0 ~ 1.2 (default ~0.38)
+  fadeInSec: number
+  fadeOutSec: number
+}
+
 export interface TimelineDuckingConfig {
   enabled: boolean
   threshold: number // 线性幅度阈值 0.01 ~ 0.2 (default 0.035)
@@ -79,6 +93,7 @@ export interface EpisodeTimelineSpec {
   videoClips: TimelineVideoClip[]
   subtitles: TimelineSubtitleItem[]
   bgmClips: TimelineBgmClip[]
+  sfxClips?: TimelineSfxClip[]
 }
 
 export interface ClipQaReportItem {
@@ -254,6 +269,27 @@ export function recomputeTimelineMasterClock(input: EpisodeTimelineSpec): Episod
     })
   }
 
+  const sfxClips: TimelineSfxClip[] = []
+  for (let i = 0; i < (input.sfxClips || []).length; i++) {
+    const s = input.sfxClips![i]
+    if (!s?.audioUrl) continue
+    const startSec = round3(clamp(Number(s.timelineStartSec) || 0, 0, Math.max(0, totalDurationSec - 0.15)))
+    const rawEnd = Number(s.timelineEndSec) > startSec ? Number(s.timelineEndSec) : Math.min(totalDurationSec, startSec + 2.0)
+    const endSec = round3(clamp(rawEnd, startSec + 0.15, totalDurationSec))
+    const segDur = endSec - startSec
+    sfxClips.push({
+      ...s,
+      id: s.id || `sfx-${i + 1}`,
+      timelineStartSec: startSec,
+      timelineEndSec: endSec,
+      sourceOffsetSec: round3(Math.max(0, Number(s.sourceOffsetSec) || 0)),
+      volume: round3(clamp(s.volume === undefined ? 0.38 : Number(s.volume), 0, 1.2)),
+      fadeInSec: round3(clamp(s.fadeInSec === undefined ? 0.04 : Number(s.fadeInSec), 0, segDur / 2)),
+      fadeOutSec: round3(clamp(s.fadeOutSec === undefined ? 0.22 : Number(s.fadeOutSec), 0, segDur / 2)),
+    })
+  }
+  sfxClips.sort((a, b) => a.timelineStartSec - b.timelineStartSec)
+
   const preset: SubtitlePresetId =
     input.subtitlePreset === 'drama_karaoke' || input.subtitlePreset === 'clean_minimal'
       ? input.subtitlePreset
@@ -274,5 +310,6 @@ export function recomputeTimelineMasterClock(input: EpisodeTimelineSpec): Episod
     videoClips: clips,
     subtitles,
     bgmClips,
+    sfxClips,
   }
 }

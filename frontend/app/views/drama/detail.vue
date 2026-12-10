@@ -922,6 +922,24 @@ async function saveEdit() {
   }
 }
 
+import { registerAssistantPageState, bumpAssistantContext } from '~/composables/useAssistantContext'
+
+registerAssistantPageState({
+  id: 'drama-detail',
+  getState: () => ({
+    pageType: 'drama_detail',
+    dramaId: Number(drama.value?.id || route.params.id) || undefined,
+    dramaTitle: drama.value?.title || '',
+    subTab: activeTab.value,
+  }),
+  refresh: () => load(),
+  navigateStage: (target) => {
+    if (target.stage === 'assets') activeTab.value = 'assets'
+    else if (target.stage === 'episodes') activeTab.value = 'episodes'
+  },
+})
+watch([() => drama.value?.title, activeTab], () => bumpAssistantContext())
+
 onMounted(load)
 </script>
 

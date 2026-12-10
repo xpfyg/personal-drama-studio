@@ -7,7 +7,14 @@ import { safeTaskError } from '../services/video-download.js'
 import { getActiveConfig, getConfigById } from '../services/ai.js'
 import { getDramaStylePrompt } from '../services/style-preset.js'
 import { resolveStoryboardVoiceReferences } from '../services/character-voice-references.js'
-import { buildAnchoredStoryboardSheetPrompt, collectStoryboardAssetContext } from '../services/storyboard-pipeline.js'
+import {
+  buildAnchoredStoryboardSheetPrompt,
+  collectStoryboardAssetContext,
+  compileStagingLockDirective,
+  injectStagingLockDirective,
+  stripPrevTailContinuityLine,
+  syncNextShotPromptWithPrevTail,
+} from '../services/storyboard-pipeline.js'
 import { logTaskError, logTaskPayload, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
 
 const app = new Hono()
@@ -174,6 +181,61 @@ app.post('/', async (c) => {
     }
 
     if (type === 'video' && videoBody) {
+      // 当调用方显式开启 chain_prev_tail=true 时，自动提取上一镜尾帧并将衔接上下文写入本镜 prompt & 参考图
+      if (body.storyboard_id && body.chain_prev_tail === true) {
+        try {
+          const synced = await syncNextShotPromptWithPrevTail(Number(body.storyboard_id), {
+            visionModel: body.vision_model || undefined,
+            visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
+          })
+          if (synced.prev_tail_frame_url) {
+            const refs = Array.isArray(videoBody.reference_image_urls) ? [...videoBody.reference_image_urls] : []
+            if (!refs.includes(synced.prev_tail_frame_url) && refs.length < 9) {
+              refs.push(synced.prev_tail_frame_url)
+              videoBody.reference_image_urls = refs
+            }
+            const tailIdx = refs.indexOf(synced.prev_tail_frame_url) + 1
+            if (tailIdx > 0 && synced.updated) {
+              const promptBase = String(videoBody.prompt || '').trim()
+              const firstLine = synced.video_prompt.split('\n')[0] || ''
+              const resolvedFirstLine = firstLine.replace(/@(?!图片\d+)(?:上一镜尾帧|PrevTail)/g, `@图片${tailIdx}上一镜尾帧`)
+              if (firstLine && !promptBase.includes('【前镜衔接】') && !/\[Prev-Shot Continuity\]/i.test(promptBase)) {
+                videoBody.prompt = `${resolvedFirstLine}\n${promptBase}`.trim()
+              } else {
+                videoBody.prompt = promptBase.replace(/@(?!图片\d+)(?:上一镜尾帧|PrevTail)/g, `@图片${tailIdx}上一镜尾帧`)
+              }
+            }
+          } else if (synced.gate_blocked) {
+            videoBody.prompt = stripPrevTailContinuityLine(String(videoBody.prompt || ''))
+          }
+        } catch { /* non-blocking continuity sync */ }
+      }
+      // 若分镜已保存结构化场次/站位锁（staging_json），单镜直出视频时同样注入【场次环境与站位硬锁】
+      if (body.storyboard_id && String(videoBody.prompt || '').trim()) {
+        try {
+          const sbCtx = await collectStoryboardAssetContext(Number(body.storyboard_id))
+          if (sbCtx.hasExplicitStaging) {
+            const stagingDirective = compileStagingLockDirective(sbCtx.stagingPlan, {
+              sceneName: sbCtx.scene?.location,
+              isZh: sbCtx.language.startsWith('zh'),
+              boundCharacterIds: sbCtx.refs.filter(r => r.kind === 'character').map(r => r.id),
+            })
+            if (stagingDirective) {
+              let resolvedDirective = stagingDirective
+              const sceneImg = String(sbCtx.scene?.imageUrl || '').trim()
+              const sceneName = String(sbCtx.scene?.location || '').trim()
+              if (sceneImg && sceneName && Array.isArray(videoBody.reference_image_urls)) {
+                const idx = videoBody.reference_image_urls.indexOf(sceneImg)
+                if (idx >= 0) {
+                  const escaped = sceneName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+                  resolvedDirective = resolvedDirective.replace(new RegExp(`@(?!图片\\d+)${escaped}`, 'g'), `@图片${idx + 1}${sceneName}`)
+                }
+              }
+              videoBody.prompt = injectStagingLockDirective(String(videoBody.prompt || ''), resolvedDirective)
+            }
+          }
+        } catch { /* non-blocking staging lock */ }
+      }
       const effectiveConfig = configId
         ? (await getConfigById(configId)) ?? await getActiveConfig('video')
         : await getActiveConfig('video')

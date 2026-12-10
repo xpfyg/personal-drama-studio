@@ -11,6 +11,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Workspace, LocalFilesystem } from '@mastra/core/workspace'
+import { VIDEO_MODEL_PROMPT_SKILL_MAP, type VideoModelCapability } from '../services/video-model-capabilities.js'
+
+export const VIDEO_MODEL_SKILL_ID_SET = new Set<string>(Object.values(VIDEO_MODEL_PROMPT_SKILL_MAP))
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -39,6 +42,7 @@ export const AGENT_SKILL_MAP: Record<string, string[]> = {
   storyboard_breaker: ['storyboard-breaker'],
   prompt_generator: ['prompt-generator'],
   video_editor: ['video-editor'],
+  studio_director: ['studio-director'],
 }
 
 export function normalizeSkillId(raw: string): string {
@@ -341,8 +345,14 @@ export function readSkillReferenceFile(
 }
 
 /** 构建「已开启全局扩展技能目录」轻量提示词（仅列出名称/描述/触发词/参考文件摘要，供 Agent 按场景自主挑选调用） */
-export async function buildEnabledLibraryCatalogPrompt(lang?: string | null): Promise<string> {
-  const enabledSkills = await listEnabledLibrarySkills(lang)
+export async function buildEnabledLibraryCatalogPrompt(
+  lang?: string | null,
+  opts?: { excludeIds?: Set<string> },
+): Promise<string> {
+  const allEnabled = await listEnabledLibrarySkills(lang)
+  const enabledSkills = opts?.excludeIds?.size
+    ? allEnabled.filter(s => !opts.excludeIds!.has(s.id))
+    : allEnabled
   if (!enabledSkills.length) return ''
 
   const isEn = Boolean(lang && lang !== 'zh')
@@ -419,6 +429,44 @@ export async function loadAgentSkills(agentType: string, lang?: string | null): 
     '',
     contents.join('\n\n'),
   ].join('\n')
+}
+
+export interface LoadedVideoModelPromptSkill {
+  skillId: string
+  name: string
+  family: VideoModelCapability['family']
+  instructions: string
+  formattedPrompt: string
+}
+
+/**
+ * 按当前选定的视频模型能力（HappyWan / Wan3 / MiniMax H3 / Seedance 2.0 / Seedance 2.5）
+ * 自动加载对应且处于【开启】状态的专属视频提示词指南 Skill。
+ */
+export function loadVideoModelPromptSkill(
+  videoCap: VideoModelCapability | null | undefined,
+  lang?: string | null,
+): LoadedVideoModelPromptSkill | null {
+  if (!videoCap?.promptSkillId) return null
+  const skillId = normalizeSkillId(videoCap.promptSkillId)
+  if (!isSkillEnabled(skillId)) return null
+  try {
+    const { meta, instructions } = readSkillBody(skillId, { lang })
+    if (!instructions.trim()) return null
+    const isEn = Boolean(lang && lang !== 'zh')
+    const header = isEn
+      ? `## Active Video Model Prompt Guide Skill (Auto-Routed: ${videoCap.label} → ${meta.name})\nThe active video model is **${videoCap.model}** (family: \`${videoCap.family}\`, duration: ${videoCap.minDurationSec}-${videoCap.maxDurationSec}s, recommended max: ${videoCap.recommendedMaxSec}s, max reference images: ${videoCap.maxReferenceImages}). Follow this official model guide when authoring, rewriting, or reviewing \`video_prompt\` while preserving studio \`@Asset\` and \`#Character\` voice tags:`
+      : `## 当前视频模型专属提示词指南 Skill（已自动匹配：${videoCap.label} → ${meta.name}）\n当前选定的视频模型为 **${videoCap.model}**（模型族：\`${videoCap.family}\`，支持时长 ${videoCap.minDurationSec}–${videoCap.maxDurationSec}s，推荐上限 ${videoCap.recommendedMaxSec}s，最大参考图 ${videoCap.maxReferenceImages} 张）。\n编写、重写或审查分镜 \`video_prompt\` 时，必须优先遵循以下该模型的专属提示词规范（同时保持本工作台 \`@场景名/@角色名/@道具名/@故事板/@上一镜尾帧\` 与 \`#角色名\` 音色标签语法）：`
+    return {
+      skillId,
+      name: meta.name,
+      family: videoCap.family,
+      instructions,
+      formattedPrompt: `${header}\n\n${instructions}`,
+    }
+  } catch {
+    return null
+  }
 }
 
 /**

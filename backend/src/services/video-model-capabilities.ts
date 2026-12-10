@@ -8,7 +8,19 @@ import { eq } from 'drizzle-orm'
 import { db, schema } from '../db/index.js'
 import { getActiveConfig, getConfigById } from './ai.js'
 
+export type VideoModelFamily = 'happywan' | 'wan3' | 'minimax-h3' | 'seedance-2-0' | 'seedance-2-5'
+
+export const VIDEO_MODEL_PROMPT_SKILL_MAP: Record<VideoModelFamily, string> = {
+  happywan: 'library/happywan-video-prompt',
+  wan3: 'library/wan3-video-prompt',
+  'minimax-h3': 'library/minimax-h3-video-prompt',
+  'seedance-2-0': 'library/seedance-2-0-video-prompt',
+  'seedance-2-5': 'library/seedance-2-5-video-prompt',
+}
+
 export interface VideoModelCapability {
+  family: VideoModelFamily
+  promptSkillId: string
   provider: string
   model: string
   label: string
@@ -27,8 +39,23 @@ export function resolveVideoModelCapabilityBySpec(
   const m = String(model || '').trim()
   const label = [name, m || p].filter(Boolean).join(' · ') || 'Default Video Model'
 
+  if (/happywan/i.test(m)) {
+    return {
+      family: 'happywan',
+      promptSkillId: VIDEO_MODEL_PROMPT_SKILL_MAP.happywan,
+      provider: p || 'aliyun',
+      model: m || 'happywan',
+      label,
+      minDurationSec: 2,
+      maxDurationSec: 45,
+      recommendedMaxSec: 20,
+      maxReferenceImages: 50,
+    }
+  }
   if (/(?:doubao-)?seedance-2-5/i.test(m)) {
     return {
+      family: 'seedance-2-5',
+      promptSkillId: VIDEO_MODEL_PROMPT_SKILL_MAP['seedance-2-5'],
       provider: p || 'openai',
       model: m,
       label,
@@ -40,6 +67,8 @@ export function resolveVideoModelCapabilityBySpec(
   }
   if (/(?:doubao-)?seedance-2-0/i.test(m)) {
     return {
+      family: 'seedance-2-0',
+      promptSkillId: VIDEO_MODEL_PROMPT_SKILL_MAP['seedance-2-0'],
       provider: p || 'openai',
       model: m,
       label,
@@ -49,19 +78,10 @@ export function resolveVideoModelCapabilityBySpec(
       maxReferenceImages: 9,
     }
   }
-  if (p === 'aliyun' || /^(?:wan3\.0-video|happywan)/i.test(m)) {
+  if (p === 'minimax' || /^(?:minimax-h3|hailuo)/i.test(m)) {
     return {
-      provider: p || 'aliyun',
-      model: m || 'wan3.0-video',
-      label,
-      minDurationSec: 2,
-      maxDurationSec: 30,
-      recommendedMaxSec: 18,
-      maxReferenceImages: 10,
-    }
-  }
-  if (p === 'minimax' || /^minimax-h3/i.test(m)) {
-    return {
+      family: 'minimax-h3',
+      promptSkillId: VIDEO_MODEL_PROMPT_SKILL_MAP['minimax-h3'],
       provider: p || 'minimax',
       model: m || 'MiniMax-H3',
       label,
@@ -71,7 +91,22 @@ export function resolveVideoModelCapabilityBySpec(
       maxReferenceImages: 9,
     }
   }
+  if (p === 'aliyun' || /^wan3/i.test(m)) {
+    return {
+      family: 'wan3',
+      promptSkillId: VIDEO_MODEL_PROMPT_SKILL_MAP.wan3,
+      provider: p || 'aliyun',
+      model: m || 'wan3.0-video',
+      label,
+      minDurationSec: 2,
+      maxDurationSec: 30,
+      recommendedMaxSec: 18,
+      maxReferenceImages: 10,
+    }
+  }
   return {
+    family: 'seedance-2-0',
+    promptSkillId: VIDEO_MODEL_PROMPT_SKILL_MAP['seedance-2-0'],
     provider: p || 'openai',
     model: m || 'seedance-2-0',
     label,
@@ -93,6 +128,31 @@ export async function resolveEpisodeVideoCapability(
     : await getActiveConfig('video')
   const model = String(override?.videoModel || cfg?.model || '').trim()
   return resolveVideoModelCapabilityBySpec(cfg?.provider, model, cfg?.provider ? `${cfg.provider}/${model || 'default'}` : undefined)
+}
+
+/**
+ * 统一解析当前生效的视频模型能力（兼容有/无 episodeId 场景，如全局导演助手、分镜拆解与提示词生成）
+ */
+export async function resolveActiveVideoCapability(opts?: {
+  episodeId?: number | null
+  videoModel?: string | null
+  videoConfigId?: number | null
+}): Promise<VideoModelCapability> {
+  if (opts?.episodeId && opts.episodeId > 0) {
+    return resolveEpisodeVideoCapability(opts.episodeId, {
+      videoModel: opts.videoModel,
+      videoConfigId: opts.videoConfigId,
+    })
+  }
+  const cfg = opts?.videoConfigId
+    ? ((await getConfigById(opts.videoConfigId)) ?? (await getActiveConfig('video')))
+    : await getActiveConfig('video')
+  const model = String(opts?.videoModel || cfg?.model || '').trim()
+  return resolveVideoModelCapabilityBySpec(
+    cfg?.provider,
+    model,
+    cfg?.provider ? `${cfg.provider}/${model || 'default'}` : undefined,
+  )
 }
 
 export interface DialogueEstimate {

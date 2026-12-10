@@ -32,6 +32,7 @@ export const api = {
   get: <T = any>(p: string) => req<T>('GET', p),
   post: <T = any>(p: string, b?: any) => req<T>('POST', p, b),
   put: <T = any>(p: string, b?: any) => req<T>('PUT', p, b),
+  patch: <T = any>(p: string, b?: any) => req<T>('PATCH', p, b),
   del: <T = any>(p: string) => req<T>('DELETE', p),
 }
 
@@ -56,8 +57,11 @@ export const episodeAPI = {
   extractStatus: (id: number) => api.get(`/episodes/${id}/extract-status`),
   generateVideoPrompts: (id: number, model?: string, configId?: number, storyboardIds?: number[]) => api.post(`/episodes/${id}/generate-video-prompts`, { model: model || undefined, config_id: configId || undefined, storyboard_ids: storyboardIds?.length ? storyboardIds : undefined }),
   videoPromptsStatus: (id: number) => api.get(`/episodes/${id}/video-prompts-status`),
-  generateStoryboardImages: (id: number, payload: { storyboard_ids?: number[]; model?: string; config_id?: number; auto_rewrite_prompt?: boolean; vision_model?: string; vision_config_id?: number; force?: boolean } = {}) => api.post(`/episodes/${id}/generate-storyboard-images`, payload),
+  generateStoryboardImages: (id: number, payload: { storyboard_ids?: number[]; model?: string; config_id?: number; auto_rewrite_prompt?: boolean; include_blocking_for_complex?: boolean; vision_model?: string; vision_config_id?: number; force?: boolean } = {}) => api.post(`/episodes/${id}/generate-storyboard-images`, payload),
   storyboardRewriteStatus: (id: number) => api.get<{ episode_id: number; rewriting_storyboard_ids: number[] }>(`/episodes/${id}/storyboard-rewrite-status`),
+  generateVideos: (id: number, payload: { mode?: 'sequential' | 'concurrent'; chain_prev_tail?: boolean; storyboard_ids?: number[]; model?: string; config_id?: number; vision_model?: string; vision_config_id?: number; force_new?: boolean } = {}) => api.post(`/episodes/${id}/generate-videos`, payload),
+  videoChainStatus: (id: number) => api.get<any>(`/episodes/${id}/video-chain-status`),
+  cancelVideoChain: (id: number) => api.post<any>(`/episodes/${id}/video-chain-cancel`),
   snapshots: (id: number, type?: 'script' | 'storyboards') => api.get<any[]>(`/episodes/${id}/snapshots${type ? `?type=${type}` : ''}`),
   createSnapshot: (id: number, type: 'script' | 'storyboards', label?: string) => api.post(`/episodes/${id}/snapshots`, { type, label }),
   restoreSnapshot: (id: number, snapshotId: number) => api.post(`/episodes/${id}/snapshots/${snapshotId}/restore`),
@@ -67,12 +71,18 @@ export const storyboardAPI = {
   create: (data: any) => api.post('/storyboards', data),
   update: (id: number, data: any) => api.put(`/storyboards/${id}`, data),
   del: (id: number) => api.del(`/storyboards/${id}`),
-  generateStoryboardImage: (id: number, payload: { model?: string; config_id?: number; auto_rewrite_prompt?: boolean; vision_model?: string; vision_config_id?: number } = {}) => api.post(`/storyboards/${id}/generate-storyboard-image`, payload),
+  generateStoryboardImage: (id: number, payload: { model?: string; config_id?: number; include_prev_tail?: boolean; auto_rewrite_prompt?: boolean; vision_model?: string; vision_config_id?: number } = {}) => api.post(`/storyboards/${id}/generate-storyboard-image`, payload),
+  generateStoryboardPrompt: (id: number, payload: { model?: string; config_id?: number } = {}) => api.post(`/storyboards/${id}/generate-storyboard-prompt`, payload),
+  deriveStagingPlan: (id: number, payload: { model?: string; config_id?: number; use_ai?: boolean } = {}) => api.post(`/storyboards/${id}/derive-staging-plan`, payload),
+  syncSequenceStaging: (id: number, payload: { staging_plan: any; sync_camera_axis?: boolean }) => api.post<{ storyboard_id: number; synced_storyboard_ids: number[]; synced_count: number }>(`/storyboards/${id}/sync-sequence-staging`, payload),
+  generateBlockingImage: (id: number, payload: { model?: string; config_id?: number; staging_plan?: any; blocking_prompt?: string; include_prev_tail?: boolean; auto_generate_storyboard?: boolean; auto_rewrite_prompt?: boolean; vision_model?: string; vision_config_id?: number } = {}) => api.post(`/storyboards/${id}/generate-blocking-image`, payload),
+  syncPrevTail: (id: number, payload: { vision_model?: string; vision_config_id?: number; use_vision?: boolean } = {}) => api.post(`/storyboards/${id}/sync-prev-tail`, payload),
   rewriteVideoPrompt: (id: number, payload: { vision_model?: string; vision_config_id?: number; video_model?: string; video_config_id?: number } = {}) => api.post(`/storyboards/${id}/rewrite-video-prompt`, payload),
 }
 
 export const characterAPI = {
   uploadVoice: (id: number, file: File) => uploadReq<CharacterVoice>(`/characters/${id}/voice`, file),
+  selectVoice: (id: number, voiceId: number) => api.post<CharacterVoice>(`/characters/${id}/voice/select`, { voice_id: voiceId }),
   removeVoice: (id: number) => api.del<CharacterVoice>(`/characters/${id}/voice`),
   create: (data: any) => api.post('/characters', data),
   update: (id: number, data: any) => api.put(`/characters/${id}`, data),
@@ -167,26 +177,76 @@ export const mergeAPI = {
   },
 }
 export const timelineAPI = {
-  get: (epId: number) => api.get<{ timeline: any; qa_report: any[]; bgm_tracks: any[] }>(`/timeline/episodes/${epId}`),
+  get: (epId: number) => api.get<{ timeline: any; qa_report: any[]; bgm_tracks: any[]; sfx_tracks: any[] }>(`/timeline/episodes/${epId}`),
   analyze: (epId: number, opts?: { subtitle_preset?: string; enable_cloud_probe?: boolean }) =>
-    api.post<{ timeline: any; qa_report: any[]; bgm_tracks: any[] }>(`/timeline/episodes/${epId}/analyze`, opts || {}),
+    api.post<{ timeline: any; qa_report: any[]; bgm_tracks: any[]; sfx_tracks: any[] }>(`/timeline/episodes/${epId}/analyze`, opts || {}),
   save: (epId: number, timeline: any) => api.put<{ timeline: any }>(`/timeline/episodes/${epId}`, { timeline }),
   render: (epId: number, timeline?: any) =>
     api.post<{ merge_id: number; status: string }>(`/timeline/episodes/${epId}/render`, timeline ? { timeline } : {}),
   listBgm: () => api.get<any[]>('/timeline/bgm'),
   generateBgm: (payload: { title?: string; mood?: string; prompt?: string; duration_sec?: number }) =>
     api.post<any>('/timeline/bgm/generate', payload),
-  uploadBgm: async (file: File, meta?: { title?: string; mood?: string; tags?: string }) => {
+  uploadBgm: async (file: File, meta?: { title?: string; mood?: string; tags?: string; bpm?: number }) => {
     const fd = new FormData()
     fd.append('file', file)
     if (meta?.title) fd.append('title', meta.title)
     if (meta?.mood) fd.append('mood', meta.mood)
     if (meta?.tags) fd.append('tags', meta.tags)
+    if (meta?.bpm != null && Number.isFinite(Number(meta.bpm))) fd.append('bpm', String(meta.bpm))
     const resp = await fetch(`${BASE}/timeline/bgm/upload`, { method: 'POST', body: fd })
     const json = await resp.json()
     if (!resp.ok || (json.code && json.code >= 400)) throw new Error(json.message || `${resp.status}`)
     return json.data ?? json
   },
+  syncCuratedBgm: (onlyMissing = true) =>
+    api.post<{ added_count: number; skipped_count: number; error_count: number; total_library_count: number; tracks: any[] }>('/timeline/bgm/sync-curated', { only_missing: onlyMissing }),
+  updateBgm: (id: number, patch: { title?: string; mood?: string; tags?: string; bpm?: number }) =>
+    api.patch<any>(`/timeline/bgm/${id}`, patch),
+  deleteBgm: (id: number) => api.del<{ deleted_id: number; title: string }>(`/timeline/bgm/${id}`),
+  // 音效库（SFX）
+  listSfx: () => api.get<any[]>('/timeline/sfx'),
+  uploadSfx: async (file: File, meta?: { title?: string; category?: string; tags?: string }) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (meta?.title) fd.append('title', meta.title)
+    if (meta?.category) fd.append('category', meta.category)
+    if (meta?.tags) fd.append('tags', meta.tags)
+    const resp = await fetch(`${BASE}/timeline/sfx/upload`, { method: 'POST', body: fd })
+    const json = await resp.json()
+    if (!resp.ok || (json.code && json.code >= 400)) throw new Error(json.message || `${resp.status}`)
+    return json.data ?? json
+  },
+  syncCuratedSfx: (onlyMissing = true) =>
+    api.post<{ added_count: number; skipped_count: number; error_count: number; total_library_count: number; tracks: any[] }>('/timeline/sfx/sync-curated', { only_missing: onlyMissing }),
+  updateSfx: (id: number, patch: { title?: string; category?: string; tags?: string }) =>
+    api.patch<any>(`/timeline/sfx/${id}`, patch),
+  deleteSfx: (id: number) => api.del<{ deleted_id: number; title: string }>(`/timeline/sfx/${id}`),
+}
+
+export const voiceLibraryAPI = {
+  list: () => api.get<any[]>('/voice-library'),
+  upload: async (file: File, meta?: { title?: string; gender?: string; language?: string; tags?: string; sample_text?: string }) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (meta?.title) fd.append('title', meta.title)
+    if (meta?.gender) fd.append('gender', meta.gender)
+    if (meta?.language) fd.append('language', meta.language)
+    if (meta?.tags) fd.append('tags', meta.tags)
+    if (meta?.sample_text) fd.append('sample_text', meta.sample_text)
+    const resp = await fetch(`${BASE}/voice-library/upload`, { method: 'POST', body: fd })
+    const json = await resp.json()
+    if (!resp.ok || (json.code && json.code >= 400)) throw new Error(json.message || `${resp.status}`)
+    return json.data ?? json
+  },
+  syncCurated: (onlyMissing = true) =>
+    api.post<{ added_count: number; backfilled_count: number; skipped_count: number; error_count: number; total_library_count: number; tracks: any[] }>('/voice-library/sync-curated', { only_missing: onlyMissing }),
+  update: (id: number, patch: { title?: string; gender?: string; language?: string; tags?: string; sample_text?: string }) =>
+    api.patch<any>(`/voice-library/${id}`, patch),
+  del: (id: number) => api.del<{ deleted_id: number; title: string }>(`/voice-library/${id}`),
+  bindCharacter: (voiceId: number, characterId: number) =>
+    api.post<any>(`/voice-library/${voiceId}/bind`, { character_id: characterId }),
+  unbindCharacter: (voiceId: number, characterId: number) =>
+    api.post<any>(`/voice-library/${voiceId}/unbind`, { character_id: characterId }),
 }
 export const aiConfigAPI = {
   list: (t?: string) => api.get(`/ai-configs${t ? `?service_type=${t}` : ''}`),
@@ -255,4 +315,62 @@ export const serverUpdateAPI = {
   state: () => api.get('/server-update/state'),
   check: () => api.post('/server-update/check'),
   apply: () => api.post('/server-update/apply'),
+}
+
+// 全局 PDS 导演 Agent 助手接口
+export const assistantAPI = {
+  listSessions: (dramaId?: number | null) =>
+    api.get<{ sessions: any[]; recommended_session_id: number | null }>(
+      `/assistant/sessions${dramaId ? `?drama_id=${dramaId}` : ''}`,
+    ),
+  createSession: (data: { title?: string; drama_id?: number | null; episode_id?: number | null; mode?: string } = {}) =>
+    api.post<any>('/assistant/sessions', data),
+  getSession: (id: number) =>
+    api.get<{ session: any; messages: any[] }>(`/assistant/sessions/${id}`),
+  updateSession: (id: number, data: { title?: string; mode?: string; drama_id?: number | null; episode_id?: number | null }) =>
+    api.patch<any>(`/assistant/sessions/${id}`, data),
+  deleteSession: (id: number) =>
+    api.del<{ deleted_id: number }>(`/assistant/sessions/${id}`),
+  sendMessage: (id: number, payload: {
+    content: string
+    mode?: string
+    page_context?: any
+    model?: string
+    config_id?: number
+    attachments?: Array<{ docId: string; fileName: string; charCount?: number; chapterCount?: number; titleGuess?: string }>
+  }) =>
+    api.post<{ run_id: string; session: any; user_message: any }>(`/assistant/sessions/${id}/messages`, payload),
+  uploadDocument: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const resp = await fetch(`${BASE}/assistant/documents/upload`, {
+      method: 'POST',
+      body: fd,
+    })
+    const json = await resp.json().catch(() => ({}))
+    if (!resp.ok || (json.code && json.code >= 400)) {
+      throw new Error(json.message || `上传失败 (${resp.status})`)
+    }
+    return (json.data ?? json) as {
+      doc_id: string
+      file_name: string
+      ext: string
+      size_bytes: number
+      char_count: number
+      chapter_count: number
+      title_guess: string
+      chapters?: Array<{ index: number; title: string; char_count: number }>
+      preview: string
+    }
+  },
+  checkpointAction: (id: number, payload: { action: 'approve' | 'feedback'; feedback?: string; page_context?: any; model?: string; config_id?: number }) =>
+    api.post<{ run_id: string; session: any; user_message: any }>(`/assistant/sessions/${id}/checkpoint-action`, payload),
+  abortRun: (id: number) =>
+    api.post<{ session_id: number; aborted: boolean }>(`/assistant/sessions/${id}/abort`),
+  eventsUrl: (id: number, afterSeq = 0) =>
+    `${BASE}/assistant/sessions/${id}/events${afterSeq > 0 ? `?after_seq=${afterSeq}` : ''}`,
+  revertPromptDiff: (payload: { target_kind: string; target_id: number; before_prompt: string }) =>
+    api.post<{ reverted: boolean }>('/assistant/prompt-diff/revert', payload),
+  regeneratePromptDiff: (payload: { target_kind: string; target_id: number; parent_id?: number; episode_id?: number }) =>
+    api.post<any>('/assistant/prompt-diff/regenerate', payload),
 }

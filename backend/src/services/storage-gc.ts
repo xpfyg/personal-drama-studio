@@ -115,6 +115,7 @@ export async function collectActiveMediaReferences(keepRecentTaskDays = 7): Prom
     .filter(sb => activeEpisodeIds.has(sb.episodeId))
   for (const sb of storyboards) {
     addRefWithCompanions(sb.composedImage, refs)
+    addRefWithCompanions(sb.blockingImage, refs)
     addRefWithCompanions(sb.firstFrameImage, refs)
     addRefWithCompanions(sb.lastFrameImage, refs)
     addRefWithCompanions(sb.videoUrl, refs)
@@ -130,10 +131,18 @@ export async function collectActiveMediaReferences(keepRecentTaskDays = 7): Prom
     collectJsonRefs(m.scenes, refs)
   }
 
-  // 保护情绪配乐库与活跃剧集精剪时间线引用的音频/视频素材
+  // 保护情绪配乐库、音效库、音色库与活跃剧集精剪时间线引用的音频/视频素材
   const bgms = await db.select().from(schema.bgmTracks)
   for (const b of bgms) {
     addRefWithCompanions(b.audioUrl, refs)
+  }
+  const sfxs = await db.select().from(schema.sfxTracks)
+  for (const s of sfxs) {
+    addRefWithCompanions(s.audioUrl, refs)
+  }
+  const voices = await db.select().from(schema.voiceTracks)
+  for (const v of voices) {
+    addRefWithCompanions(v.audioUrl, refs)
   }
   const timelines = (await db.select().from(schema.episodeTimelines))
     .filter(tl => activeEpisodeIds.has(tl.episodeId))
@@ -142,6 +151,7 @@ export async function collectActiveMediaReferences(keepRecentTaskDays = 7): Prom
       const parsed = JSON.parse(tl.timelineJson)
       for (const c of parsed?.videoClips || []) addRefWithCompanions(c?.videoUrl, refs)
       for (const b of parsed?.bgmClips || []) addRefWithCompanions(b?.audioUrl, refs)
+      for (const s of parsed?.sfxClips || []) addRefWithCompanions(s?.audioUrl, refs)
     } catch {}
   }
 

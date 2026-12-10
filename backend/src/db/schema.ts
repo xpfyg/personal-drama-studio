@@ -57,6 +57,7 @@ export const characters = sqliteTable('characters', {
   imageUrl: text('image_url'),
   voiceAudioUrl: text('voice_audio_url'),
   voiceAudioName: text('voice_audio_name'),
+  voiceLibraryId: integer('voice_library_id'),
   referenceImages: text('reference_images'),
   seedValue: text('seed_value'),
   sortOrder: integer('sort_order'),
@@ -137,12 +138,15 @@ export const storyboards = sqliteTable('storyboards', {
   result: text('result'),
   atmosphere: text('atmosphere'),
   imagePrompt: text('image_prompt'),
+  blockingPrompt: text('blocking_prompt'),
   videoPrompt: text('video_prompt'),
   bgmPrompt: text('bgm_prompt'),
   soundEffect: text('sound_effect'),
   description: text('description'),
   duration: integer('duration').default(0),
   composedImage: text('composed_image'),
+  blockingImage: text('blocking_image'),
+  stagingJson: text('staging_json'),
   firstFrameImage: text('first_frame_image'),
   lastFrameImage: text('last_frame_image'),
   referenceImages: text('reference_images'),
@@ -347,8 +351,61 @@ export const bgmTracks = sqliteTable('bgm_tracks', {
   bpm: integer('bpm').default(90),
   durationSec: real('duration_sec').default(36),
   audioUrl: text('audio_url').notNull(),
-  source: text('source').notNull().default('builtin'), // 'builtin' | 'upload' | 'ai_generated'
+  source: text('source').notNull().default('builtin'), // 'builtin' | 'curated' | 'upload' | 'ai_generated'
   prompt: text('prompt'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
+})
+
+export const sfxTracks = sqliteTable('sfx_tracks', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  title: text('title').notNull(),
+  category: text('category').notNull(), // 'action_impact' | 'foley_life' | 'digital_office' | 'weather_env' | 'human_crowd' | 'cinematic_transition'
+  tags: text('tags'),
+  durationSec: real('duration_sec').default(2.0),
+  audioUrl: text('audio_url').notNull(),
+  source: text('source').notNull().default('curated'), // 'curated' | 'upload'
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const voiceTracks = sqliteTable('voice_tracks', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  title: text('title').notNull(),
+  gender: text('gender').notNull().default('neutral'), // 'male' | 'female' | 'child' | 'elder' | 'neutral'
+  language: text('language').notNull().default('zh'), // 'zh' | 'en' | 'multi'
+  tags: text('tags'),
+  sampleText: text('sample_text'),
+  durationSec: real('duration_sec').default(3.8),
+  audioUrl: text('audio_url').notNull(),
+  source: text('source').notNull().default('curated'), // 'curated' | 'upload' | 'ai_designed'
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const assistantSessions = sqliteTable('assistant_sessions', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  title: text('title').notNull().default('新对话'),
+  dramaId: integer('drama_id'),
+  episodeId: integer('episode_id'),
+  mode: text('mode').notNull().default('advisor'), // 'advisor' | 'co_producer' | 'autopilot'
+  status: text('status').notNull().default('idle'), // 'idle' | 'running' | 'awaiting_confirmation' | 'error'
+  pendingCheckpointJson: text('pending_checkpoint_json'),
+  activeRunJson: text('active_run_json'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const assistantMessages = sqliteTable('assistant_messages', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  sessionId: integer('session_id').notNull(),
+  role: text('role').notNull(), // 'user' | 'assistant' | 'system'
+  content: text('content').notNull(),
+  mode: text('mode'),
+  pageContextJson: text('page_context_json'),
+  cardsJson: text('cards_json'),
+  toolCallsJson: text('tool_calls_json'),
+  reasoningText: text('reasoning_text'),
+  costJson: text('cost_json'),
+  createdAt: text('created_at').notNull(),
 })

@@ -17,6 +17,7 @@ import { getConfigById, isOfficialProvider, type AIConfig } from './ai.js'
 import { joinProviderUrl } from './adapters/url.js'
 import { runVolcengineArkAudioTask, VolcengineModelNotOpenError } from './volcengine-ark-audio.js'
 import { logTaskProgress, logTaskWarn } from '../utils/task-logger.js'
+import { ensureVoiceInLibraryFromCharacter } from './voice-library.js'
 
 export interface DesignCharacterVoiceOptions {
   voicePrompt?: string
@@ -411,10 +412,19 @@ export async function designAndBindCharacterVoice(
   }
 
   const displayName = `${char.name}_voice.${audioResult.ext}`
+  const voiceLibraryId = await ensureVoiceInLibraryFromCharacter({
+    audioUrl: relPath,
+    originalName: displayName,
+    character: char,
+    source: 'ai_designed',
+    durationSec,
+    sampleText,
+  })
   await db.update(schema.characters)
     .set({
       voiceAudioUrl: relPath,
       voiceAudioName: displayName,
+      voiceLibraryId,
       updatedAt: now(),
     })
     .where(eq(schema.characters.id, characterId))

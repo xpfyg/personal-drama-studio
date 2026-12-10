@@ -6,7 +6,19 @@ import { toSnakeCaseArray, toSnakeCase } from '../utils/transform.js'
 import { getActiveConfigId } from '../services/ai.js'
 import { EXTRACT_TARGETS, getExtractionStatus, startExtraction, type ExtractTarget } from '../services/extraction.js'
 import { getVideoPromptBatchStatus, startVideoPromptBatch } from '../services/video-prompts.js'
-import { generateStoryboardSheet, getRewritingStoryboardIdsForEpisode } from '../services/storyboard-pipeline.js'
+import {
+  collectStoryboardAssetContext,
+  computeStoryboardSequenceMetadata,
+  detectComplexBlockingShot,
+  generateBlockingStoryboardSheet,
+  generateStoryboardSheet,
+  getRewritingStoryboardIdsForEpisode,
+} from '../services/storyboard-pipeline.js'
+import {
+  cancelEpisodeVideoChain,
+  getEpisodeVideoChainStatus,
+  startEpisodeVideoChain,
+} from '../services/video-chain.js'
 import { captureScriptSnapshot, captureStoryboardsSnapshot, listEpisodeSnapshots, restoreEpisodeSnapshot, type SnapshotType } from '../services/snapshots.js'
 import { getStylingsByCharacterIds, serializeCharactersWithStylings } from '../services/character-stylings.js'
 
@@ -156,9 +168,9 @@ app.post('/:id/generate-video-prompts', async (c) => {
     ? body.storyboard_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
     : undefined
   const result = await startVideoPromptBatch(ep.id, ep.dramaId, { model: body.model || undefined, configId: body.config_id ?? undefined }, storyboardIds)
-  if (result.total === -1) return success(c, { status: 'running', already_running: true })
-  if (!result.started) return success(c, { status: 'idle', total: 0 })
-  return success(c, { status: 'running', total: result.total })
+  if (result.total === -1) return success(c, { started: false, status: 'running', already_running: true })
+  if (!result.started) return success(c, { started: false, status: 'idle', total: 0 })
+  return success(c, { started: true, status: 'running', total: result.total })
 })
 
 // GET /episodes/:id/video-prompts-status — 查询批量视频提示词任务状态
@@ -167,7 +179,7 @@ app.get('/:id/video-prompts-status', async (c) => {
   return success(c, getVideoPromptBatchStatus(id))
 })
 
-// POST /episodes/:id/generate-storyboard-images — 批量生成多格分镜故事板（默认成图后自动 VLM 看图重写 video_prompt）
+// POST /episodes/:id/generate-storyboard-images — 按需批量生成多格分镜故事板（默认携带上一镜尾帧+多参，不自动覆写 video_prompt）
 app.post('/:id/generate-storyboard-images', async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => ({}))
@@ -182,7 +194,9 @@ app.post('/:id/generate-storyboard-images', async (c) => {
     ? body.storyboard_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
     : null
   const force = body.force === true
-  const autoRewritePrompt = body.auto_rewrite_prompt !== false
+  const autoRewritePrompt = body.auto_rewrite_prompt === true
+  const includePrevTail = body.include_prev_tail !== false
+  const includeBlockingForComplex = body.include_blocking_for_complex === true
 
   const targets = sbs.filter(sb => {
     if (sb.deletedAt) return false
@@ -191,14 +205,34 @@ app.post('/:id/generate-storyboard-images', async (c) => {
   })
 
   const taskIds: number[] = []
+  const blockingTaskIds: number[] = []
   const submittedStoryboardIds: number[] = []
   const errors: Array<{ storyboard_id: number; error: string }> = []
   for (const sb of targets) {
     try {
+      if (includeBlockingForComplex && !String(sb.blockingImage || '').trim()) {
+        const ctx = await collectStoryboardAssetContext(sb.id)
+        if (ctx.isComplexBlocking) {
+          const bRes = await generateBlockingStoryboardSheet(sb.id, {
+            model: body.model || undefined,
+            configId: body.config_id ? Number(body.config_id) : undefined,
+            autoGenerateStoryboard: true,
+            autoRewritePrompt,
+            includePrevTail,
+            visionModel: body.vision_model || undefined,
+            visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
+          })
+          blockingTaskIds.push(bRes.task_id)
+          taskIds.push(bRes.task_id)
+          submittedStoryboardIds.push(sb.id)
+          continue
+        }
+      }
       const res = await generateStoryboardSheet(sb.id, {
         model: body.model || undefined,
         configId: body.config_id ? Number(body.config_id) : undefined,
         autoRewritePrompt,
+        includePrevTail,
         visionModel: body.vision_model || undefined,
         visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
       })
@@ -212,11 +246,56 @@ app.post('/:id/generate-storyboard-images', async (c) => {
   return success(c, {
     episode_id: id,
     task_ids: taskIds,
+    blocking_task_ids: blockingTaskIds,
     storyboard_ids: submittedStoryboardIds,
     count: taskIds.length,
     auto_rewrite_prompt: autoRewritePrompt,
+    include_prev_tail: includePrevTail,
+    include_blocking_for_complex: includeBlockingForComplex,
     errors,
   })
+})
+
+// POST /episodes/:id/generate-videos — 同集视频批量生成（默认 sequential 顺序链式 + 前镜尾帧自动衔接下一镜提示词）
+app.post('/:id/generate-videos', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, id))
+  if (!ep) return notFound(c, '剧集不存在')
+
+  const mode = body.mode === 'concurrent' ? 'concurrent' : 'sequential'
+  const storyboardIds = Array.isArray(body.storyboard_ids)
+    ? body.storyboard_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : undefined
+
+  const result = await startEpisodeVideoChain(id, {
+    mode,
+    chainPrevTail: body.chain_prev_tail !== false,
+    storyboardIds,
+    model: body.model || undefined,
+    configId: body.config_id ? Number(body.config_id) : undefined,
+    visionModel: body.vision_model || undefined,
+    visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
+    forceNew: body.force_new === true,
+  })
+
+  return success(c, {
+    started: result.started,
+    already_running: Boolean(result.already_running),
+    ...result.status,
+  })
+})
+
+// GET /episodes/:id/video-chain-status — 查询同集顺序链式/批量视频生成状态
+app.get('/:id/video-chain-status', async (c) => {
+  const id = Number(c.req.param('id'))
+  return success(c, getEpisodeVideoChainStatus(id))
+})
+
+// POST /episodes/:id/video-chain-cancel — 取消同集链式队列中尚未提交的后续镜头
+app.post('/:id/video-chain-cancel', async (c) => {
+  const id = Number(c.req.param('id'))
+  return success(c, cancelEpisodeVideoChain(id))
 })
 
 // GET /episodes/:id/storyboard-rewrite-status — 查询当前正在自动执行 VLM 看图重写视频提示词的分镜 ID
@@ -270,7 +349,16 @@ app.get('/:episode_id/storyboards', async (c) => {
   const allProps = (await db.select().from(schema.props))
     .filter(p => episodePropIds.includes(p.id) && !p.deletedAt)
 
-  return success(c, rows.map((row) => {
+  const allScenes = (await db.select({ id: schema.scenes.id, location: schema.scenes.location }).from(schema.scenes)
+    .where(isNull(schema.scenes.deletedAt)))
+  const scenesById = new Map(allScenes.map(s => [s.id, s]))
+
+  const activeRows = rows.filter(r => !r.deletedAt)
+  const sequenceMetaBySb = computeStoryboardSequenceMetadata(activeRows, {
+    scenesById,
+    charIdsByStoryboard,
+  })
+  return success(c, activeRows.map((row, idx) => {
     const rawStylingMap = charStylingsByStoryboard.get(row.id) || {}
     const validStylingMap: Record<string, number> = {}
     const boundChars = allChars
@@ -288,16 +376,31 @@ app.get('/:episode_id/storyboards', async (c) => {
           effective_image_url: activeStyling ? (activeStyling.imageUrl || '') : (ch.imageUrl || ''),
         }
       })
+    const boundProps = allProps
+      .filter(p => (propIdsByStoryboard.get(row.id) || []).includes(p.id))
+      .map(p => toSnakeCase(p))
+    const prevRow = idx > 0 ? activeRows[idx - 1] : null
+    const isComplexBlocking = detectComplexBlockingShot({
+      characterCount: boundChars.length,
+      propCount: boundProps.length,
+      description: row.description,
+      atmosphere: row.atmosphere,
+      blockingImage: row.blockingImage,
+    })
 
+    const seqMeta = sequenceMetaBySb.get(row.id)
     return {
       ...toSnakeCase(row),
       character_ids: charIdsByStoryboard.get(row.id) || [],
       character_stylings: validStylingMap,
       prop_ids: propIdsByStoryboard.get(row.id) || [],
       characters: boundChars,
-      props: allProps
-        .filter(p => (propIdsByStoryboard.get(row.id) || []).includes(p.id))
-        .map(p => toSnakeCase(p)),
+      props: boundProps,
+      prev_tail_frame_image: prevRow?.lastFrameImage || null,
+      prev_storyboard_id: prevRow?.id ?? null,
+      prev_tail_gate: seqMeta?.prev_tail_gate || { allowed: false, reason: 'first_shot' },
+      sequence_info: seqMeta?.sequence_info || null,
+      is_complex_blocking: isComplexBlocking,
     }
   }))
 })

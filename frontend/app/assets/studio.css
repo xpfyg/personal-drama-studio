@@ -147,7 +147,8 @@
   --z-header: 20;
   --z-overlay: 100;
   --z-menu: 200;
-  --z-blocking: 9999;
+  --z-assistant: 10020;
+  --z-blocking: 10100;
 
   color-scheme: light;
 }

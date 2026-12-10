@@ -101,6 +101,9 @@
             <button type="button" :class="['jy-tab', leftTab === 'bgm' && 'on']" @click="leftTab = 'bgm'">
               <Music :size="12" /> {{ isZh ? '配乐' : 'BGM' }}
             </button>
+            <button type="button" :class="['jy-tab', leftTab === 'sfx' && 'on']" @click="leftTab = 'sfx'">
+              <Zap :size="12" /> {{ isZh ? '音效' : 'SFX' }}
+            </button>
             <button type="button" :class="['jy-tab', leftTab === 'subs' && 'on']" @click="leftTab = 'subs'">
               <Type :size="12" /> {{ isZh ? '字幕' : 'Subs' }}
             </button>
@@ -151,7 +154,7 @@
                   <button type="button" class="jy-btn jy-btn-xs" @click="bgmUploadInput?.click()">
                     <Upload :size="11" />
                   </button>
-                  <input ref="bgmUploadInput" type="file" accept=".mp3,.wav,.m4a,.aac" class="jy-hidden" @change="handleUploadBgm" />
+                  <input ref="bgmUploadInput" type="file" multiple accept=".mp3,.wav,.m4a,.aac" class="jy-hidden" @change="handleUploadBgm" />
                 </div>
                 <input
                   v-model="newBgmPrompt"
@@ -168,8 +171,9 @@
                     <Play v-else :size="12" />
                   </button>
                   <div class="jy-bgm-info">
-                    <div class="jy-bgm-title truncate">{{ track.title }}</div>
-                    <div class="jy-bgm-meta mono">{{ track.mood }} · {{ Math.round(track.durationSec || track.duration_sec || 36) }}s</div>
+                    <div class="jy-bgm-title truncate" :title="track.tags || track.title">{{ track.title }}</div>
+                    <div class="jy-bgm-meta mono truncate">{{ track.mood }} · {{ track.bpm || 90 }} BPM · {{ Math.round(track.durationSec || track.duration_sec || 36) }}s</div>
+                    <div v-if="track.tags" class="jy-bgm-tags truncate" :title="track.tags">{{ track.tags }}</div>
                   </div>
                   <button type="button" class="jy-mini-add" :title="isZh ? '添加到配乐轨' : 'Add to BGM track'" @click="addBgmToTrack(track)">
                     <Plus :size="12" />
@@ -177,6 +181,51 @@
                 </div>
               </div>
               <audio ref="previewTrackAudioEl" class="jy-hidden" @ended="previewingBgmId = null" />
+            </div>
+
+            <!-- Tab 2.5: 短剧音效库（智能打标 + 一键插入红针处） -->
+            <div v-else-if="leftTab === 'sfx'" class="jy-bgm-drawer">
+              <div class="jy-bgm-gen-box">
+                <div class="jy-bgm-gen-row">
+                  <select v-model="sfxFilterCat" class="jy-input">
+                    <option value="all">{{ isZh ? '全部分类' : 'All SFX' }}</option>
+                    <option value="action_impact">{{ isZh ? '动作打击' : 'Action' }}</option>
+                    <option value="foley_life">{{ isZh ? '门窗脚步' : 'Foley' }}</option>
+                    <option value="digital_office">{{ isZh ? '数码职场' : 'Digital' }}</option>
+                    <option value="weather_env">{{ isZh ? '天气环境' : 'Weather' }}</option>
+                    <option value="human_crowd">{{ isZh ? '人群生理' : 'Crowd' }}</option>
+                    <option value="cinematic_transition">{{ isZh ? '悬疑转场' : 'Transition' }}</option>
+                  </select>
+                  <button type="button" class="jy-btn jy-btn-xs" :title="isZh ? '上传本地音效（自动打标）' : 'Upload SFX'" @click="sfxUploadInput?.click()">
+                    <Upload :size="11" />
+                  </button>
+                  <input ref="sfxUploadInput" type="file" multiple accept=".mp3,.wav,.m4a,.aac" class="jy-hidden" @change="handleUploadSfx" />
+                </div>
+                <input
+                  v-model.trim="sfxSearchKw"
+                  type="text"
+                  class="jy-input"
+                  :placeholder="isZh ? '搜音效 / 触发词：巴掌、摔门、震动…' : 'Search SFX…'"
+                />
+              </div>
+
+              <div class="jy-bgm-list">
+                <div v-for="s in filteredSfxTracks" :key="s.id" class="jy-bgm-item">
+                  <button type="button" class="jy-icon-btn sm" @click="togglePreviewSfx(s)">
+                    <Pause v-if="previewingSfxId === s.id" :size="12" />
+                    <Play v-else :size="12" />
+                  </button>
+                  <div class="jy-bgm-info">
+                    <div class="jy-bgm-title truncate" :title="s.tags || s.title">{{ s.title }}</div>
+                    <div class="jy-bgm-meta mono truncate">{{ s.category }} · {{ Number(s.durationSec || s.duration_sec || 1.5).toFixed(1) }}s</div>
+                    <div v-if="s.tags" class="jy-bgm-tags truncate" :title="s.tags">{{ s.tags }}</div>
+                  </div>
+                  <button type="button" class="jy-mini-add" :title="isZh ? '插入到当前红针位置' : 'Insert SFX at playhead'" @click="addSfxToTrack(s)">
+                    <Plus :size="12" />
+                  </button>
+                </div>
+              </div>
+              <audio ref="previewSfxAudioEl" class="jy-hidden" @ended="previewingSfxId = null" />
             </div>
 
             <!-- Tab 3: 字幕列表 -->
@@ -299,8 +348,9 @@
               </div>
             </div>
 
-            <!-- 隐藏的实时同步配乐播放器 -->
+            <!-- 隐藏的实时同步配乐与音效播放器 -->
             <audio ref="bgmAudioEl" loop preload="auto" class="jy-hidden" />
+            <audio ref="sfxAudioEl" preload="auto" class="jy-hidden" />
           </div>
 
           <!-- 监视器播控栏 -->
@@ -504,6 +554,45 @@
             </label>
           </div>
 
+          <!-- 选中 SFX 音效属性 -->
+          <div v-else-if="selectedSfx" class="jy-insp">
+            <div class="jy-insp-title">
+              <span>{{ isZh ? '音效段属性' : 'SFX Clip' }}</span>
+              <button type="button" class="jy-btn jy-btn-xs jy-btn-danger" @click="deleteSelected"><Trash2 :size="11" /></button>
+            </div>
+            <div class="jy-field">
+              <span>{{ isZh ? '选择音效' : 'Sound Effect' }}</span>
+              <select class="jy-input" :value="selectedSfx.sfxId" @change="changeSelectedSfxTrack(Number(($event.target as HTMLSelectElement).value))">
+                <option v-for="t in sfxTracks" :key="t.id" :value="t.id">{{ t.title }}</option>
+              </select>
+            </div>
+            <div class="jy-field">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '音效音量' : 'Volume' }}</span>
+                <span class="mono">{{ Math.round((selectedSfx.volume ?? 0.38) * 100) }}%</span>
+              </div>
+              <input type="range" min="0" max="1.2" step="0.02" v-model.number="selectedSfx.volume" @change="markDirty" />
+            </div>
+            <div class="jy-grid-2">
+              <label class="jy-num-field">
+                <span>{{ isZh ? '起点(s)' : 'Start' }}</span>
+                <input type="number" step="0.1" min="0" v-model.number="selectedSfx.timelineStartSec" @change="markDirty" />
+              </label>
+              <label class="jy-num-field">
+                <span>{{ isZh ? '终点(s)' : 'End' }}</span>
+                <input type="number" step="0.1" min="0.2" v-model.number="selectedSfx.timelineEndSec" @change="markDirty" />
+              </label>
+              <label class="jy-num-field">
+                <span>{{ isZh ? '淡入(s)' : 'Fade In' }}</span>
+                <input type="number" step="0.05" min="0" max="2" v-model.number="selectedSfx.fadeInSec" @change="markDirty" />
+              </label>
+              <label class="jy-num-field">
+                <span>{{ isZh ? '淡出(s)' : 'Fade Out' }}</span>
+                <input type="number" step="0.05" min="0" max="2" v-model.number="selectedSfx.fadeOutSec" @change="markDirty" />
+              </label>
+            </div>
+          </div>
+
           <!-- 默认全局面板 -->
           <div v-else class="jy-insp">
             <div class="jy-insp-title"><span>{{ isZh ? '全局精剪参数' : 'Global Settings' }}</span></div>
@@ -682,6 +771,29 @@
                 </div>
               </div>
             </div>
+
+            <!-- Track 4: SFX 拟音与转场音效轨（拖拽平移 + 边缘缩放 + 实时预览） -->
+            <div class="jy-lane-row jy-lane-sfx">
+              <div class="jy-lane-head">
+                <Zap :size="12" />
+                <span>SFX</span>
+              </div>
+              <div class="jy-lane-track" @pointerdown="onTrackBgPointerDown">
+                <div
+                  v-for="sfx in (timeline.sfxClips || [])"
+                  :key="sfx.id"
+                  :class="['jy-block jy-block-sfx', { active: selectedKind === 'sfx' && selectedId === sfx.id }]"
+                  :style="blockStyle(sfx.timelineStartSec, sfx.timelineEndSec)"
+                  @pointerdown.stop="startSfxDrag($event, sfx, 'move')"
+                >
+                  <Zap :size="10" />
+                  <span class="truncate">{{ sfx.title }}</span>
+                  <span class="jy-bgm-vol mono">{{ Math.round((sfx.volume ?? 0.38) * 100) }}%</span>
+                  <div class="jy-trim-handle is-left" @pointerdown.stop="startSfxDrag($event, sfx, 'start')" />
+                  <div class="jy-trim-handle is-right" @pointerdown.stop="startSfxDrag($event, sfx, 'end')" />
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -695,7 +807,7 @@ import {
   ArrowLeft, ChevronLeft, ChevronRight, Clapperboard, Download, Film,
   Loader2, Magnet, Maximize2, Minimize2, Music, Pause, Play, Plus,
   Redo2, Save, Scissors, SkipBack, SkipForward, Sparkles, Trash2,
-  Type, Undo2, Upload, Volume2, VolumeX, Wand2, ZoomIn, ZoomOut,
+  Type, Undo2, Upload, Volume2, VolumeX, Wand2, Zap, ZoomIn, ZoomOut,
 } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import { toast } from 'vue-sonner'
@@ -715,6 +827,7 @@ const props = defineProps<{
   exportMerges: any[]
   initialTimeline: any
   initialBgmTracks: any[]
+  initialSfxTracks?: any[]
   running?: boolean
   runningType?: string | null
   agentStepLabel?: string
@@ -737,13 +850,17 @@ const timelineScrollEl = ref<HTMLElement | null>(null)
 const videoAEl = ref<HTMLVideoElement | null>(null)
 const videoBEl = ref<HTMLVideoElement | null>(null)
 const bgmAudioEl = ref<HTMLAudioElement | null>(null)
+const sfxAudioEl = ref<HTMLAudioElement | null>(null)
 const previewTrackAudioEl = ref<HTMLAudioElement | null>(null)
+const previewSfxAudioEl = ref<HTMLAudioElement | null>(null)
 const bgmUploadInput = ref<HTMLInputElement | null>(null)
+const sfxUploadInput = ref<HTMLInputElement | null>(null)
 const inlineSubInputEl = ref<HTMLInputElement | null>(null)
 
 const timeline = ref<any>(null)
 const bgmTracks = ref<any[]>([])
-const leftTab = ref<'shots' | 'bgm' | 'subs' | 'exports'>('shots')
+const sfxTracks = ref<any[]>([])
+const leftTab = ref<'shots' | 'bgm' | 'sfx' | 'subs' | 'exports'>('shots')
 const dirty = ref(false)
 const analyzing = ref(false)
 const saving = ref(false)
@@ -754,6 +871,18 @@ const busy = computed(() => analyzing.value || saving.value || rendering.value |
 const newBgmMood = ref('dark_suspense')
 const newBgmPrompt = ref('')
 const previewingBgmId = ref<number | null>(null)
+const sfxFilterCat = ref('all')
+const sfxSearchKw = ref('')
+const previewingSfxId = ref<number | null>(null)
+
+const filteredSfxTracks = computed(() => {
+  const kw = sfxSearchKw.value.trim().toLowerCase()
+  return sfxTracks.value.filter((s) => {
+    if (sfxFilterCat.value !== 'all' && s.category !== sfxFilterCat.value) return false
+    if (!kw) return true
+    return `${s.title || ''} ${s.tags || ''} ${s.category || ''}`.toLowerCase().includes(kw)
+  })
+})
 
 // 撤销/重做栈（40 步）
 const undoStack = ref<string[]>([])
@@ -762,7 +891,7 @@ const canUndo = computed(() => undoStack.value.length > 0)
 const canRedo = computed(() => redoStack.value.length > 0)
 
 // 选中状态
-const selectedKind = ref<'video' | 'subtitle' | 'bgm' | null>(null)
+const selectedKind = ref<'video' | 'subtitle' | 'bgm' | 'sfx' | null>(null)
 const selectedId = ref<string | null>(null)
 
 // 播放与时间轴状态
@@ -833,6 +962,9 @@ const selectedSubtitle = computed(() =>
 const selectedBgm = computed(() =>
   selectedKind.value === 'bgm' ? (timeline.value?.bgmClips || []).find((b: any) => b.id === selectedId.value) : null,
 )
+const selectedSfx = computed(() =>
+  selectedKind.value === 'sfx' ? (timeline.value?.sfxClips || []).find((s: any) => s.id === selectedId.value) : null,
+)
 
 // 当前播放指针命中的视频片段、字幕与配乐
 const activeClipInfo = computed(() => getClipInfoAt(playheadSec.value))
@@ -853,6 +985,11 @@ const activeKaraokeCharIndex = computed(() => {
 const activeBgmClip = computed(() => {
   const t = playheadSec.value
   return (timeline.value?.bgmClips || []).find((b: any) => t >= b.timelineStartSec && t <= b.timelineEndSec) || null
+})
+
+const activeSfxClip = computed(() => {
+  const t = playheadSec.value
+  return (timeline.value?.sfxClips || []).find((s: any) => t >= s.timelineStartSec && t <= s.timelineEndSec) || null
 })
 
 const isLiveDucking = computed(() => Boolean(timeline.value?.ducking?.enabled && activeBgmClip.value && activeSubtitle.value))
@@ -1102,6 +1239,38 @@ function syncMonitorFrame(targetMasterSec: number, forcePlay = false) {
 
   preloadNextClip(index)
   syncBgmAudio(forcePlay || isPlaying.value)
+  syncSfxAudio(forcePlay || isPlaying.value)
+}
+
+function syncSfxAudio(playing: boolean) {
+  const el = sfxAudioEl.value
+  if (!el) return
+  const sfx = activeSfxClip.value
+  if (!sfx || muted.value) {
+    if (!el.paused) el.pause()
+    return
+  }
+  const url = mediaUrl(sfx.audioUrl)
+  if (!el.src.endsWith(url)) {
+    el.src = url
+    el.load()
+  }
+  const relT = Math.max(0, playheadSec.value - sfx.timelineStartSec)
+  const segDur = Math.max(0.2, sfx.timelineEndSec - sfx.timelineStartSec)
+  const fadeIn = sfx.fadeInSec > 0 ? Math.min(1, relT / sfx.fadeInSec) : 1
+  const fadeOut = sfx.fadeOutSec > 0 ? Math.min(1, (segDur - relT) / sfx.fadeOutSec) : 1
+  el.volume = Math.max(0, Math.min(1, (sfx.volume ?? 0.38) * fadeIn * fadeOut))
+  if (playing) {
+    const dur = Number.isFinite(el.duration) && el.duration > 0.2 ? el.duration : segDur
+    if (relT <= dur) {
+      if (Math.abs(el.currentTime - relT) > 0.35) {
+        try { el.currentTime = relT } catch {}
+      }
+      if (el.paused) void el.play().catch(() => {})
+    }
+  } else if (!el.paused) {
+    el.pause()
+  }
 }
 
 function stopPlayback() {
@@ -1113,6 +1282,7 @@ function stopPlayback() {
   videoAEl.value?.pause()
   videoBEl.value?.pause()
   bgmAudioEl.value?.pause()
+  sfxAudioEl.value?.pause()
 }
 
 function startPlayback() {
@@ -1375,6 +1545,37 @@ function startBgmDrag(ev: PointerEvent, bgm: any, mode: 'move' | 'start' | 'end'
   window.addEventListener('pointerup', onUp)
 }
 
+function startSfxDrag(ev: PointerEvent, sfx: any, mode: 'move' | 'start' | 'end') {
+  stopPlayback()
+  selectedKind.value = 'sfx'
+  selectedId.value = sfx.id
+  pushHistory()
+  const startX = ev.clientX
+  const origStart = sfx.timelineStartSec
+  const origEnd = sfx.timelineEndSec
+  const dur = origEnd - origStart
+
+  const onMove = (e: PointerEvent) => {
+    const dxSec = (e.clientX - startX) / pxPerSec.value
+    if (mode === 'move') {
+      const nextS = snapSec(Math.max(0, Math.min(totalDur.value - dur, origStart + dxSec)))
+      sfx.timelineStartSec = nextS
+      sfx.timelineEndSec = Math.round((nextS + dur) * 1000) / 1000
+    } else if (mode === 'start') {
+      sfx.timelineStartSec = snapSec(Math.max(0, Math.min(origEnd - 0.2, origStart + dxSec)))
+    } else {
+      sfx.timelineEndSec = snapSec(Math.max(origStart + 0.2, Math.min(totalDur.value, origEnd + dxSec)))
+    }
+    dirty.value = true
+  }
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+
 function onTimelineWheel(ev: WheelEvent) {
   if (ev.ctrlKey || ev.metaKey) {
     ev.preventDefault()
@@ -1434,6 +1635,9 @@ function deleteSelected() {
     dirty.value = true
   } else if (selectedKind.value === 'bgm') {
     timeline.value.bgmClips = timeline.value.bgmClips.filter((b: any) => b.id !== selectedId.value)
+    dirty.value = true
+  } else if (selectedKind.value === 'sfx') {
+    timeline.value.sfxClips = (timeline.value.sfxClips || []).filter((s: any) => s.id !== selectedId.value)
     dirty.value = true
   }
   selectedKind.value = null
@@ -1638,15 +1842,94 @@ async function handleGenerateBgm() {
 
 async function handleUploadBgm(ev: Event) {
   const input = ev.target as HTMLInputElement
-  const file = input.files?.[0]
+  const files = Array.from(input.files || [])
   input.value = ''
-  if (!file) return
-  try {
-    const created = await timelineAPI.uploadBgm(file, { mood: newBgmMood.value })
-    bgmTracks.value = [created, ...bgmTracks.value]
-    toast.success(isZh.value ? `已上传配乐「${created.title}」` : `Uploaded ${created.title}`)
-  } catch (e) {
-    toastError(e)
+  if (!files.length) return
+  let okCount = 0
+  for (const file of files) {
+    try {
+      const created = await timelineAPI.uploadBgm(file, { mood: newBgmMood.value })
+      bgmTracks.value = [created, ...bgmTracks.value]
+      okCount++
+    } catch (e) {
+      toastError(e)
+    }
+  }
+  if (okCount > 0) {
+    toast.success(isZh.value ? `已上传 ${okCount} 首配乐到工作台曲库` : `Uploaded ${okCount} BGM track(s)`)
+  }
+}
+
+function togglePreviewSfx(track: any) {
+  const el = previewSfxAudioEl.value
+  if (!el) return
+  if (previewingSfxId.value === track.id) {
+    el.pause()
+    previewingSfxId.value = null
+    return
+  }
+  stopPlayback()
+  el.src = mediaUrl(track.audioUrl || track.audio_url)
+  void el.play().catch(() => {})
+  previewingSfxId.value = track.id
+}
+
+function addSfxToTrack(track: any) {
+  if (!timeline.value) return
+  pushHistory()
+  if (!Array.isArray(timeline.value.sfxClips)) timeline.value.sfxClips = []
+  const dur = Math.max(0.4, Math.min(Number(track.durationSec || track.duration_sec) || 2.0, 6.0))
+  const start = Math.round(playheadSec.value * 100) / 100
+  const end = Math.min(totalDur.value, Math.round((start + dur) * 100) / 100)
+  const id = `sfx-${Date.now().toString(36)}`
+  timeline.value.sfxClips.push({
+    id,
+    sfxId: track.id,
+    title: track.title,
+    category: track.category,
+    audioUrl: track.audioUrl || track.audio_url,
+    timelineStartSec: start,
+    timelineEndSec: Math.max(start + 0.25, end),
+    sourceOffsetSec: 0,
+    volume: 0.38,
+    fadeInSec: 0.04,
+    fadeOutSec: 0.22,
+  })
+  selectedKind.value = 'sfx'
+  selectedId.value = id
+  dirty.value = true
+}
+
+function changeSelectedSfxTrack(sfxId: number) {
+  const track = sfxTracks.value.find(t => t.id === sfxId)
+  if (!track || !selectedSfx.value) return
+  pushHistory()
+  selectedSfx.value.sfxId = track.id
+  selectedSfx.value.title = track.title
+  selectedSfx.value.category = track.category
+  selectedSfx.value.audioUrl = track.audioUrl || track.audio_url
+  dirty.value = true
+}
+
+async function handleUploadSfx(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (!files.length) return
+  let okCount = 0
+  for (const file of files) {
+    try {
+      const created = await timelineAPI.uploadSfx(file, {
+        category: sfxFilterCat.value === 'all' ? 'auto' : sfxFilterCat.value,
+      })
+      sfxTracks.value = [created, ...sfxTracks.value]
+      okCount++
+    } catch (e) {
+      toastError(e)
+    }
+  }
+  if (okCount > 0) {
+    toast.success(isZh.value ? `已上传 ${okCount} 条音效并自动打标` : `Uploaded ${okCount} SFX`)
   }
 }
 
@@ -1661,6 +1944,7 @@ async function onAnalyze() {
     pushHistory()
     timeline.value = res.timeline
     bgmTracks.value = res.bgm_tracks || bgmTracks.value
+    sfxTracks.value = res.sfx_tracks || sfxTracks.value
     dirty.value = false
     emit('updated', res.timeline)
     nextTick(() => {
@@ -1754,6 +2038,10 @@ watch(() => props.open, async (isOpen) => {
   if (isOpen) {
     timeline.value = props.initialTimeline ? JSON.parse(JSON.stringify(props.initialTimeline)) : null
     bgmTracks.value = [...(props.initialBgmTracks || [])]
+    sfxTracks.value = [...(props.initialSfxTracks || [])]
+    if (!sfxTracks.value.length) {
+      timelineAPI.listSfx().then(list => { sfxTracks.value = list || [] }).catch(() => {})
+    }
     dirty.value = false
     undoStack.value = []
     redoStack.value = []
@@ -1782,6 +2070,10 @@ watch(() => props.initialTimeline, (val) => {
 
 watch(() => props.initialBgmTracks, (val) => {
   if (val) bgmTracks.value = [...val]
+})
+
+watch(() => props.initialSfxTracks, (val) => {
+  if (val) sfxTracks.value = [...val]
 })
 
 onMounted(() => {
@@ -1958,6 +2250,7 @@ onBeforeUnmount(() => {
 .jy-bgm-info { flex: 1; min-width: 0; }
 .jy-bgm-title { font-size: 11.5px; color: #f1f5f9; }
 .jy-bgm-meta { font-size: 10px; color: #64748b; }
+.jy-bgm-tags { font-size: 9.5px; color: #94a3b8; margin-top: 1px; }
 .jy-sub-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; background: #181c28; border: 1px solid transparent; cursor: pointer; font-size: 11.5px; }
 .jy-sub-row:hover { background: #1f2536; }
 .jy-sub-row.on { border-color: #f59e0b; background: rgba(245, 158, 11, 0.14); }
@@ -2259,6 +2552,7 @@ onBeforeUnmount(() => {
 .jy-lane-v1 { height: 74px; }
 .jy-lane-sub { height: 42px; }
 .jy-lane-bgm { height: 44px; }
+.jy-lane-sfx { height: 40px; }
 .jy-lane-track { position: relative; flex: 1; background: #0e1118; }
 
 .jy-block {
@@ -2330,6 +2624,18 @@ onBeforeUnmount(() => {
   cursor: grab;
 }
 .jy-bgm-vol { margin-left: auto; font-size: 9.5px; opacity: 0.8; }
+.jy-block-sfx {
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.32), rgba(217, 119, 6, 0.24));
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fef3c7;
+  padding: 0 8px;
+  gap: 5px;
+  font-size: 11px;
+}
+.jy-block-sfx.active {
+  border-color: #fbbf24;
+  box-shadow: 0 0 0 1px #fbbf24;
+}
 
 /* 片段左右拖拽裁切把手 */
 .jy-trim-handle {

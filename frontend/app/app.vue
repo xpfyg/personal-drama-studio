@@ -3,6 +3,7 @@
     <NuxtPage />
   </NuxtLayout>
   <Toaster position="top-right" :duration="3000" :theme="resolvedTheme" />
+  <GlobalAgentAssistant />
   <MigrateOverlay />
   <AuthLockOverlay />
 </template>
@@ -13,6 +14,7 @@ import { Toaster, toast } from 'vue-sonner'
 import { useI18n } from 'vue-i18n'
 import MigrateOverlay from '~/components/MigrateOverlay.vue'
 import AuthLockOverlay from '~/components/AuthLockOverlay.vue'
+import GlobalAgentAssistant from '~/components/GlobalAgentAssistant.vue'
 import { useDesktopBridge } from '~/composables/useDesktopBridge'
 import { useAppUpdater } from '~/composables/useAppUpdater'
 import { useMigrateState } from '~/composables/useMigrateState'
@@ -113,5 +115,12 @@ onMounted(() => {
 .driver-active-element .driver-popover-arrow svg path,
 .driver-active-element .driver-popover-arrow svg polygon {
   fill: var(--accent) !important;
+}
+
+/* 全局助手右侧停靠分屏：无损预留右侧空间，方便边看分镜边改提示词 */
+html.assistant-docked .shell,
+html.assistant-docked .studio-fullscreen {
+  margin-right: var(--assistant-dock-w, 420px);
+  transition: margin-right 0.2s var(--ease-out);
 }
 </style>

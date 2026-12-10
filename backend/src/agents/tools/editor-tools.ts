@@ -9,7 +9,8 @@ import { db, schema } from '../../db/index.js'
 import { now } from '../../utils/response.js'
 import { getDramaId, getEpisodeId } from '../context.js'
 import { buildSmartEpisodeTimeline } from '../../services/clip-qa-probe.js'
-import { generateBgmTrack, listBgmTracks } from '../../services/bgm-library.js'
+import { generateBgmTrack, inferMoodFromSceneText, listBgmTracks } from '../../services/bgm-library.js'
+import { listSfxTracks } from '../../services/sfx-library.js'
 import { awaitRenderCompletion, renderEpisodeTimeline } from '../../services/timeline-renderer.js'
 import {
   recomputeTimelineMasterClock,
@@ -69,6 +70,11 @@ const analyzeEpisodeClips = createTool({
     await upsertEpisodeTimeline(episodeId, dramaId, timeline, qaReport)
 
     const bgms = await listBgmTracks()
+    const sfxs = await listSfxTracks()
+    const sbs = await db.select().from(schema.storyboards)
+      .where(eq(schema.storyboards.episodeId, episodeId))
+    const sbById = new Map(sbs.map(s => [s.id, s]))
+
     return {
       episode_id: episodeId,
       raw_duration_sec: timeline.rawDurationSec,
@@ -76,20 +82,30 @@ const analyzeEpisodeClips = createTool({
       saved_seconds: Number((timeline.rawDurationSec - timeline.totalDurationSec).toFixed(2)),
       subtitle_preset: timeline.subtitlePreset,
       subtitle_count: timeline.subtitles.length,
-      clips: timeline.videoClips.map((c, idx) => ({
-        storyboard_id: c.storyboardId,
-        shot_number: c.storyboardNumber,
-        location: c.location,
-        source_duration_sec: c.sourceDurationSec,
-        in_sec: c.inSec,
-        out_sec: c.outSec,
-        speed: c.speed,
-        transition_in: c.transitionIn,
-        qa_verdict: c.qaVerdict,
-        qa_note: c.qaNote,
-        available_takes_count: qaReport[idx]?.availableTakes?.length || 1,
-        dialogue_lines: qaReport[idx]?.expectedDialogue?.map(d => d.text) || [],
-      })),
+      clips: timeline.videoClips.map((c, idx) => {
+        const sb = sbById.get(c.storyboardId)
+        const bgmHint = sb?.bgmPrompt || ''
+        const sceneCtx = [sb?.title, sb?.location, sb?.atmosphere, sb?.description, sb?.result].filter(Boolean).join(' ')
+        return {
+          storyboard_id: c.storyboardId,
+          shot_number: c.storyboardNumber,
+          title: sb?.title || c.title || '',
+          location: c.location,
+          atmosphere: sb?.atmosphere || '',
+          bgm_prompt: bgmHint,
+          sound_effect: sb?.soundEffect || '',
+          inferred_mood: inferMoodFromSceneText(`${bgmHint} ${bgmHint} ${sceneCtx}`),
+          source_duration_sec: c.sourceDurationSec,
+          in_sec: c.inSec,
+          out_sec: c.outSec,
+          speed: c.speed,
+          transition_in: c.transitionIn,
+          qa_verdict: c.qaVerdict,
+          qa_note: c.qaNote,
+          available_takes_count: qaReport[idx]?.availableTakes?.length || 1,
+          dialogue_lines: qaReport[idx]?.expectedDialogue?.map(d => d.text) || [],
+        }
+      }),
       draft_bgm_clips: timeline.bgmClips.map(b => ({
         bgm_id: b.bgmId,
         title: b.title,
@@ -98,13 +114,31 @@ const analyzeEpisodeClips = createTool({
         end_sec: b.timelineEndSec,
         volume: b.volume,
       })),
+      draft_sfx_clips: (timeline.sfxClips || []).map(s => ({
+        sfx_id: s.sfxId,
+        title: s.title,
+        category: s.category,
+        start_sec: s.timelineStartSec,
+        end_sec: s.timelineEndSec,
+        volume: s.volume,
+      })),
       available_bgm_library: bgms.map(b => ({
         id: b.id,
         title: b.title,
         mood: b.mood,
         tags: b.tags,
+        bpm: b.bpm,
         duration_sec: b.durationSec,
         source: b.source,
+        prompt: b.prompt,
+      })),
+      available_sfx_library: sfxs.map(s => ({
+        id: s.id,
+        title: s.title,
+        category: s.category,
+        tags: s.tags,
+        duration_sec: s.durationSec,
+        source: s.source,
       })),
     }
   },
@@ -158,8 +192,10 @@ const listOrGenerateBgm = createTool({
         title: b.title,
         mood: b.mood,
         tags: b.tags,
+        bpm: b.bpm,
         duration_sec: b.durationSec,
         source: b.source,
+        prompt: b.prompt,
       })),
     }
   },
@@ -184,6 +220,14 @@ const saveEpisodeTimeline = createTool({
       bgm_id: z.number(),
       start_sec: z.number(),
       end_sec: z.number(),
+      volume: z.number().optional(),
+      fade_in_sec: z.number().optional(),
+      fade_out_sec: z.number().optional(),
+    })).optional(),
+    sfx_segments: z.array(z.object({
+      sfx_id: z.number(),
+      start_sec: z.number(),
+      end_sec: z.number().optional(),
       volume: z.number().optional(),
       fade_in_sec: z.number().optional(),
       fade_out_sec: z.number().optional(),
@@ -248,6 +292,31 @@ const saveEpisodeTimeline = createTool({
         .filter(Boolean) as any[]
     }
 
+    if (input.sfx_segments) {
+      const allSfx = await listSfxTracks()
+      const sfxById = new Map(allSfx.map(s => [s.id, s]))
+      spec.sfxClips = input.sfx_segments
+        .map((seg, idx) => {
+          const track = sfxById.get(seg.sfx_id)
+          if (!track) return null
+          const dur = Math.max(0.35, Number(track.durationSec) || 2.0)
+          return {
+            id: `sfx-${idx + 1}`,
+            sfxId: track.id,
+            title: track.title,
+            category: track.category,
+            audioUrl: track.audioUrl,
+            timelineStartSec: seg.start_sec,
+            timelineEndSec: seg.end_sec ?? (seg.start_sec + dur),
+            sourceOffsetSec: 0,
+            volume: seg.volume ?? 0.38,
+            fadeInSec: seg.fade_in_sec ?? 0.04,
+            fadeOutSec: seg.fade_out_sec ?? 0.22,
+          }
+        })
+        .filter(Boolean) as any[]
+    }
+
     const normalized = recomputeTimelineMasterClock(spec)
     await upsertEpisodeTimeline(episodeId, dramaId, normalized)
 
@@ -258,6 +327,7 @@ const saveEpisodeTimeline = createTool({
       saved_seconds: Number((normalized.rawDurationSec - normalized.totalDurationSec).toFixed(2)),
       subtitle_count: normalized.subtitles.length,
       bgm_count: normalized.bgmClips.length,
+      sfx_count: normalized.sfxClips?.length || 0,
       subtitle_preset: normalized.subtitlePreset,
     }
   },

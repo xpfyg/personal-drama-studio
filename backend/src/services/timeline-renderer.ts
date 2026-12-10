@@ -244,6 +244,46 @@ async function doRender(
       finalAudioLabel = 'outa'
     }
 
+    // SFX 音效轨混音（按入点精确定位，不参与 BGM 人声闪避，柔和限制峰值）
+    const validSfx = (timeline.sfxClips || []).filter(s => s.audioUrl && fs.existsSync(toAbsPath(s.audioUrl)))
+    const sfxSourceDurs = await Promise.all(
+      validSfx.map(s => getVideoDuration(toAbsPath(s.audioUrl))),
+    )
+    if (validSfx.length > 0 && masterDur > 0.3) {
+      const sfxLabels: string[] = []
+      validSfx.forEach((s, idx) => {
+        const inputIdx = N + validBgms.length + idx
+        const start = Math.max(0, Math.min(s.timelineStartSec, masterDur - 0.15))
+        const end = Math.max(start + 0.15, Math.min(s.timelineEndSec, masterDur))
+        const segDur = end - start
+        const fadeIn = Math.min(segDur / 2, s.fadeInSec ?? 0.04)
+        const fadeOut = Math.min(segDur / 2, s.fadeOutSec ?? 0.22)
+        const fadeOutSt = Math.max(0, segDur - fadeOut)
+        const delayMs = Math.round(start * 1000)
+
+        filterParts.push(
+          `[${inputIdx}:a]atrim=start=${(s.sourceOffsetSec || 0).toFixed(3)}:duration=${segDur.toFixed(3)},` +
+          `asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,` +
+          `volume=${(s.volume ?? 0.38).toFixed(3)},` +
+          `afade=t=in:st=0:d=${fadeIn.toFixed(3)},afade=t=out:st=${fadeOutSt.toFixed(3)}:d=${fadeOut.toFixed(3)},` +
+          `adelay=${delayMs}|${delayMs},apad=whole_dur=${masterDur.toFixed(3)},atrim=0:${masterDur.toFixed(3)}[sfx${idx}]`,
+        )
+        sfxLabels.push(`[sfx${idx}]`)
+      })
+
+      let sfxMixLabel = 'sfx0'
+      if (sfxLabels.length > 1) {
+        filterParts.push(
+          `${sfxLabels.join('')}amix=inputs=${sfxLabels.length}:duration=first:dropout_transition=0:normalize=0[sfxmix]`,
+        )
+        sfxMixLabel = 'sfxmix'
+      }
+      filterParts.push(
+        `[${finalAudioLabel}][${sfxMixLabel}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[outasfx]`,
+      )
+      finalAudioLabel = 'outasfx'
+    }
+
     // 烧录多预设 ASS 字幕
     let finalVideoLabel = 'vcat'
     if (timeline.burnSubtitles && timeline.subtitles.length > 0) {
@@ -278,6 +318,15 @@ async function doRender(
       for (const b of validBgms) {
         cmd = cmd.input(toAbsPath(b.audioUrl)).inputOptions(['-stream_loop', '-1'])
       }
+      validSfx.forEach((s, idx) => {
+        const segDur = Math.max(0.15, (s.timelineEndSec || 0) - (s.timelineStartSec || 0))
+        const srcDur = sfxSourceDurs[idx] || 0
+        if (srcDur > 0 && segDur > srcDur + 0.25) {
+          cmd = cmd.input(toAbsPath(s.audioUrl)).inputOptions(['-stream_loop', '-1'])
+        } else {
+          cmd = cmd.input(toAbsPath(s.audioUrl))
+        }
+      })
       cmd
         .complexFilter(filterParts.join(';'))
         .outputOptions([

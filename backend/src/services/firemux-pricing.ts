@@ -801,7 +801,7 @@ function normalizeBillingVideoResolution(model: string, resolution?: string | nu
   if (m.startsWith('minimax-h3')) {
     return (r === '2k' || r === '1080p') ? '2K' : '768P'
   }
-  if (m.startsWith('wan3.0-video')) {
+  if (m.startsWith('wan3.0-video') || m.startsWith('happywan')) {
     if (r === '480p') return '480P'
     if (r === '1080p') return '1080P'
     return '720P'

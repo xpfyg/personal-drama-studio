@@ -4,7 +4,7 @@
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { validAgentTypes } from '../agents/index.js'
-import { buildAgentRequestContext, getInvokedSkillsFromRC } from '../agents/context.js'
+import { buildAgentRequestContext, getInvokedSkillsFromRC, getReasoningTraceFromRC, notifyReasoningProgress } from '../agents/context.js'
 import { loadBasePromptFile } from '../agents/prompts.js'
 import { mastra } from '../mastra/index.js'
 import { getConfigById, getTextConfig } from '../services/ai.js'
@@ -14,12 +14,35 @@ import { logTaskError, logTaskPayload, logTaskProgress, logTaskStart, logTaskSuc
 
 const app = new Hono()
 
-function extractTokenCounts(usage: any): { inputTokens: number; outputTokens: number; cachedInputTokens: number } {
-  if (!usage || typeof usage !== 'object') return { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }
-  const inputTokens = Number(usage.inputTokens ?? usage.promptTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0
-  const outputTokens = Number(usage.outputTokens ?? usage.completionTokens ?? usage.output_tokens ?? usage.completion_tokens ?? 0) || 0
-  const cachedInputTokens = Number(usage.cachedInputTokens ?? usage.cached_input_tokens ?? usage.cacheReadInputTokens ?? 0) || 0
-  return { inputTokens, outputTokens, cachedInputTokens }
+function extractTokenCounts(usage: any): {
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  reasoningTokens: number
+} {
+  if (!usage || typeof usage !== 'object') {
+    return { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, reasoningTokens: 0 }
+  }
+  const rawIn = usage.inputTokens ?? usage.promptTokens ?? usage.input_tokens ?? usage.prompt_tokens
+  const rawOut = usage.outputTokens ?? usage.completionTokens ?? usage.output_tokens ?? usage.completion_tokens
+  const inputTokens = Number(typeof rawIn === 'object' ? rawIn?.total : rawIn) || 0
+  const outputTokens = Number(typeof rawOut === 'object' ? rawOut?.total : rawOut) || 0
+  const cachedInputTokens = Number(
+    usage.cachedInputTokens
+      ?? usage.cached_input_tokens
+      ?? usage.cacheReadInputTokens
+      ?? (typeof rawIn === 'object' ? rawIn?.cacheRead : 0)
+      ?? 0,
+  ) || 0
+  const reasoningTokens = Number(
+    usage.reasoningTokens
+      ?? usage.reasoning_tokens
+      ?? (typeof rawOut === 'object' ? rawOut?.reasoning : 0)
+      ?? usage.completion_tokens_details?.reasoning_tokens
+      ?? usage.output_tokens_details?.reasoning_tokens
+      ?? 0,
+  ) || 0
+  return { inputTokens, outputTokens, cachedInputTokens, reasoningTokens }
 }
 
 async function computeAgentFiremuxCost(
@@ -162,7 +185,27 @@ app.post('/:type/stream', async (c) => {
     let stepInputTokens = 0
     let stepOutputTokens = 0
     let stepCachedTokens = 0
+    let stepReasoningTokens = 0
     let finalUsage: any = null
+    let lastThinkingEmitAt = 0
+
+    const emitThinkingProgress = (stepReasoningChars: number, totalReasoningChars: number) => {
+      if (abortController.signal.aborted) return
+      const nowMs = Date.now()
+      if (lastThinkingEmitAt > 0 && nowMs - lastThinkingEmitAt < 400) return
+      lastThinkingEmitAt = nowMs
+      void stream.writeSSE({
+        event: 'thinking',
+        data: JSON.stringify({
+          step: 'deep_thinking',
+          stepReasoningChars,
+          totalReasoningChars,
+        }),
+      }).catch(() => {})
+    }
+    requestContext.set('onReasoningProgress', ({ stepReasoningChars, totalReasoningChars }) => {
+      emitThinkingProgress(stepReasoningChars, totalReasoningChars)
+    })
 
     try {
       await stream.writeSSE({
@@ -186,6 +229,12 @@ app.post('/:type/stream', async (c) => {
         if (chunkType === 'text-delta') {
           const delta = chunk?.payload?.text ?? chunk?.textDelta ?? ''
           if (delta) fullText += delta
+        } else if (chunkType === 'reasoning' || chunkType === 'reasoning-delta') {
+          const rDelta = chunk?.payload?.text ?? chunk?.textDelta ?? chunk?.delta ?? ''
+          if (typeof rDelta === 'string' && rDelta.length > 0) {
+            const prev = getReasoningTraceFromRC(requestContext).totalReasoningChars
+            notifyReasoningProgress(requestContext, prev + rDelta.length, rDelta.length)
+          }
         } else if (chunkType === 'tool-call') {
           const toolName = normalizeToolName(chunk)
           const args = chunk?.payload?.args ?? chunk?.args ?? null
@@ -216,6 +265,7 @@ app.post('/:type/stream', async (c) => {
           stepInputTokens += u.inputTokens
           stepOutputTokens += u.outputTokens
           stepCachedTokens += u.cachedInputTokens
+          stepReasoningTokens += u.reasoningTokens
         } else if (chunkType === 'finish') {
           finalUsage = chunk?.payload?.output?.usage ?? chunk?.payload?.totalUsage ?? chunk?.payload?.usage ?? chunk?.usage ?? finalUsage
         }
@@ -228,15 +278,18 @@ app.post('/:type/stream', async (c) => {
       }
       const parsedFinal = extractTokenCounts(finalUsage)
       const effectiveUsage = (parsedFinal.inputTokens + parsedFinal.outputTokens) > 0
-        ? parsedFinal
-        : { inputTokens: stepInputTokens, outputTokens: stepOutputTokens, cachedInputTokens: stepCachedTokens }
+        ? { ...parsedFinal, reasoningTokens: parsedFinal.reasoningTokens || stepReasoningTokens }
+        : { inputTokens: stepInputTokens, outputTokens: stepOutputTokens, cachedInputTokens: stepCachedTokens, reasoningTokens: stepReasoningTokens }
       const cost = await computeAgentFiremuxCost(agentType, body.model || undefined, body.config_id || undefined, effectiveUsage)
 
       const invokedSkills = getInvokedSkillsFromRC(requestContext)
+      const reasoning = getReasoningTraceFromRC(requestContext)
       const elapsed = ((performance.now() - startTime) / 1000).toFixed(1)
       logTaskSuccess('AgentStream', agentType, {
         elapsedSeconds: elapsed,
         tools: collectedCalls.map(tc => tc.toolName),
+        ...(reasoning.totalReasoningChars > 0 ? { reasoningChars: reasoning.totalReasoningChars, reasoningSteps: reasoning.stepsWithReasoning } : {}),
+        ...(effectiveUsage.reasoningTokens > 0 ? { reasoningTokens: effectiveUsage.reasoningTokens } : {}),
         ...(invokedSkills.length ? { invokedSkills } : {}),
         ...(cost ? { costUsd: cost.cost_usd, costCny: cost.cost_cny, tokens: cost.usage?.total_tokens } : {}),
       })
@@ -249,6 +302,7 @@ app.post('/:type/stream', async (c) => {
           toolCalls: collectedCalls,
           toolResults: collectedResults,
           invokedSkills,
+          reasoning: { ...reasoning, reasoningTokens: effectiveUsage.reasoningTokens },
           elapsedSeconds: elapsed,
           ...(cost ? { cost } : {}),
         }),
@@ -340,12 +394,14 @@ app.post('/:type/chat', async (c) => {
     logTaskPayload('Agent', `${agentType} tool-results`, normalizedToolResults)
 
     const invokedSkills = getInvokedSkillsFromRC(requestContext)
+    const reasoning = getReasoningTraceFromRC(requestContext)
     return success(c, {
       type: 'done',
       text: result.text || '',
       toolCalls: normalizedToolCalls,
       toolResults: normalizedToolResults,
       invokedSkills,
+      reasoning: { ...reasoning, reasoningTokens: chatUsage.reasoningTokens },
       ...(cost ? { cost } : {}),
     })
   } catch (err: any) {

@@ -38,6 +38,8 @@ data/public.sql
 data/*.bak*
 data/static/
 data/storage/
+data/assistant-docs/
+data/.active-*.json
 
 # Config
 configs/config.yaml
@@ -53,6 +55,7 @@ temp/
 backend/workspace/*
 !backend/workspace/skills/
 !backend/workspace/prompts/
+backend/workspace/skills/.skills-state.json
 
 # Desktop (Electron) build artifacts
 desktop/node_modules/

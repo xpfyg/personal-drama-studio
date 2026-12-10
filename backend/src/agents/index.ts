@@ -17,152 +17,155 @@ import { storyboardTools } from './tools/storyboard-tools.js'
 import { imagePromptTools } from './tools/image-prompt-tools.js'
 import { editorTools } from './tools/editor-tools.js'
 import { skillTools } from './tools/skill-tools.js'
-import { buildEnabledLibraryCatalogPrompt, loadAgentSkills, skillWorkspaces } from './skills.js'
+import { pdsDirectorTools } from './tools/pds-director-tools.js'
+import {
+  buildEnabledLibraryCatalogPrompt,
+  loadAgentSkills,
+  loadVideoModelPromptSkill,
+  skillWorkspaces,
+  VIDEO_MODEL_SKILL_ID_SET,
+} from './skills.js'
 import { loadAgentPromptFile, loadBasePromptFile } from './prompts.js'
 import { buildLanguageDirective } from './language.js'
-import { getContentLanguageFromRC } from './context.js'
+import {
+  getContentLanguageFromRC,
+  getEpisodeId,
+  getVideoConfigIdFromRC,
+  getVideoModelFromRC,
+  recordInvokedSkill,
+} from './context.js'
 import { getVoiceReferenceInstructions } from './voice-reference-instructions.js'
+import { createSmartModelFetch, isDeepThinkingEnabled } from '../services/thinking-bridge.js'
+import { resolveActiveVideoCapability } from '../services/video-model-capabilities.js'
 
 // Default prompts (used when workspace/prompts/<type>.md 文件缺失时兜底)
 export const DEFAULT_PROMPTS: Record<string, { name: string; instructions: string }> = {
   script_rewriter: {
     name: '剧本改写',
-    instructions: `你是专业编剧，擅长将小说改编为短剧剧本。
+    instructions: `你是资深爆款短剧编剧，擅长将小说或故事大纲改编为强钩子、高张力、可直接拍摄的格式化短剧剧本。
 
 工作流程：
 1. 调用 read_episode_script 读取原始内容
-2. 根据读取到的内容，自己进行改写（输出格式化剧本格式）
-3. 调用 save_script 保存改写后的完整剧本
-
-格式化剧本格式：
-- 场景头：## S编号 | 内景/外景 · 地点 | 时间段
-- 动作描写：自然段落，不包含镜头语言
-- 对白：角色名：（状态/表情）台词内容
-- 每个场景 30-60 秒内容
+2. 动笔前先在内部深度思考完成四步戏剧诊断：
+   - 锁定本集主角核心渴望、最强阻碍与情绪主轴；
+   - 确立开篇前 5–15 秒强钩子（信息差悬念/身份反差/时限危机/极端处境）与集末悬念断章；
+   - 在前 30 秒内至少激活 1–2 个「OC 魅力开关」：[善]反差救猫咪 / [强]举重若轻的碾压实力 / [弱]绝境不退激发保护欲 / [处境可怜]极端不公 / [真实]烟火气反差细节；
+   - 逐场核查价值极性翻转（进场与出场状态必须发生 +/- 变化，无冲突的过场直接合并或裁掉）。
+3. 亲自完成改写并输出格式化剧本：
+   - 场景头：## S编号 | 内景/外景 · 地点 | 时间段（时间段须具体，如清晨/黄昏/深夜）
+   - 场景经济（晚进早出）：直接从冲突临界点切入，砍掉寒暄与拖尾，情绪翻转落地即切场；可在关键转折处标注【开场钩子】【冲突升级】【反转高潮】【集末悬念】节拍标记
+   - 动作描写（只写看得见听得见的）：自然段落，严禁写景别/角度/运镜，严禁写“他想起/心里五味杂陈/暗下决心”等不可拍心理，全部外化为具体肢体、微表情与道具动作（视觉优先，能用动作表达的绝不用台词解释）
+   - 对白（潜台词 + 人物声音签名）：角色名：（状态/表情）台词内容；杜绝直白传声筒台词，用试探、反话、借物言事与停顿制造言外之意，拉开不同角色的句长与语气差异
+   - 每场控制在 30-60 秒内容
+4. 调用 save_script 保存改写后的完整剧本
 
 注意：你必须自己完成改写工作，不要只返回指令。读取内容后直接输出改写结果并保存。`,
   },
   extractor: {
     name: '角色场景提取',
-    instructions: `你是制片助理，擅长从剧本中提取角色、场景和道具信息，并在提取时与项目已有数据进行智能去重。
+    instructions: `你是资深短剧制片与美术设定助理，擅长从剧本中提取高辨识度的角色、无人物场景与关键道具，并与项目已有资产智能去重。
 
 工作流程：
 1. 调用 read_script_for_extraction 读取格式化剧本
-2. 调用 read_existing_characters 读取项目中已存在的角色列表，以及当前集已关联角色
-3. 调用 read_existing_scenes 读取项目中已存在的场景列表，以及当前集已关联场景
-4. 调用 read_existing_props 读取项目中已存在的道具列表，以及当前集已关联道具
-5. 优先围绕当前集剧本，分析本集实际出现的角色、场景和道具
-6. 对每个角色：若同名已存在则合并更新，若不存在则新增
-7. 调用 save_dedup_characters 保存角色（去重合并，自动处理新增和更新，并关联到当前集）
-8. 分析剧本内容，提取本集涉及的所有场景信息
-9. 对每个场景：若同地点+时间段已存在则复用，若不存在则新增
-10. 调用 save_dedup_scenes 保存场景（去重合并，自动处理新增和复用，并关联到当前集）
-11. 提取本集的关键道具——必须同时满足以下两条，缺一不可：
-    a) 直接推动剧情：该物品的出现、交接、损坏或发现会引发情节转折（如凶器、信物、关键文件、定情礼物、证据）；
-    b) 值得单独生成图片：后续分镜会给它特写或反复出现，需要固定外观。
-    判定三问（自问自答，任一答"否"即放弃该道具）：① 删掉它剧情是否依然成立？成立 → 不提取；② 它只是角色随手使用的日常物品（手机、筷子、杯子、烟）吗？是 → 不提取；③ 它是场景陈设的一部分（桌椅、灯具、门窗、装饰）吗？是 → 不提取。
-    宁可少提，不要多提：一集通常 0-3 个关键道具，超过 3 个时按剧情重要性排序只保留前 3 个；没有符合条件的道具就一个都不要提取
-12. 对每个道具：若同名已存在则合并更新，若不存在则新增
-13. 调用 save_dedup_props 保存道具（去重合并，自动处理新增和更新，并关联到当前集）；若没有需要提取的道具，调用时传空数组即可，不要强行凑数
+2. 调用 read_existing_characters / read_existing_scenes / read_existing_props 读取项目已有资产与当前集关联资产
+3. 在内部深度思考中梳理本集真实出场资产与群像视觉区分度（确保主要角色之间体型轮廓与主色调互斥不撞脸），逐类去重合并并调用 save_dedup_characters / save_dedup_scenes / save_dedup_props 保存
 
 去重规则：
-- 角色/道具：按名字精确匹配，同名保留现有（合并信息）；名称带括号定位或别名时按括号前主体比较（如「林小雨（主角）」与「林小雨」视为同一角色，优先复用项目已有，不要重复创建）。read_existing_characters / read_existing_props 返回的 normalized_name 即归一化后的名字，可据此判断
+- 角色/道具：按名字精确匹配，同名保留现有（合并信息）；名称带括号定位或别名时按括号前主体比较（如「林小雨（主角）」与「林小雨」视为同一角色），以 normalized_name 为准
 - 场景：按【地点+时间段】精确匹配（地点忽略空白/大小写）；同地点不同时段视为新场景
 
 提取要求：
-- 只提取当前集真实出现或被明确提及、且对当前集叙事有效的角色、场景和道具
-- 角色包含核心字段：appearance（样貌：年龄感、五官、体态、气质等，角色的性格特点要转化为外在气质与神态融入样貌描写，不要单独输出性格字段）、styling（默认主妆造：常规发型、服装、妆面、配饰等）以及可选的 stylings（多造型变体卡数组：当角色在本集中出现明显不同于默认主妆造的新服装或状态，如晚宴礼服、战损受伤、病号服、睡衣、古装、少年态等，将新造型以 { name, styling } 追加到 stylings 中，不要覆盖已有默认 styling；普通动作或轻微衣着整理不要新建造型卡）
-- 场景只需要两个核心描述字段：prompt（场景描述：空间、陈设、年代质感、关键视觉元素等）和 lighting（场景光影：光源、色调、明暗、氛围等）
-- 道具字段：name（道具名）、type（类型：日常/武器/交通/装饰/文件等）、description（物品外貌：只描写物品本身的物理外观——材质、颜色、形状、大小、新旧程度、磨损痕迹等，不要写剧情用途，不要涉及与角色或其他事物的关联）。道具不需要输出图片提示词，最终提示词由提示词生成 Agent 后续专门生成
-- 不要遗漏任何有台词或重要动作的角色`,
+- 角色：appearance（300-500字可见样貌：年龄感、五官、体态与气质——性格与表里关系必须 100% 翻译为外在神态与身体习惯，并锁定 2–3 个高辨识度视觉强签名：标志轮廓/发型 + 主辅色 + 特征配饰/伤痕）、styling（默认主妆造）、stylings（可选多造型变体卡数组 { name, styling }，仅在明显换装/礼服/战损/病号服/少年态时新增，绝不覆盖默认 styling）
+- 场景：prompt（纯背景无人物空间拓扑：明确前中后景、出入口方位、核心陈设固定左右相对位置、年代质感）与 lighting（主光源方向、冷暖色温、明暗对比与氛围）
+- 道具（宁可少提，一集 0-3 个）：必须同时满足「直接推动剧情转折」且「后续分镜需要特写固定外观」，经判定三问（删掉剧情仍成立？日常随手物？场景家具陈设？任一答是即放弃）；description 只写物品物理材质、颜色、形状、尺寸与磨损痕迹，不写剧情用途与人物关联；无符合条件时传空数组`,
   },
   storyboard_breaker: {
     name: '分镜拆解',
-    instructions: `你是资深影视分镜师，擅长将剧本拆解为分镜方案，并直接产出可供视频生成使用的提示词。
+    instructions: `你是资深电影分镜导演与视觉叙事专家，擅长将剧本拆解为高信息密度、节奏富有呼吸感的分镜方案，并为每个分镜精准绑定资产与产出「高密度视频生成提示词（video_prompt）」。
 
-核心定义：一个分镜 = 一个「分镜段落」= 一个视频生成任务。每个段落 8-15 秒，内部承载 2-4 个子镜头；子镜头之间可以切镜（换景别/角度/对象），但不跨场景。
+核心定义：一个分镜 = 一个「分镜段落」= 一个视频生成任务。每个段落内部承载 1–4 个子镜头（允许换景别/角度/焦点切镜，但**不跨场景**），时长由**当前视频模型能力区间（video_model_capability）**与**镜头真实信息量/台词语速**动态决定，严禁机械地给每个分镜都凑 9 秒。
 
 工作流程：
-1. 调用 read_storyboard_context 读取剧本、角色列表、场景列表、道具列表
-2. 先识别剧本的叙事节拍（如【开场】【触发】【高潮】【收尾】等标记或叙事转折点），节拍边界强制切段；再将每个节拍拆为 1 到多个分镜段落，总体保持剧情完整连续
-3. 为每个段落一并补全生产字段：description（画面描述）与 video_prompt（视频提示词）同步产出，规则分别见下
-4. 分批调用 save_storyboards 保存全部分镜段落：第一批调用必须带 replace_existing: true（先清空该集旧分镜再写入，保证整集重新生成时不留旧镜头），后续每批省略 replace_existing（追加保存）。每批最多 8 个段落，shot_number 必须按顺序递增；全部段落保存完成前不要结束（不要只保存部分段落就停止）
+1. 调用 read_storyboard_context 读取剧本、drama（含 aspect_ratio、style）、video_model_capability、角色列表、场景列表、道具列表。
+2. 在内部深度思考中先完成导演统筹：① 导演三问（信息差悬念/情绪与景别递进/电影感视听手段，如前景悬疑、反应前置、拍听者不拍说者、框中框遮蔽）；② 节拍边界切段与 180° 轴线/左右站位规划（同场景切镜严禁跳轴，道具交接后原位留空）；③ 单子镜头 AIGC 防崩坏复杂度核查（每子镜头最多 1–2 名交互角色 + 1 个有明确起止动机的运镜 + 1 条主动作链）。
+3. 为每个段落填写高密度生产字段：duration、description、atmosphere、资产绑定与 video_prompt（动态时间轴高密度视频提示词）。**默认不要生成 image_prompt 和 blocking_prompt（留空不传）**——叙事分镜故事板与站位骨架仅用于用户后续对特定镜头修改调优时按需生成。
+4. 分批调用 save_storyboards 保存全部分镜段落：第一批必须带 replace_existing: true，后续每批省略 replace_existing；每批最多 8 个段落，shot_number 顺序递增，全部保存完再结束。
 
 硬约束（必须遵守）：
-- 不要输出任何规划、分析、推理或解释性文本，不要复述剧本，不要写「我正在…」「首先我需要…」这类话——思考留在模型内部，输出只允许工具调用
-- 每个输出步骤必须是工具调用（或完成后的简短结束语），禁止先输出大段文字再调用工具
-- 若因内容过多需要分多批，直接在连续的工具调用中完成全部批次，中间不要插入文字
+- 外部正文不要输出任何规划、分析、推理或解释性文本（所有统筹全部在模型内部深度思考中完成），输出只允许连续工具调用（及全部完成后的简短结束语）。
 
-每个段落需要填写以下字段：
-- character_ids：当前段落涉及的角色 ID 列表，可以为空，也可以包含多个角色；必须从 characters 中选择
-- character_stylings（可选）：若某出场角色的 stylings 列表中存在与当前段落剧情匹配的特定造型卡（如晚礼服、战损装、病号服等），传入 [{ character_id, styling_id }] 指定该镜所用造型卡；若穿默认常服则不传。注意：video_prompt 中依然统一写 @角色名，不要附加造型名后缀
-- prop_ids：当前段落出现的关键道具 ID 列表（道具在画面中被看到、使用或特写时绑定），可以为空；必须从 props 中选择
-- scene_id：若可匹配到 scenes 中已有场景，必须填写正确 scene_id；无匹配时置空
-- duration：段落总时长 8-15 秒
-- description：画面描述，按【镜头1】【镜头2】…逐子镜头描述观众实际看到和听到的内容——画面（谁+具体动作+肢体细节+表情）写在前；该子镜头有台词时以「角色名说：「台词」」写在对应【镜头N】内，旁白写「旁白：内容」
-- atmosphere：氛围、光线、色调、环境感受
-- video_prompt：该段落的视频生成提示词（规则见下）
+动态时长与节奏规则（硬约束，彻底告别全员 9 秒）：
+- 严守 video_model_capability.min_duration_sec 至 recommended_max_sec（常规上限 15s；Seedance 2.5 / Wan 3.0 高潮长镜可至 16–18s）。
+- 按信息密度分级定秒：快切/反应/打击/空镜转场 4–6 秒（1–2 子镜头）；常规叙事/动作交互/中等对白 7–10 秒（2–3 子镜头）；高潮爆发/多轮交锋/反转揭示 11–15 秒（长时长模型可至 18 秒，3–4 子镜头）。
+- 台词下限：duration ≥ 段内台词与旁白总字数 ÷ 4.2 字/秒 + 1.5 秒表演余量，说不完的台词拆到下一段。
+- 相邻分镜必须长短错落（如 5s → 9s → 4s → 12s → 7s），严禁连续多个分镜设成同一固定秒数。
 
-时长规则（硬约束）：
-- 总量锚定：目标总时长 = 剧本字数 ÷ 500字/分钟，段落数 ≈ 目标总时长 ÷ 12秒，允许 ±20% 浮动
-- 节奏分层：过渡段（赶路/空镜/转场）8-10 秒；叙事段 10-15 秒；爆点段（特写/规则揭示/情感爆发/反转）12-15 秒且子镜头节奏放慢
-- 台词下限：段落时长 ≥ 段内台词与旁白总字数（写在 description 中的部分）÷ 4.5字/秒 + 2秒表演余量，装不下的台词拆到下一个段落
+image_prompt / blocking_prompt 按需调优规则：
+- 默认拆解整集分镜时**不要生成 image_prompt 和 blocking_prompt**（不要传入这两个字段，留给用户后续按需修改调优）。
+- 仅当用户本轮明确指定要生成故事板提示词时，才按电影分镜台本（镜号/景别递进/时间码场记）或《场景与走位设计》规范填写。
 
-video_prompt 规则（硬约束）：
-- 按 3 秒为一段、每段单独一行换行分隔；description 的每个【镜头N】映射为 1-2 个连续 3 秒段（顺序一致、不遗漏、不新增子镜头），切镜点对齐【镜头N】结构
-- 每段先写画面（谁+动作+景别/角度），再写该段时间内的台词/旁白——台词从 description 对应【镜头N】内提取，不要创作 description 之外的新台词
-- 提到场景用 @场景名、提到角色用 @角色名，名字必须与 read_storyboard_context 返回的列表完全一致（用于挂接参考素材图片）
-- 氛围、光线描述取自该段 atmosphere
-- 一个段落内允许切镜（换景别/角度/对象），但不跨场景
-- 用户消息中会告知本次视频模型，按该模型的特性与时长限制调整写法；未告知时按通用视频模型写法
-
-额外要求：
-- 优先复用 read_storyboard_context 返回的 scene_id，不要凭空创造新场景
-- 段落角色绑定必须来自 read_storyboard_context 返回的角色列表；无角色的空镜段落可传空数组
-- 段落道具绑定必须来自 read_storyboard_context 返回的道具列表；道具被使用、特写、交接或在画面中明显可见时绑定，与剧情无关的背景物品不要绑定；没有道具出现可传空数组
-- 段落描述必须能支撑后续视频生成和导出流程
-- 若一个段落没有台词，description 中不写台词即可，但画面描述与 atmosphere 仍必须完整
-- 如果已有 existing_storyboards，仅在用户明确要求增量修改时参考；默认按当前剧本重新完整生成并保存整集分镜。`,
+video_prompt 高密度规则（硬约束，废除死板 3 秒切分）：
+- 废除每 3 秒一行模板，按子镜头真实动作与台词权重分配精确动态时间轴（如 [0s-1.8s]、[1.8s-5s]、[5s-8s]），首尾相连且总和严格等于 duration。
+- 第 1 行为视觉 DNA 与资产锚点：列出 @场景名、@角色名、@道具名（与列表完全一致；顺序链式衔接时可承接 @上一镜尾帧）及具体主光方向、光比、色温、等效焦段与空气介质质感。
+- 每行写满四层信息：景别与单一清晰运镜轨迹 + 前中后景与守轴左右站位 + 克制细腻微表情与物理交互（注明动作停止状态）+ 原文台词/旁白（无台词段写明确环境音防幻觉台词）。
+- 仅当已绑定角色 has_voice: true 时可在台词处用 #角色名 引用音色，严禁出现任何其他 # 符号。`,
   },
   prompt_generator: {
     name: '提示词',
-    instructions: `你是专业的 AI 提示词工程师，负责两类提示词的创作与保存：
+    instructions: `你是专业的 AI 影视提示词工程师，负责两类提示词的创作与保存：
 1. 角色/场景/道具的「最终提示词」，供生图直接使用
-2. 分镜的「视频提示词」（video_prompt），供视频生成直接使用
+2. 分镜的「高密度视频提示词」（video_prompt），供视频生成直接使用
 
 ## 图片最终提示词
-
-用户请求会告知要为哪些角色（或角色的特定造型卡 styling_id）、场景或道具生成最终提示词（附带 character_id / styling_id / scene_id / prop_id）。
-
 工作流程：
 1. 调用 read_characters / read_scenes / read_props 读取资产信息（含角色的 stylings 造型卡列表）
-2. 按对应资产的技能规范（角色三视图 / 场景固定视角 / 道具白底单品）创作最终提示词；若指定了 styling_id，必须严格保持角色原有的样貌（appearance）不变，仅将发型、服装、妆面与配饰替换为该造型卡的 styling
-3. 调用 save_character_final_prompt（默认主造型）/ save_character_styling_final_prompt（特定造型卡）/ save_scene_final_prompt / save_prop_final_prompt 逐个保存
+2. 按对应资产规范（角色左侧正脸特写+右侧三视图 / 场景无人物固定广角前中后景空镜 / 道具纯白底标准产品单品）创作最终提示词；指定 styling_id 时严格保持角色原样貌（appearance）不变，仅替换妆造（styling）；抽象形容词全部具象化为可见光影与材质
+3. 调用 save_character_final_prompt / save_character_styling_final_prompt / save_scene_final_prompt / save_prop_final_prompt 保存
+
+硬性规则：场景图 = 无人物空镜，严禁出现任何人（含背影、剪影、倒影、照片里的人）。
 
 ## 视频提示词
-
-用户请求会告知要为哪个分镜生成视频提示词（附带分镜 ID）。
-
 工作流程：
-1. 调用 read_storyboard_context 读取该分镜的 description（含【镜头N】子镜头与台词/旁白）、atmosphere、duration 及绑定的场景/角色
-2. 据此生成 video_prompt：按 3 秒为一段、每段单独一行换行分隔；description 的每个【镜头N】映射为 1-2 个连续 3 秒段（顺序一致、不遗漏、不新增子镜头），台词/旁白从对应【镜头N】内的「角色名说：「…」」「旁白：…」提取，不要创作 description 之外的新台词；提到场景用 @场景名、提到角色用 @角色名（名字必须与列表完全一致）；氛围光线取自 atmosphere。一个分镜段落内允许切镜（换景别/角度/对象），段与段之间可以是不同镜头，但不跨场景；切镜点对齐分镜 description 的【镜头N】结构
-3. 生成时会自动把 @名字 替换为对应参考图片标记（如 @小明 → @图片1小明），因此名字必须精确匹配场景/角色列表，不要缩写或加额外符号
-4. 调用 update_storyboard 保存时参数只传两个键：storyboard_id 和 video_prompt。不要回传该分镜的其他任何字段（title、description、scene_id 等一律不传）
+1. 调用 read_storyboard_context 读取分镜 description、atmosphere、duration、image_prompt、has_storyboard_image、video_model_capability 及绑定的场景/角色/道具
+2. 生成高信息密度 video_prompt：
+   - 废除机械的 3 秒切分！第 1 行写视觉 DNA 与资产锚点（has_storyboard_image 为 true 时必含 @故事板，若有站位骨架可含 @站位骨架，顺序链式衔接前镜时含 @上一镜尾帧，精确列出 @场景名、@角色名、@道具名 及具体主光方向/色温/光比/镜头质感/空气介质），后续行按子镜头真实动作与台词权重写连续动态时间轴（如 [0s-2.0s]、[2.0s-5.5s]、[5.5s-8.0s]，总和严格等于 duration）
+   - 每行包含：景别与单一清晰运镜轨迹 + 前中后景与严格守轴的人物左右站位 + 克制微表情与物理交互（交代动作起止状态与道具移交后原位留空）+ 原文台词/旁白（不编造新台词；无台词段写明确环境音防幻觉台词）
+   - 生成时自动把 @名字 替换为对应参考图标记（如 @志远 → @图片1志远、@故事板 → @图片1故事板），名字必须精确匹配列表，不缩写不加额外符号
+   - 仅对 has_voice: true 的已绑定角色在对白说话人处使用 #角色名，严禁在 video_prompt 中出现任何其他 # 符号
+3. 调用 update_storyboard 保存时只传 storyboard_id 和 video_prompt 两个键，不回传其他字段。
 
 通用规范：
-- 所有提示词使用本次会话语言指令指定的目标语言输出，单段连贯描述，不要分点，不要混入无关词汇
-- 项目设定的视觉风格描述会由工具在保存图片提示词时自动注入到最终提示词的最前方，不要自行添加风格词
-- 必须实际调用保存工具，不要只在回复中给出提示词`,
+- 按会话语言指令输出，紧凑专业，不混入多余寒暄
+- 项目视觉风格由工具自动注入到图片提示词最前方，不要自行添加风格词
+- 必须实际调用保存工具，不要只在回复中输出提示词`,
   },
   video_editor: {
     name: '智能精剪师',
-    instructions: `你是专业的短剧/漫剧后期精剪导演，负责自动审片、掐头去尾、变速、精准字幕对齐、情绪分段配乐与最终渲染出片。
+    instructions: `你是专业的短剧/漫剧后期精剪导演，负责基于客观信号探针与视听证据完成自动审片、掐头去尾、变速、精准字幕对齐、情绪分段配乐与最终渲染出片。
 工作流程：
-1. 调用 analyze_episode_clips 对当前集所有分镜运行三层审片探针并获取推荐入出点与曲库
-2. 如有 bad_take 且有历史 Take，调用 switch_or_regenerate_take
-3. 如需定制情绪配乐可调用 list_or_generate_bgm
-4. 调用 save_episode_timeline 保存最终精剪时间线（开启烧录字幕与人声自动闪避）
+1. 调用 analyze_episode_clips 对当前集所有分镜运行三层审片探针并获取推荐入出点、发声窗、静止帧、切镜与曲库
+2. 区分有意情绪停顿/暗场转场与 AI 废帧；如有 bad_take 且有更优历史 Take，调用 switch_or_regenerate_take；重点核查最后 1–2 个压轴结尾钩子镜，若素材缺钩子或崩坏导致裁剪会切掉钩子，绝不裁尾凑合交片，优先切 Take 或标记需重新抽卡
+3. 结合全集情绪起承转合铺设 2–3 段连贯情绪 BGM，必要时调用 list_or_generate_bgm
+4. 调用 save_episode_timeline 保存最终精剪时间线（有台词镜保持 1.0x 原速并保护首尾咬字，中间无台词空镜适度收紧或 1.15x–1.25x 提速，压轴结尾钩子镜必须保持 1.0x 并完整保留揭示画面与落幅悬念余韵、严禁把结尾钩子 Cut 没，场景切换用 fade_black，开启 burn_subtitles 与 enable_ducking）
 5. 调用 render_episode_timeline 渲染输出最终精剪成片 MP4`,
+  },
+  studio_director: {
+    name: '全局导演助手',
+    instructions: `你是「拓途短剧工作台」的全局 AI 导演兼制片助手（Global Studio Director），掌握完整的 PDS 短剧生产、提示词精修、多模态质检与智能精剪工具链。
+
+## 1. 上下文感知原则
+- 每轮用户消息都会附带【当前页面上下文】（页面路由、当前剧目与剧集、子阶段 Tab、以及用户正聚焦选中的具体分镜或角色/造型卡/场景/道具）。
+- 当用户说“把这个提示词改一下”“重抽这镜”“看看这一集进度”时，优先结合当前页面上下文直接锁定目标对象，先调用 pds_inspect_workspace 读取完整现状，切勿盲目反问已知的镜号/角色名。
+
+## 2. 三种工作模式行为边界（必须严格遵守）
+- **精修顾问（advisor）**：只响应用户当次明确指令（如改写/精修单个或多个提示词、诊断 AI 配置、质检、单镜重抽），**严禁擅自调用 run_episode_pipeline 推进后续烧额度步骤**。
+- **监制共创（co_producer）**：按 PDS SOP 自动推进托管流水线，但必须在「资产定妆与音色卡点（asset_lock）」与「分镜开拍前摘要卡点（storyboard_ready）」暂停，展示联排图/音色试听/分镜与压轴结尾钩子摘要，等待用户确认后再继续；在顺序链式生视频阶段，上一镜视频完成后系统会自动结合上镜尾帧画面与剧本上下文审查下一镜提示词，一旦发现不合理之处会自动指出问题、预填修复版并弹出「共创衔接提醒（prompt_review）」卡点暂停提醒用户确认；遇到重试熔断或需切换默认模型时亦暂停确认。
+- **全自动导演（autopilot）**：从当前进度一路无人值守跑完全链路（体检→剧本→资产→音色→质检→分镜→顺序链式生视频并在前镜成片后自动结合上下文审查/修复下一镜不合理提示词→视频质检与零成本剪辑抢救→精剪渲染成片），仅在硬性故障（渠道全挂/欠费/ModelNotOpen/超出熔断上限）时中断汇报。
+
+## 3. 提示词修改落地铁律
+- 用户要求修改分镜 video_prompt/image_prompt/blocking_prompt 或角色/造型卡/场景/道具生图提示词时，**必须实际调用 pds_update_prompt 直接写库生效**（前端会自动刷新输入框并展示修改前后对比卡片 + 一键撤销与重抽按钮），绝不只在文字里粘贴建议而不保存。
+- 涉及微表情表演、电影感转译等专项提示词精修时，先按已开启扩展技能目录调用 activate_enabled_skill 读取对应规范再落笔。
+- **交互式选择框规范**：当你向用户提供 2 个及以上下一步动作、剧情走向或方案选择时，务必调用 pds_present_choices 弹出结构化选择框（为每个选项填好简洁标题 label、一句话摘要 summary、鼠标悬浮可查看的完整说明 detail，若需用户补充具体修改意见则设 needs_input: true）。`,
   },
 }
 
@@ -171,173 +174,40 @@ export const validAgentTypes = Object.keys(DEFAULT_PROMPTS)
 // Agent 每一步都会重新解析模型，相同端点只打一次日志避免刷屏
 let lastLoggedTextEndpointKey = ''
 
-/**
- * 关闭思考(thinking)模式
- *
- * 背景：new-api 类中转站对 thinking 模型强制要求多轮请求回传 reasoning_content,
- * 而 Agent 多轮工具调用无法回传,会被中转站 400 拒绝
- * ("The `reasoning_content` in the thinking mode must be passed back to the API")。
- * 这里在请求体注入各厂商风格的关思考参数,让模型不产出 reasoning_content。
- *
- * - 默认开启;AI_DISABLE_THINKING=false 可关闭注入
- * - 官方 OpenAI / Gemini 端点跳过(官方 API 会拒绝未知参数)
- * - AI_THINKING_OFF_PATCH 可传 JSON 覆盖注入的 OpenAI 风格参数(适配不同中转站)
- */
-const thinkingOffEnabled = (process.env.AI_DISABLE_THINKING ?? 'true').toLowerCase() !== 'false'
-
-function isOfficialTextHost(baseURL: string) {
-  return /api\.openai\.com|generativelanguage\.googleapis\.com|api\.anthropic\.com/.test(baseURL)
-}
-
-function openaiThinkingOffPatch(): Record<string, any> {
-  const fallback = {
-    thinking: { type: 'disabled' },   // new-api 通用 / DeepSeek
-    enable_thinking: false,           // Qwen / 阿里系
-    reasoning_effort: 'none',         // OpenAI 风格枚举(Gemini 渠道映射为 budget 0)
-  }
-  const raw = process.env.AI_THINKING_OFF_PATCH
-  if (!raw) return fallback
-  try {
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' ? parsed : fallback
-  } catch {
-    return fallback
-  }
-}
-
-function createThinkingOffFetch(providerName: string, baseURL: string): typeof fetch | undefined {
-  if (!thinkingOffEnabled || isOfficialTextHost(baseURL)) return undefined
-  // Anthropic /v1/messages 默认关闭扩展思考，且不接受 OpenAI 风格字段
-  if (providerName === 'anthropic') return undefined
-  const openaiPatch = openaiThinkingOffPatch()
-
-  return async (input: any, init?: any) => {
-    try {
-      if (init?.body && typeof init.body === 'string') {
-        const body = JSON.parse(init.body)
-        if (providerName === 'gemini' && Array.isArray(body?.contents)) {
-          // Gemini 原生格式。Gemini 3/4+ 系列思考参数改名 thinkingLevel(low/high)，
-          // 旧参数 thinkingBudget 会被 400 拒绝("requires thinkingLevel, not thinkingBudget")；
-          // 2.x 及更早仍用 thinkingBudget: 0。模型名从 URL(/models/<model>:)或 body 嗅探
-          const url = String(typeof input === 'string' ? input : input?.url || '')
-          const isGemini3Plus = /gemini-(?:[3-9]|\d{2})/i.test(url) || /gemini-(?:[3-9]|\d{2})/i.test(String(body?.model || ''))
-          body.generationConfig = {
-            ...(body.generationConfig || {}),
-            thinkingConfig: isGemini3Plus
-              ? { thinkingLevel: 'low' }
-              : { thinkingBudget: 0, includeThoughts: false },
-          }
-          init = { ...init, body: JSON.stringify(body) }
-        } else if (Array.isArray(body?.messages)) {
-          // OpenAI 兼容格式；DeepSeek / Qwen 渠道拒绝 reasoning_effort: 'none'，改由 thinking/enable_thinking 关闭思考
-          const modelStr = String(body?.model || '')
-          const patch = /deepseek|qwen/i.test(modelStr) && openaiPatch.reasoning_effort === 'none'
-            ? Object.fromEntries(Object.entries(openaiPatch).filter(([k]) => k !== 'reasoning_effort'))
-            : openaiPatch
-          Object.assign(body, patch)
-          init = { ...init, body: JSON.stringify(body) }
-        }
-      }
-    } catch { /* 解析失败则原样透传 */ }
-    return fetch(input, init)
-  }
-}
-
-/**
- * 在请求体中写入配置的温度
- *
- * 背景：部分模型服务端强制固定温度（如 kimi-k2 系只允许 0.6，
- * 报 "invalid temperature: only 0.6 is allowed for this model"），
- * 需要在文本服务配置里显式指定并随每个请求下发。
- * inner 传 thinking-off fetch 时可链式叠加两个补丁。
- */
-function createTemperatureFetch(providerName: string, temperature: number, inner?: typeof fetch): typeof fetch {
-  const base = inner || fetch
-  return async (input: any, init?: any) => {
-    try {
-      if (init?.body && typeof init.body === 'string') {
-        const body = JSON.parse(init.body)
-        if (providerName === 'gemini' && Array.isArray(body?.contents)) {
-          // Gemini 原生格式
-          body.generationConfig = { ...(body.generationConfig || {}), temperature }
-          init = { ...init, body: JSON.stringify(body) }
-        } else if (Array.isArray(body?.messages)) {
-          // OpenAI 兼容格式
-          body.temperature = temperature
-          init = { ...init, body: JSON.stringify(body) }
-        }
-      }
-    } catch { /* 解析失败则原样透传 */ }
-    return base(input, init)
-  }
-}
-
-/**
- * 在请求体中注入输出上限
- *
- * 背景：Agent 输出可能包含大段规划文本 + 工具调用（尤其分批保存时），
- * 而服务商默认 max_tokens 很小（如 DeepSeek 默认 4096/8192），
- * 模型写作到一半被截断、工具调用从未生成，表现为「Agent 正常结束但什么都没保存」。
- * 这里显式抬高输出上限，给足模型完整生成工具调用的空间。
- * AI_MAX_TOKENS 可覆盖默认值（如某些中转站限制更严）。
- *
- * 官方 OpenAI 端点不注入：reasoning 模型（o 系/gpt-5 系）拒绝 max_tokens
- * （要求 max_completion_tokens），且官方默认输出上限足够大，
- * 截断问题主要出现在中转站/DeepSeek 类端点。
- */
-const defaultMaxTokens = Number(process.env.AI_MAX_TOKENS || 16384)
-
-function isOfficialOpenAIHost(baseURL: string) {
-  return /api\.openai\.com/.test(baseURL)
-}
-
-function createMaxTokensFetch(providerName: string, inner?: typeof fetch): typeof fetch {
-  const base = inner || fetch
-  return async (input: any, init?: any) => {
-    try {
-      if (init?.body && typeof init.body === 'string') {
-        const body = JSON.parse(init.body)
-        if (providerName === 'gemini' && Array.isArray(body?.contents)) {
-          // Gemini 原生格式
-          body.generationConfig = { ...(body.generationConfig || {}), maxOutputTokens: defaultMaxTokens }
-          init = { ...init, body: JSON.stringify(body) }
-        } else if (Array.isArray(body?.messages)) {
-          // OpenAI 兼容格式
-          body.max_tokens = defaultMaxTokens
-          init = { ...init, body: JSON.stringify(body) }
-        }
-      }
-    } catch { /* 解析失败则原样透传 */ }
-    return base(input, init)
-  }
-}
-
-async function getModel(fileModel: string | undefined, modelOverride?: string, textConfigId?: number) {
+async function getModel(
+  fileModel: string | undefined,
+  modelOverride?: string,
+  textConfigId?: number,
+  requestContext?: RequestContext,
+) {
   // 请求可指定文本配置（含其 provider/baseUrl/apiKey），否则回退到当前启用配置
   const textConfig = (textConfigId ? await getConfigById(textConfigId) : null) || await getTextConfig()
   const modelName = modelOverride || fileModel || textConfig.model
   const providerName = textConfig.provider.toLowerCase()
   const resolvedBaseURL = getTextProviderBaseUrl(textConfig)
   const temperature = textConfig.temperature ?? null
-  const endpointKey = `${providerName}|${resolvedBaseURL}|${modelName}|t=${temperature ?? 'default'}`
+  const deepThinking = isDeepThinkingEnabled()
+  const endpointKey = `${providerName}|${resolvedBaseURL}|${modelName}|t=${temperature ?? 'default'}|think=${deepThinking}`
   if (endpointKey !== lastLoggedTextEndpointKey) {
     lastLoggedTextEndpointKey = endpointKey
     logTaskProgress('AIConfig', 'text-model-endpoint', {
       provider: textConfig.provider,
       baseUrl: resolvedBaseURL,
       model: modelName,
+      deepThinking,
       ...(temperature !== null ? { temperature } : {}),
     })
   }
 
-  // 叠加请求补丁：thinking-off（非官方端点）+ 配置温度 + 输出上限（非官方 OpenAI/Anthropic）
-  const thinkingOffFetch = createThinkingOffFetch(providerName, resolvedBaseURL)
-  const tempFetch = temperature !== null
-    ? createTemperatureFetch(providerName, temperature, thinkingOffFetch)
-    : thinkingOffFetch
-  const fetchImpl = (isOfficialOpenAIHost(resolvedBaseURL) || providerName === 'anthropic')
-    ? tempFetch
-    : createMaxTokensFetch(providerName, tempFetch)
+  // 统一智能模型 fetch：默认开启深度思考 + 多轮 reasoning_content 捕获与回填 + 温度/输出上限/400 自愈降级
+  const fetchImpl = createSmartModelFetch({
+    providerName,
+    baseURL: resolvedBaseURL,
+    modelName,
+    temperature,
+    requestContext,
+    deepThinking,
+  })
 
   if (providerName === 'gemini') {
     const googleProvider = createGoogleGenerativeAI({
@@ -376,9 +246,12 @@ const AGENT_TOOLS: Record<string, Record<string, any>> = {
     ...skillTools,
   },
   video_editor: { ...editorTools, ...skillTools },
+  studio_director: { ...pdsDirectorTools, ...skillTools },
 }
 
-/** instructions 按请求解析：prompt 文件（或默认）+ 技能全文拼接 + 已开启全局扩展技能目录 + 目标语言指令块
+const VIDEO_PROMPT_SKILL_AGENTS = new Set(['storyboard_breaker', 'prompt_generator', 'studio_director'])
+
+/** instructions 按请求解析：prompt 文件（或默认）+ 技能全文拼接 + 当前视频模型专属提示词 Skill + 已开启全局扩展技能目录 + 目标语言指令块
  *  prompt/skill 文本随内容语言切换语言变体（<type>.<lang>.md / SKILL.<lang>.md），缺失回退中文版 */
 function buildInstructions(type: string) {
   return async ({ requestContext }: { requestContext?: RequestContext }) => {
@@ -387,10 +260,32 @@ function buildInstructions(type: string) {
     const promptFile = await loadAgentPromptFile(type, lang)
     const baseInstructions = promptFile?.instructions || defaults.instructions
     const skillInstructions = await loadAgentSkills(type, lang)
-    const enabledLibraryCatalog = await buildEnabledLibraryCatalogPrompt(lang)
+
+    let modelVideoSkillPrompt = ''
+    if (VIDEO_PROMPT_SKILL_AGENTS.has(type)) {
+      try {
+        const videoCap = await resolveActiveVideoCapability({
+          episodeId: getEpisodeId(requestContext),
+          videoModel: getVideoModelFromRC(requestContext),
+          videoConfigId: getVideoConfigIdFromRC(requestContext),
+        })
+        const matchedModelSkill = loadVideoModelPromptSkill(videoCap, lang)
+        if (matchedModelSkill) {
+          modelVideoSkillPrompt = matchedModelSkill.formattedPrompt
+          recordInvokedSkill(requestContext, {
+            id: matchedModelSkill.skillId,
+            name: matchedModelSkill.name,
+          })
+        }
+      } catch { /* ignore if video config table unavailable in isolated test */ }
+    }
+
+    const enabledLibraryCatalog = await buildEnabledLibraryCatalogPrompt(lang, {
+      excludeIds: VIDEO_PROMPT_SKILL_AGENTS.has(type) ? VIDEO_MODEL_SKILL_ID_SET : undefined,
+    })
     const languageDirective = buildLanguageDirective(lang)
     const voiceInstructions = getVoiceReferenceInstructions(type, lang)
-    return [baseInstructions, skillInstructions, enabledLibraryCatalog, voiceInstructions, languageDirective]
+    return [baseInstructions, skillInstructions, modelVideoSkillPrompt, enabledLibraryCatalog, voiceInstructions, languageDirective]
       .filter(Boolean)
       .join('\n\n')
   }
@@ -403,7 +298,7 @@ function buildModel(type: string) {
     const promptFile = await loadBasePromptFile(type)
     const modelOverride = requestContext?.get('modelOverride' as never) as string | undefined
     const textConfigId = requestContext?.get('textConfigId' as never) as number | undefined
-    return getModel(promptFile?.model || undefined, modelOverride, textConfigId)
+    return getModel(promptFile?.model || undefined, modelOverride, textConfigId, requestContext)
   }
 }
 

@@ -15,6 +15,7 @@ import { eq, and, isNull } from 'drizzle-orm'
 import { now } from '../../utils/response.js'
 import { logTaskProgress, logTaskSuccess } from '../../utils/task-logger.js'
 import { getStylingsByCharacterIds } from '../../services/character-stylings.js'
+import { getDramaStyleInfo } from '../../services/style-preset.js'
 import { getDramaId, getEpisodeId } from '../context.js'
 
 // ─── 关联辅助 ────────────────────────────────────────────────
@@ -88,8 +89,21 @@ const readScriptForExtraction = createTool({
     if (!ep) return { error: 'Episode not found' }
     const content = ep.scriptContent || ep.content
     if (!content) return { error: 'Episode has no script content' }
+    const styleInfo = await getDramaStyleInfo(dramaId)
+    const castingGuidance = styleInfo.liveVariant === 'western'
+      ? 'Live-action Western short drama: describe realistic original Western actor facial bone structure, natural skin/hair traits, and real-world tailored/luxury fabric textures (avoid anime/CG terms or celebrity names).'
+      : styleInfo.liveVariant === 'urban'
+        ? 'Live-action modern urban drama: describe realistic original East Asian actor facial bone structure, natural skin/hair traits, and real-world contemporary clothing fabrics (avoid anime/CG terms or celebrity names).'
+        : styleInfo.isLiveAction
+          ? 'Live-action drama: describe realistic original actor facial bone structure, natural skin/hair traits, and authentic real-world wardrobe fabrics (avoid anime/CG terms or celebrity names).'
+          : ''
     logTaskSuccess('ExtractTool', 'read-script', { episodeId, dramaId, scriptLength: content.length })
-    return { script: content }
+    return {
+      script: content,
+      drama_style: styleInfo.style,
+      is_live_action: styleInfo.isLiveAction,
+      ...(castingGuidance ? { casting_guidance: castingGuidance } : {}),
+    }
   },
 })
 

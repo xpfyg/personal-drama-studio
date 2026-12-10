@@ -1,10 +1,19 @@
 import { Hono } from 'hono'
-import { and, eq, inArray, isNull } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { success, created, now, badRequest } from '../utils/response.js'
 import { toSnakeCase } from '../utils/transform.js'
 import { logTaskPayload, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
-import { generateStoryboardSheet, rewriteVideoPromptFromStoryboard } from '../services/storyboard-pipeline.js'
+import {
+  deriveStoryboardStagingPlan,
+  generateBlockingStoryboardSheet,
+  generateStoryboardSheet,
+  parseStagingJson,
+  rewriteVideoPromptFromStoryboard,
+  syncNextShotPromptWithPrevTail,
+  synthesizeDirectorStoryboardPrompt,
+  type StagingPlanSpec,
+} from '../services/storyboard-pipeline.js'
 
 const app = new Hono()
 
@@ -210,7 +219,12 @@ app.put('/:id', async (c) => {
     title: 'title', description: 'description', shot_type: 'shotType',
     angle: 'angle', movement: 'movement', duration: 'duration',
     video_prompt: 'videoPrompt',
-    image_prompt: 'imagePrompt', scene_id: 'sceneId', location: 'location',
+    image_prompt: 'imagePrompt',
+    blocking_prompt: 'blockingPrompt',
+    blocking_image: 'blockingImage',
+    staging_json: 'stagingJson',
+    last_frame_image: 'lastFrameImage',
+    scene_id: 'sceneId', location: 'location',
     time: 'time', atmosphere: 'atmosphere', result: 'result',
     bgm_prompt: 'bgmPrompt', sound_effect: 'soundEffect',
     video_url: 'videoUrl',
@@ -243,7 +257,76 @@ app.put('/:id', async (c) => {
   return success(c)
 })
 
-// POST /storyboards/:id/generate-storyboard-image — 生成单镜多格连续分镜故事板（默认完成后自动接力 VLM 看图重写视频提示词）
+// POST /storyboards/:id/generate-storyboard-prompt — 将分镜升级为图1 标准电影多格台本绘画提示词
+app.post('/:id/generate-storyboard-prompt', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const result = await synthesizeDirectorStoryboardPrompt(id, {
+      model: body.model || undefined,
+      configId: body.config_id ? Number(body.config_id) : undefined,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '生成分镜故事板提示词失败')
+  }
+})
+
+// POST /storyboards/:id/derive-staging-plan — 推演并保存图2《场景与走位设计》站位骨架与机位方案
+app.post('/:id/derive-staging-plan', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const result = await deriveStoryboardStagingPlan(id, {
+      model: body.model || undefined,
+      configId: body.config_id ? Number(body.config_id) : undefined,
+      useAi: body.use_ai !== false,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '推演站位骨架失败')
+  }
+})
+
+// POST /storyboards/:id/generate-blocking-image — 生成图2《场景与走位设计》俯视建筑走位与机位图
+app.post('/:id/generate-blocking-image', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const result = await generateBlockingStoryboardSheet(id, {
+      model: body.model || undefined,
+      configId: body.config_id ? Number(body.config_id) : undefined,
+      stagingPlan: body.staging_plan || undefined,
+      blockingPrompt: body.blocking_prompt || undefined,
+      includePrevTail: body.include_prev_tail !== false,
+      autoGenerateStoryboard: body.auto_generate_storyboard === true,
+      autoRewritePrompt: body.auto_rewrite_prompt === true,
+      visionModel: body.vision_model || undefined,
+      visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
+    })
+    return created(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '生成站位骨架故事板失败')
+  }
+})
+
+// POST /storyboards/:id/sync-prev-tail — 提取紧邻上一镜的视频真实结尾帧并衔接注入当前镜 video_prompt 上下文
+app.post('/:id/sync-prev-tail', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const result = await syncNextShotPromptWithPrevTail(id, {
+      visionModel: body.vision_model || undefined,
+      visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
+      useVision: body.use_vision !== false,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '同步上一镜结尾帧衔接失败')
+  }
+})
+
+// POST /storyboards/:id/generate-storyboard-image — 按需生成单镜多格叙事分镜故事板（默认参考上一镜尾帧 + 多参；默认不覆盖已有 video_prompt）
 app.post('/:id/generate-storyboard-image', async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => ({}))
@@ -251,7 +334,8 @@ app.post('/:id/generate-storyboard-image', async (c) => {
     const result = await generateStoryboardSheet(id, {
       model: body.model || undefined,
       configId: body.config_id ? Number(body.config_id) : undefined,
-      autoRewritePrompt: body.auto_rewrite_prompt !== false,
+      includePrevTail: body.include_prev_tail !== false,
+      autoRewritePrompt: body.auto_rewrite_prompt === true,
       visionModel: body.vision_model || undefined,
       visionConfigId: body.vision_config_id ? Number(body.vision_config_id) : undefined,
     })
@@ -276,6 +360,131 @@ app.post('/:id/rewrite-video-prompt', async (c) => {
   } catch (err: any) {
     return badRequest(c, err?.message || '看故事板重写视频提示词失败')
   }
+})
+
+// POST /storyboards/:id/sync-sequence-staging — 保存本镜站位并将场内动态环境与角色空间坐标同步到同场次连续分镜
+app.post('/:id/sync-sequence-staging', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const [sb] = await db.select().from(schema.storyboards).where(and(eq(schema.storyboards.id, id), isNull(schema.storyboards.deletedAt)))
+  if (!sb) return badRequest(c, '镜头不存在')
+
+  const rawPlan = body.staging_plan
+    ? (typeof body.staging_plan === 'string' ? body.staging_plan : JSON.stringify(body.staging_plan))
+    : (sb.stagingJson || '')
+  const plan = parseStagingJson(rawPlan)
+  if (!plan) return badRequest(c, '请先填写有效的站位与场次环境方案')
+
+  const ts = now()
+  const serialized = JSON.stringify(plan)
+  await db.update(schema.storyboards)
+    .set({ stagingJson: serialized, updatedAt: ts })
+    .where(eq(schema.storyboards.id, id))
+
+  const allEpSbs = await db.select().from(schema.storyboards)
+    .where(and(eq(schema.storyboards.episodeId, sb.episodeId), isNull(schema.storyboards.deletedAt)))
+    .orderBy(asc(schema.storyboards.storyboardNumber), asc(schema.storyboards.id))
+
+  const norm = (v?: string | null) => String(v || '').replace(/[\s·\-—_，,。.:：()（）[\]【】]/g, '').toLowerCase().trim()
+  const targetSeqId = norm(plan.sequence_id)
+  const targetSubZone = norm(plan.sub_zone || sb.location)
+
+  const matchedSbs: typeof allEpSbs = []
+  if (targetSeqId) {
+    for (const item of allEpSbs) {
+      if (item.id === sb.id) { matchedSbs.push(item); continue }
+      const p = parseStagingJson(item.stagingJson)
+      if (p && norm(p.sequence_id) === targetSeqId) {
+        matchedSbs.push(item)
+      }
+    }
+  } else {
+    // 若无显式 sequence_id，则向前后扩展连续同 scene_id + 同 sub_zone/location 的分镜段
+    const curIdx = allEpSbs.findIndex(item => item.id === sb.id)
+    const isSameBlock = (item: typeof allEpSbs[number]) => {
+      if (sb.sceneId != null && item.sceneId != null && item.sceneId !== sb.sceneId) return false
+      const p = parseStagingJson(item.stagingJson)
+      const itemSub = norm(p?.sub_zone || item.location)
+      return !targetSubZone || !itemSub || itemSub === targetSubZone
+    }
+    if (curIdx >= 0) {
+      let left = curIdx
+      while (left > 0 && isSameBlock(allEpSbs[left - 1])) left--
+      let right = curIdx
+      while (right < allEpSbs.length - 1 && isSameBlock(allEpSbs[right + 1])) right++
+      for (let i = left; i <= right; i++) matchedSbs.push(allEpSbs[i])
+    }
+  }
+
+  const syncCameraAxis = body.sync_camera_axis === true
+  const syncedIds: number[] = [sb.id]
+
+  for (const sibling of matchedSbs) {
+    if (sibling.id === sb.id) continue
+    const existing = parseStagingJson(sibling.stagingJson)
+    const sibCharIds = new Set(
+      (await db.select({ characterId: schema.storyboardCharacters.characterId })
+        .from(schema.storyboardCharacters)
+        .where(eq(schema.storyboardCharacters.storyboardId, sibling.id)))
+        .map(r => r.characterId),
+    )
+
+    const mergedElements = (existing?.elements?.length ? existing.elements : []).map(el => ({ ...el }))
+    for (const srcEl of plan.elements || []) {
+      if (srcEl.kind === 'character' && srcEl.ref_id != null && sibCharIds.size > 0 && !sibCharIds.has(srcEl.ref_id)) {
+        continue
+      }
+      const matchIdx = mergedElements.findIndex(e =>
+        (srcEl.ref_id != null && e.ref_id === srcEl.ref_id && e.kind === srcEl.kind)
+        || (e.name === srcEl.name && e.kind === srcEl.kind),
+      )
+      if (matchIdx >= 0) {
+        mergedElements[matchIdx] = {
+          ...mergedElements[matchIdx],
+          x: srcEl.x,
+          y: srcEl.y,
+          depth: srcEl.depth,
+          horizontal: srcEl.horizontal,
+          posture: srcEl.posture ?? mergedElements[matchIdx].posture,
+          position_lock: srcEl.position_lock ?? mergedElements[matchIdx].position_lock,
+          facing: srcEl.facing ?? mergedElements[matchIdx].facing,
+          prop_note: srcEl.prop_note ?? mergedElements[matchIdx].prop_note,
+        }
+      } else if (srcEl.kind === 'group' || (srcEl.kind === 'character' && srcEl.ref_id != null && sibCharIds.has(srcEl.ref_id))) {
+        mergedElements.push({ ...srcEl })
+      }
+    }
+
+    const nextPlan: StagingPlanSpec = {
+      is_complex: existing?.is_complex ?? plan.is_complex,
+      sequence_id: plan.sequence_id || existing?.sequence_id,
+      sub_zone: plan.sub_zone || existing?.sub_zone,
+      crowd_state: plan.crowd_state ?? existing?.crowd_state,
+      camera_axis: syncCameraAxis ? plan.camera_axis : (existing?.camera_axis || plan.camera_axis),
+      background_behind_subject: syncCameraAxis ? plan.background_behind_subject : (existing?.background_behind_subject || plan.background_behind_subject),
+      scene_layout: plan.scene_layout || existing?.scene_layout || '',
+      elements: mergedElements.length ? mergedElements : plan.elements,
+      cameras: syncCameraAxis ? plan.cameras : (existing?.cameras?.length ? existing.cameras : plan.cameras),
+      notes: existing?.notes ?? plan.notes,
+    }
+
+    await db.update(schema.storyboards)
+      .set({ stagingJson: JSON.stringify(nextPlan), updatedAt: ts })
+      .where(eq(schema.storyboards.id, sibling.id))
+    syncedIds.push(sibling.id)
+  }
+
+  logTaskSuccess('StoryboardAPI', 'sync-sequence-staging', {
+    storyboardId: id,
+    episodeId: sb.episodeId,
+    sequenceId: plan.sequence_id || '',
+    syncedCount: syncedIds.length,
+  })
+  return success(c, {
+    storyboard_id: id,
+    synced_storyboard_ids: syncedIds,
+    synced_count: syncedIds.length,
+  })
 })
 
 // DELETE /storyboards/:id

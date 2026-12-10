@@ -255,6 +255,7 @@
       "general": "일반",
       "ai": "AI 서비스",
       "styles": "스타일 프리셋",
+      "bgm": "오디오 라이브러리",
       "storage": "저장 위치",
       "about": "업데이트 정보",
       "agents": "Agent 설정"
@@ -383,6 +384,7 @@
       "reset": "기본값으로 복원",
       "promptReset": "기본 프롬프트로 복원되었습니다(prompt 파일 삭제됨)",
       "saved": "{agent} 설정이 저장되었습니다",
+      "studioDirector": "글로벌 디렉터 어시스턴트",
       "scriptRewriter": "대본 재작성",
       "extractor": "캐릭터·장면 추출",
       "storyboardBreaker": "스토리보드 분해",

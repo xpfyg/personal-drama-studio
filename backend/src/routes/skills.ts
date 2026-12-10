@@ -149,8 +149,7 @@ app.post('/import-zip', async (c) => {
       if (!buf.length) return badRequest(c, '上传的 .zip 文件为空')
       const enabled = form.enabled === 'false' || form.enabled === '0' ? false : true
       const overwrite = form.overwrite === 'false' || form.overwrite === '0' ? false : true
-      const result = await importSkillZipFromBuffer(buf, {
-        fileName: f.name || 'skill.zip',
+      const result = await importSkillZipFromBuffer(buf, f.name || 'skill.zip', {
         enabled,
         overwrite,
       })

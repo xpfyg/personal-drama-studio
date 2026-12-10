@@ -7,6 +7,7 @@ import { i18n } from './i18n'
 const STEP_LABELS: Record<string, Record<string, string>> = {
   zh: {
     initializing: '正在连接模型…',
+    deep_thinking: '正在深度思考剧情结构与分镜调度…',
     reading_script: '正在读取剧本内容…',
     saving_script: '正在保存格式化剧本…',
     reading_assets: '正在读取已有资产数据…',
@@ -25,6 +26,7 @@ const STEP_LABELS: Record<string, Record<string, string>> = {
   },
   en: {
     initializing: 'Connecting to model…',
+    deep_thinking: 'Deep-thinking story beats & shot blocking…',
     reading_script: 'Reading script…',
     saving_script: 'Saving screenplay…',
     reading_assets: 'Reading existing assets…',
@@ -124,6 +126,16 @@ export function useAgent() {
 
         if (eventName === 'start' && parsed?.step) {
           stepLabel.value = formatStepLabel(parsed.step)
+        } else if (eventName === 'thinking') {
+          const base = formatStepLabel('deep_thinking')
+          const chars = Number(parsed?.totalReasoningChars || parsed?.stepReasoningChars || 0)
+          if (chars >= 100) {
+            const lang = String(i18n.global.locale.value || 'zh').startsWith('zh') ? 'zh' : 'en'
+            const fmt = chars >= 1000 ? `${(chars / 1000).toFixed(1)}K` : String(chars)
+            stepLabel.value = lang === 'zh' ? `${base}（已推演 ${fmt} 字）` : `${base} (${fmt} chars)`
+          } else {
+            stepLabel.value = base
+          }
         } else if (eventName === 'tool-call' && parsed?.step) {
           stepLabel.value = formatStepLabel(parsed.step, parsed.shotCount, parsed.skillId)
         } else if (eventName === 'tool-result') {

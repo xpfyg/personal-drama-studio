@@ -93,3 +93,27 @@ test('Wan 3.0 parses official async creation and polling responses', () => {
     error: '[InvalidParameter] bad media combination (request_id: request-3)',
   })
 })
+
+test('Wan 3.0 accepts happywan-prime and rejects non-Wan3 models', () => {
+  const viaConfig = adapter.buildGenerateRequest({ ...config, model: 'happywan-prime' }, {
+    id: 4,
+    prompt: '海面微风轻拂',
+    duration: 2,
+    resolution: '480p',
+    aspectRatio: '16:9',
+  })
+  assert.equal(viaConfig.body.model, 'happywan-prime')
+
+  const viaRecord = adapter.buildGenerateRequest(config, {
+    id: 5,
+    model: 'happywan-prime',
+    prompt: '日落晚霞',
+  })
+  assert.equal(viaRecord.body.model, 'happywan-prime')
+
+  assert.throws(() => adapter.buildGenerateRequest(config, {
+    id: 6,
+    model: 'wan2.6-i2v-flash',
+    prompt: 'test',
+  }), /happywan\*/)
+})

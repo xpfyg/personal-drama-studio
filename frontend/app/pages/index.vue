@@ -12,7 +12,7 @@
           <button class="btn btn-icon btn-ghost tour-help-btn" :title="t('tour.helpTitle')" @click="startTour('index', INDEX_TOUR, t)">
             <CircleHelp :size="16" :stroke-width="1.8" />
           </button>
-          <button class="btn btn-primary btn-lg" @click="showCreate = true">
+          <button class="btn btn-primary btn-lg" @click="openCreateDialog">
             <Plus :size="16" :stroke-width="2.2" />
             {{ t('index.create') }}
           </button>
@@ -149,7 +149,7 @@
         </div>
         <p class="empty-title">{{ dramas.length ? t('index.emptyFilteredTitle') : t('index.emptyTitle') }}</p>
         <p class="empty-desc">{{ dramas.length ? t('index.emptyFilteredDesc') : t('index.emptyDesc') }}</p>
-        <button v-if="!dramas.length" class="btn btn-primary btn-lg mt-2" @click="showCreate = true">
+        <button v-if="!dramas.length" class="btn btn-primary btn-lg mt-2" @click="openCreateDialog">
           <Plus :size="16" :stroke-width="2.2" />
           {{ t('index.create') }}
         </button>
@@ -176,7 +176,7 @@
             </label>
             <label class="field">
               <span class="field-label">{{ t('index.createDialog.style') }}</span>
-              <BaseSelect v-model="form.style" :options="styleSelectOptions" :placeholder="t('index.createDialog.stylePlaceholder')" searchable />
+              <BaseSelect :model-value="form.style" :options="styleSelectOptions" :placeholder="t('index.createDialog.stylePlaceholder')" searchable @update:model-value="onManualStyleSelect" />
               <span v-if="selectedStyleDesc" class="field-hint">{{ selectedStyleDesc }}</span>
             </label>
             <label class="field">
@@ -266,8 +266,36 @@ const dramaLanguageOptions = computed(() => ([
   { label: isZhUi.value ? '中文（国内中文短剧）' : '中文 (Chinese)', value: 'zh' },
 ]))
 const stylePresets = ref([])
+const styleManuallyTouched = ref(false)
 const styleSelectOptions = computed(() => stylePresets.value.map(p => ({ label: p.name, value: p.value })))
 const selectedStyleDesc = computed(() => stylePresets.value.find(p => p.value === form.value.style)?.description || '')
+
+function preferredLiveStyleForLanguage(lang, presets) {
+  const list = Array.isArray(presets) ? presets : []
+  if (!list.length) return ''
+  const normalized = String(lang || '').trim().toLowerCase()
+  const target = (normalized === 'en' || normalized === 'es') ? 'live-western' : 'live-urban'
+  return list.find(p => p.value === target)?.value || list[0]?.value || ''
+}
+
+function onManualStyleSelect(val) {
+  form.value.style = val
+  styleManuallyTouched.value = true
+}
+
+function openCreateDialog() {
+  styleManuallyTouched.value = false
+  if (stylePresets.value.length) {
+    form.value.style = preferredLiveStyleForLanguage(form.value.language, stylePresets.value)
+  }
+  showCreate.value = true
+}
+
+watch(() => form.value.language, (lang) => {
+  if (!styleManuallyTouched.value && stylePresets.value.length) {
+    form.value.style = preferredLiveStyleForLanguage(lang, stylePresets.value)
+  }
+})
 
 const aspectRatioOptions = computed(() => ([
   { label: t('index.ratio.landscape'), value: '16:9' },
@@ -370,7 +398,7 @@ async function load() {
     dramas.value = res.items || []
     stylePresets.value = presets || []
     if (!form.value.style && stylePresets.value.length) {
-      form.value.style = stylePresets.value[0].value
+      form.value.style = preferredLiveStyleForLanguage(form.value.language, stylePresets.value)
     }
   } catch (e) {
     toastError(e)
@@ -422,6 +450,18 @@ function fmtDate(s) {
   if (diff < 604800000) return t('index.time.daysAgo', { n: Math.floor(diff / 86400000) })
   return d.toLocaleDateString(locale.value === 'zh' ? 'zh-CN' : locale.value, { month: 'short', day: 'numeric' })
 }
+
+import { registerAssistantPageState, bumpAssistantContext } from '~/composables/useAssistantContext'
+
+registerAssistantPageState({
+  id: 'home',
+  getState: () => ({
+    pageType: 'home',
+    label: dramas.value.length ? `项目首页（${dramas.value.length} 部短剧）` : '项目首页',
+  }),
+  refresh: () => load(),
+})
+watch(() => dramas.value.length, () => bumpAssistantContext())
 
 onMounted(load)
 

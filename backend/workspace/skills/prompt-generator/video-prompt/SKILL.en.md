@@ -1,71 +1,44 @@
 ---
 name: video-prompt
-description: Video prompt specification — generates a time-segmented video-generation prompt from storyboard-segment content, with cuts allowed within a segment
+description: High-density video prompt specification — Visual DNA anchor, dynamic sub-shot timecodes aligned to multi-panel storyboard sheets (NO rigid 3-second chunks), 180° axis lock, and AIGC anti-artifact guardrails
 ---
 
-# Video Prompt (storyboard segment → video_prompt)
+# Video Prompt (Storyboard Segment → `video_prompt`)
 
-From a single storyboard segment's description (containing the 【镜头N】 sub-shot structure and dialogue/narration) / atmosphere / duration, generate the `video_prompt` that drives AI video generation. **One storyboard segment = one 8-15-second video, with cuts allowed inside it**: consecutive segments may be different shots (change of shot size/angle/subject), joined with hard cuts; but the whole segment **never crosses scenes** and never uses flashbacks.
+Generate a high-information-density `video_prompt` from a storyboard segment's `description`, `atmosphere`, `duration`, `image_prompt`, and `has_storyboard_image`. **One segment = one dynamically timed video clip (typically 4–15s, up to 18s on long-duration models)** with hard cuts allowed internally, while **never crossing scenes** or inserting flashbacks.
 
-## Format
+## Format (NO Rigid 3-Second Chunks)
 
-The **first line of the `video_prompt` is the header**: first introduce which characters and scene appear in this video, then follow with the time segments. Characters and scenes are always referenced with @ (during generation they are replaced with the corresponding reference-image markers, so the video model first locks onto "who" and "where").
+- **Line 1 (Visual DNA & Reference Anchor)**:
+  - Include `@Storyboard` whenever `has_storyboard_image: true` to anchor multi-panel framing, cuts, and blocking;
+  - Cite exact bound `@SceneName`, `@CharacterName`, and `@PropName`;
+  - Lock concrete Visual DNA parameters (key light direction & contrast ratio, color palette & temperature, lens focal feel & depth of field, atmospheric medium) — **never rely on hollow buzzwords like "cinematic" or "emotional" alone**.
+- **Subsequent Lines (Dynamic Sub-Shot Timecodes)**:
+  - Assign continuous, non-overlapping timecode spans aligned to each `【镜头N】` sub-shot's actual action and dialogue weight (e.g. `[0s-2.0s]`, `[2.0s-5.6s]`, `[5.6s-9.0s]`), summing strictly to `duration`.
 
 ```
-Characters: @Xiaoming, @Xiaohong; Scene: @Coffee Shop.
-0-3s: @Coffee Shop, close shot, static camera; @Xiaoming looks down at his phone, fingers repeatedly tapping the table, expression anxious.
-3-6s: Cut to a wide shot of the doorway; the doorbell rings as @Xiaohong pushes the door open and walks in, bringing in a gust of cold air.
-6-9s: Cut back to a medium shot; @Xiaohong walks over with a smile and sits down across from Xiaoming; Xiaoming says: "You finally made it."
+Following the multi-panel framing and cuts in @Storyboard; Scene: @Coffee Shop; Characters: @Xiaoming, @Xiaohong; Prop: @Contract; low amber dusk side-backlighting with high contrast, 35mm shallow depth of field, drifting dust motes.
+[0s-2.4s] @Coffee Shop corner booth, medium close-up slow push-in; @Xiaoming sits screen-left facing right, eyes lowered, thumb rubbing a cracked phone screen, foreground coffee cup softly blurred; muffled street traffic ambience.
+[2.4s-5.6s] Hard cut to static medium shot of the doorway; brass bell chimes as @Xiaohong enters from screen-right, trench coat swaying, then stops cleanly beside the table.
+[5.6s-9.0s] Hard cut to OTS two-shot (preserving 180° axis: @Xiaoming screen-left, @Xiaohong screen-right); @Xiaohong slides @Contract to the center of the table and withdraws her hand (hand now empty); @Xiaoming looks up; #Xiaoming softly says: "You finally made it."
 ```
 
-Header rules:
-- Only list the characters who actually appear in this storyboard segment and the bound scene — do not list those who do not appear
-- When a prop has a notable appearance, it may be appended to the header (e.g. `; Props: @Letter`)
-- The header is its own line, ending with a period, followed by the time segments
+## 4-Layer Visual Density & AIGC Anti-Artifact Guardrails
 
-Split into 3-second segments, each segment on its own line separated by newlines, with time ranges continuous and adjoining (no overlaps, no gaps).
+1. **Shot size & single clear camera trajectory**: one motivated camera move per sub-shot with clear start and stop; begin cut lines with "Hard cut to / Cut back to".
+2. **Spatial Depth, Live-Occupancy Override & Single-Axis Cut Discipline**:
+   - **Decouple Empty-Scene Reference from Live Crowd State**: `@SceneName` anchors architecture and lighting only; whenever the scene has an audience, crowd, or live set dressing, explicitly state it so the model never reverts to the empty-scene reference image;
+   - **No 180° Reverse Background Hard Cuts Inside One Video**: Within a single video clip, use only same-direction focal progression or same-axis micro-moves; lock character posture (`seated`/`standing`), left/right coordinates, and the exact background landmark behind the subject so opposite-side landmarks (like a stage screen) never flip behind a forward-facing seated character.
+3. **Restrained micro-acting & physical continuity**: translate all emotion into visible muscle/body cues; specify resting end-states for single actions to prevent jitter; after a prop is handed off, leave its original position empty; strictly no speech bubbles, fake subtitles, UI overlays, or watermarks.
+4. **Dialogue & `#CharacterName` voice rule**:
+   - Preserve verbatim dialogue/narration from `description` — never invent new lines;
+   - Use `#CharacterName` **ONLY** inline at the speaking cue for bound characters with `has_voice: true`; forbid any other `#` symbol anywhere in `video_prompt`;
+   - On silent spans, specify concrete ambient/foley audio to prevent hallucinated speech.
 
-## Mapping to the Storyboard Description
+## Exact `@` Reference Rules
 
-The `description` is the sole content source of the video_prompt (visuals, actions, dialogue, and narration are all in it). Conversion rules:
-
-- Each `【镜头N】` in the `description` maps to **1-2 consecutive 3-second segments** — same order, no omissions, no merging, no new sub-shots
-- Dialogue/narration is extracted from the "CharacterName says: "..."" / "Narration: ..." entries inside the corresponding `【镜头N】` and assigned to that sub-shot's mapped segments; **do not invent new dialogue beyond the description**
-- Visual actions follow the `description`; `atmosphere` is only used to supplement each segment's lighting, color tone, and mood descriptions
-
-## Within-Segment Structure
-
-Organize each segment's content in this order (items with no content may be omitted, but action/visuals are mandatory):
-
-**Time range + scene @reference + shot size/camera move + character @reference + main action·expression + dialogue/narration + mood and lighting**
-
-- **The first segment must establish the space**: scene + camera position + each character's position and state, so the audience knows at a glance where we are and whom to watch
-- **Cuts**: start a post-cut segment with a transition word such as "cut to / cut back", and restate the shot size and subject; cut points should align with the `【镜头N】` structure in the storyboard `description`
-- **Shot size/camera move**: one camera state per segment (close shot / medium shot / wide shot / close-up; static / push / pull / pan / tracking); the camera move is continuous within a single sub-shot and may change after a cut
-- **Action**: one main action per segment, with concrete visible verbs (walk, turn around, look up, clench, pause)
-- **All emotion must become visible description**: no abstract words like "he is very sad / the mood is tense" — write it as "he lowers his head, fingers clench the rim of the cup, breathing grows heavier"
-- **Dialogue/narration**: write "CharacterName says: "line""; narration as "Narration: content"; a long line that cannot be spoken within 3 seconds is split across multiple segments; a segment without dialogue may note ambient/action sounds (e.g. "machines keep roaring")
-
-## Reference Rules
-
-- `@SceneName` — scene reference; the name must exactly match the location in the scene list
-- `@CharacterName` — character reference; the name must exactly match the name in the character list
-- `@PropName` — prop reference; the name must exactly match the name in the prop list; reference a prop when it is clearly visible in frame, used, or shown in close-up
-- During generation, each `@name` is automatically replaced with the corresponding reference-image marker (e.g. `@Xiaoming` → `@Image1Xiaoming`), so names must match exactly — do not abbreviate or add extra symbols
-- **Every segment must have at least one @ reference anchoring the frame**; any segment in which a character appears must @ that character; only reference scenes/characters/props already bound to this storyboard segment
-
-## Timeline Rules
-
-- Number of segments = storyboard-segment duration ÷ 3 seconds (rounded up); the segment time ranges must add up exactly to the total segment duration
-- Content pacing: the first segment establishes → middle segments advance the action/conflict → the final segment lands on the result or emotional beat
-
-## Prohibitions
-
-- Cross-scene switching, flashbacks (a segment takes place in a single scene only)
-- Referencing scene/character names outside the lists
-- Abstract psychological description, literary metaphor (the model only recognizes visible imagery)
-- Language that does not match the session language directive
+- `@Storyboard`, `@SceneName`, `@CharacterName`, and `@PropName` must match the lists verbatim (automatically resolved during generation, e.g. `@Xiaoming` → `@Image1Xiaoming`); anchor every timecoded line with at least one `@` reference.
 
 ## Saving
 
-Call `update_storyboard` to update only this storyboard segment's `video_prompt` field; do not modify any other field, and do not re-breakdown the whole episode.
+Call `update_storyboard` passing ONLY `storyboard_id` and `video_prompt`; do not modify other fields or re-breakdown the episode.

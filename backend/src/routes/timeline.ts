@@ -7,7 +7,23 @@ import { eq } from 'drizzle-orm'
 import { db, schema } from '../db/index.js'
 import { success, badRequest, notFound, now } from '../utils/response.js'
 import { buildSmartEpisodeTimeline } from '../services/clip-qa-probe.js'
-import { generateBgmTrack, listBgmTracks, uploadBgmTrack } from '../services/bgm-library.js'
+import {
+  deleteBgmTrack,
+  generateBgmTrack,
+  importLocalBgmFile,
+  listBgmTracks,
+  syncCuratedShortDramaBgms,
+  updateBgmTrack,
+  uploadBgmTrack,
+} from '../services/bgm-library.js'
+import {
+  deleteSfxTrack,
+  importLocalSfxFile,
+  listSfxTracks,
+  syncCuratedShortDramaSfx,
+  updateSfxTrack,
+  uploadSfxTrack,
+} from '../services/sfx-library.js'
 import { VolcengineModelNotOpenError } from '../services/volcengine-ark-audio.js'
 import { renderEpisodeTimeline } from '../services/timeline-renderer.js'
 import { recomputeTimelineMasterClock, type EpisodeTimelineSpec, type SubtitlePresetId } from '../services/timeline-types.js'
@@ -60,12 +76,13 @@ app.get('/episodes/:id', async (c) => {
 
   const [saved] = await db.select().from(schema.episodeTimelines)
     .where(eq(schema.episodeTimelines.episodeId, episodeId))
-  const bgmTracks = await listBgmTracks()
+  const [bgmTracks, sfxTracks] = await Promise.all([listBgmTracks(), listSfxTracks()])
 
   return success(c, {
     timeline: saved ? JSON.parse(saved.timelineJson) : null,
     qa_report: saved?.qaReportJson ? JSON.parse(saved.qaReportJson) : [],
     bgm_tracks: bgmTracks,
+    sfx_tracks: sfxTracks,
   })
 })
 
@@ -86,11 +103,12 @@ app.post('/episodes/:id/analyze', async (c) => {
       enableCloudProbe: body?.enable_cloud_probe !== false,
     })
     await saveTimelineRow(episodeId, ep.dramaId, timeline, qaReport)
-    const bgmTracks = await listBgmTracks()
+    const [bgmTracks, sfxTracks] = await Promise.all([listBgmTracks(), listSfxTracks()])
     return success(c, {
       timeline,
       qa_report: qaReport,
       bgm_tracks: bgmTracks,
+      sfx_tracks: sfxTracks,
     })
   } catch (err: any) {
     return badRequest(c, err?.message || '智能精剪分析失败')
@@ -156,11 +174,158 @@ app.post('/bgm/upload', async (c) => {
       title: typeof body.title === 'string' ? body.title : undefined,
       mood: typeof body.mood === 'string' ? body.mood : undefined,
       tags: typeof body.tags === 'string' ? body.tags : undefined,
+      bpm: typeof body.bpm === 'string' && body.bpm.trim() ? Number(body.bpm) : undefined,
     })
     return success(c, created)
   } catch (err: any) {
     if (err instanceof AudioUploadError) return badRequest(c, err.message)
     return badRequest(c, err?.message || '上传配乐失败')
+  }
+})
+
+// POST /bgm/import-local — 从本机路径导入本地音频（如汽水音乐客户端导出音频）
+app.post('/bgm/import-local', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const created = await importLocalBgmFile({
+      filePath: String(body?.file_path || ''),
+      title: typeof body?.title === 'string' ? body.title : undefined,
+      mood: typeof body?.mood === 'string' ? body.mood : undefined,
+      tags: typeof body?.tags === 'string' ? body.tags : undefined,
+      bpm: body?.bpm != null ? Number(body.bpm) : undefined,
+    })
+    return success(c, created)
+  } catch (err: any) {
+    if (err instanceof AudioUploadError) return badRequest(c, err.message)
+    return badRequest(c, err?.message || '导入本地配乐失败')
+  }
+})
+
+// POST /bgm/sync-curated — 同步抖音/汽水短剧同款高频公版纯音乐精选曲库
+app.post('/bgm/sync-curated', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const res = await syncCuratedShortDramaBgms({
+      onlyMissing: body?.only_missing !== false,
+      slugs: Array.isArray(body?.slugs) ? body.slugs.map(String) : undefined,
+    })
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '同步精选短剧配乐库失败')
+  }
+})
+
+// PATCH /bgm/:id — 编辑配乐标题、情绪分类、场景标签与 BPM
+app.patch('/bgm/:id', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isSafeInteger(id) || id <= 0) return badRequest(c, '配乐 ID 无效')
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const updated = await updateBgmTrack(id, {
+      title: typeof body?.title === 'string' ? body.title : undefined,
+      mood: typeof body?.mood === 'string' ? body.mood : undefined,
+      tags: typeof body?.tags === 'string' ? body.tags : undefined,
+      bpm: body?.bpm != null ? Number(body.bpm) : undefined,
+    })
+    return success(c, updated)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '更新配乐失败')
+  }
+})
+
+// DELETE /bgm/:id — 删除工作台配乐曲目
+app.delete('/bgm/:id', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isSafeInteger(id) || id <= 0) return badRequest(c, '配乐 ID 无效')
+  try {
+    const res = await deleteBgmTrack(id)
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '删除配乐失败')
+  }
+})
+
+// ==================== 音效库 REST API (/api/v1/timeline/sfx) ====================
+
+// GET /sfx — 获取音效库列表
+app.get('/sfx', async (c) => {
+  const tracks = await listSfxTracks()
+  return success(c, tracks)
+})
+
+// POST /sfx/upload — 上传自定义音效（支持自动智能打分类与场景标签）
+app.post('/sfx/upload', async (c) => {
+  try {
+    const body = await c.req.parseBody()
+    const created = await uploadSfxTrack(body.file, {
+      title: typeof body.title === 'string' ? body.title : undefined,
+      category: typeof body.category === 'string' ? body.category : undefined,
+      tags: typeof body.tags === 'string' ? body.tags : undefined,
+    })
+    return success(c, created)
+  } catch (err: any) {
+    if (err instanceof AudioUploadError) return badRequest(c, err.message)
+    return badRequest(c, err?.message || '上传音效失败')
+  }
+})
+
+// POST /sfx/import-local — 从本机路径导入本地音效文件
+app.post('/sfx/import-local', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const created = await importLocalSfxFile({
+      filePath: String(body?.file_path || ''),
+      title: typeof body?.title === 'string' ? body.title : undefined,
+      category: typeof body?.category === 'string' ? body.category : undefined,
+      tags: typeof body?.tags === 'string' ? body.tags : undefined,
+    })
+    return success(c, created)
+  } catch (err: any) {
+    if (err instanceof AudioUploadError) return badRequest(c, err.message)
+    return badRequest(c, err?.message || '导入本地音效失败')
+  }
+})
+
+// POST /sfx/sync-curated — 同步 36 首免费常用短剧真实拟音与转场音效
+app.post('/sfx/sync-curated', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const res = await syncCuratedShortDramaSfx({
+      onlyMissing: body?.only_missing !== false,
+      slugs: Array.isArray(body?.slugs) ? body.slugs.map(String) : undefined,
+    })
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '同步常用音效库失败')
+  }
+})
+
+// PATCH /sfx/:id — 编辑音效标题、分类与标签
+app.patch('/sfx/:id', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isSafeInteger(id) || id <= 0) return badRequest(c, '音效 ID 无效')
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const updated = await updateSfxTrack(id, {
+      title: typeof body?.title === 'string' ? body.title : undefined,
+      category: typeof body?.category === 'string' ? body.category : undefined,
+      tags: typeof body?.tags === 'string' ? body.tags : undefined,
+    })
+    return success(c, updated)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '更新音效失败')
+  }
+})
+
+// DELETE /sfx/:id — 删除工作台音效条目
+app.delete('/sfx/:id', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isSafeInteger(id) || id <= 0) return badRequest(c, '音效 ID 无效')
+  try {
+    const res = await deleteSfxTrack(id)
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '删除音效失败')
   }
 })
 

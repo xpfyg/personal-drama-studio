@@ -124,7 +124,7 @@ function normalizeBillingRes(model: string, resolution?: string | null): string 
   if (m.startsWith('minimax-h3')) {
     return (r === '2k' || r === '1080p') ? '2K' : '768P'
   }
-  if (m.startsWith('wan3.0-video')) {
+  if (m.startsWith('wan3.0-video') || m.startsWith('happywan')) {
     return r === '480p' ? '480P' : r === '1080p' ? '1080P' : '720P'
   }
   if (/^(?:doubao-)?seedance-(?:2-5|2-0-\d{6})$/i.test(m) || m.startsWith('doubao-seedance-2-5') || m.startsWith('seedance-2-5')) {

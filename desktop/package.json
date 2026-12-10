@@ -1,7 +1,7 @@
 {
   "name": "tuotu-drama-studio-desktop",
   "productName": "TuotuDrama",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "拓途短剧工作台桌面版（Electron 壳）",
   "author": "Tuotu",

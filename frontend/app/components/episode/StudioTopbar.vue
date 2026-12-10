@@ -16,12 +16,11 @@
       </div>
     </div>
 
-    <!-- Right: Contextual Model Picker + Studio Tools -->
+    <!-- Right: Always-Available Text / Image / Video Model Pickers + Studio Tools -->
     <div class="studio-topbar-side">
       <div class="studio-model-picks">
-        <!-- Step 1 (Script): Text Model -->
         <ModelSelect
-          v-if="activeStage === 'script' && textModelOptions.length"
+          v-if="textModelOptions.length"
           :model-value="chatModel"
           :label="t('common.serviceType.text')"
           :options="textModelOptions"
@@ -29,48 +28,32 @@
           :show-config="textModelMultiCfg"
           @update:model-value="$emit('update:chatModel', $event)"
         />
-
-        <!-- Step 2 (Assets): Text Model (for AI extract) + Image Model -->
-        <template v-else-if="activeStage === 'assets'">
-          <ModelSelect
-            v-if="textModelOptions.length"
-            :model-value="chatModel"
-            :label="t('common.serviceType.text')"
-            :options="textModelOptions"
-            :default-label="t('episode.model.defaultWith', { model: textModelOptions[0].model })"
-            :show-config="textModelMultiCfg"
-            @update:model-value="$emit('update:chatModel', $event)"
-          />
-          <ModelSelect
-            v-if="imageModelOptions.length"
-            :model-value="imageModel"
-            :label="t('common.serviceType.image')"
-            :options="imageModelOptions"
-            :default-label="t('episode.model.defaultWith', { model: imageModelOptions[0].model })"
-            :show-config="imageModelMultiCfg"
-            @update:model-value="$emit('update:imageModel', $event)"
-          />
-        </template>
-
-        <!-- Step 3 (Videos): Video Model + Resolution -->
-        <template v-else-if="activeStage === 'videos'">
-          <ModelSelect
-            v-if="videoModelOptions.length"
-            :model-value="videoModel"
-            :label="t('common.serviceType.video')"
-            :options="videoModelOptions"
-            :default-label="t('episode.model.defaultWith', { model: videoModelOptions[0].model })"
-            :show-config="videoModelMultiCfg"
-            @update:model-value="$emit('update:videoModel', $event)"
-          />
-          <ModelSelect
-            :model-value="episodeResolution"
-            :label="t('episode.topbar.resolution')"
-            :options="resolutionOptions"
-            hide-default
-            @update:model-value="$emit('update:episodeResolution', $event)"
-          />
-        </template>
+        <ModelSelect
+          v-if="imageModelOptions.length"
+          :model-value="imageModel"
+          :label="t('common.serviceType.image')"
+          :options="imageModelOptions"
+          :default-label="t('episode.model.defaultWith', { model: imageModelOptions[0].model })"
+          :show-config="imageModelMultiCfg"
+          @update:model-value="$emit('update:imageModel', $event)"
+        />
+        <ModelSelect
+          v-if="videoModelOptions.length"
+          :model-value="videoModel"
+          :label="t('common.serviceType.video')"
+          :options="videoModelOptions"
+          :default-label="t('episode.model.defaultWith', { model: videoModelOptions[0].model })"
+          :show-config="videoModelMultiCfg"
+          @update:model-value="$emit('update:videoModel', $event)"
+        />
+        <ModelSelect
+          v-if="activeStage === 'videos'"
+          :model-value="episodeResolution"
+          :label="t('episode.topbar.resolution')"
+          :options="resolutionOptions"
+          hide-default
+          @update:model-value="$emit('update:episodeResolution', $event)"
+        />
       </div>
 
       <div class="studio-actions">

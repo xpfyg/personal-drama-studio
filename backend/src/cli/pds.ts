@@ -151,15 +151,27 @@ async function sleep(ms: number) {
   await new Promise(r => setTimeout(r, ms))
 }
 
-async function waitForTaskIds(client: StudioClient, taskIds: number[], timeoutMs = 420_000) {
+async function waitForTaskIds(client: StudioClient, taskIds: number[], timeoutMs: number | null = null) {
   const pending = new Set(taskIds.filter(id => Number.isInteger(id) && id > 0))
   const completed: any[] = []
   const failed: any[] = []
-  const deadline = Date.now() + timeoutMs
+  const deadline = (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0)
+    ? (Date.now() + timeoutMs)
+    : null
 
-  while (pending.size > 0 && Date.now() < deadline) {
+  while (pending.size > 0 && (deadline === null || Date.now() < deadline)) {
     for (const id of [...pending]) {
-      const task = await client.request<any>('GET', `/tasks/${id}`)
+      let task: any = null
+      try {
+        task = await client.request<any>('GET', `/tasks/${id}`)
+      } catch (err: any) {
+        if (err instanceof ApiError && err.status === 404) {
+          pending.delete(id)
+          failed.push({ id, status: 'failed', error_msg: '任务记录不存在' })
+          continue
+        }
+        throw err
+      }
       const status = String(task?.status || '').toLowerCase()
       if (status === 'completed' || status === 'succeeded') {
         pending.delete(id)
@@ -201,6 +213,8 @@ async function handleDoctor(client: StudioClient) {
   const health = await client.request<any>('GET', '/health')
   const configs = await client.request<any[]>('GET', '/ai-configs')
   const bgmTracks = await client.request<any[]>('GET', '/timeline/bgm')
+  const sfxTracks = await client.request<any[]>('GET', '/timeline/sfx').catch(() => [])
+  const voiceTracks = await client.request<any[]>('GET', '/voice-library').catch(() => [])
   const byType: Record<string, any[]> = { text: [], image: [], video: [], tts: [], music: [] }
   for (const c of configs) {
     if (byType[c.service_type]) byType[c.service_type].push(c)
@@ -253,6 +267,8 @@ async function handleDoctor(client: StudioClient) {
     status: health?.status || 'ok',
     base_url: client.baseUrl,
     bgm_library_count: bgmTracks.length,
+    sfx_library_count: sfxTracks.length,
+    voice_library_count: voiceTracks.length,
     legacy_builtin_bgm_count: bgmTracks.filter((b: any) => b.source === 'builtin').length,
     services: probes,
   }
@@ -342,7 +358,8 @@ async function handleAssetsGenerate(client: StudioClient, episodeId: number, fla
       continue
     }
     const res = await client.request<any>('POST', `/characters/${ch.id}/generate-image`, { episode_id: episodeId })
-    if (res?.task_id || res?.id) submittedTaskIds.push(Number(res.task_id || res.id))
+    const tid = Number(res?.image_generation_id || res?.task_id || res?.id || 0)
+    if (tid > 0) submittedTaskIds.push(tid)
   }
 
   for (const sc of scenes) {
@@ -353,7 +370,8 @@ async function handleAssetsGenerate(client: StudioClient, episodeId: number, fla
       continue
     }
     const res = await client.request<any>('POST', `/scenes/${sc.id}/generate-image`, { episode_id: episodeId })
-    if (res?.task_id || res?.id) submittedTaskIds.push(Number(res.task_id || res.id))
+    const tid = Number(res?.image_generation_id || res?.task_id || res?.id || 0)
+    if (tid > 0) submittedTaskIds.push(tid)
   }
 
   for (const pr of props) {
@@ -364,15 +382,39 @@ async function handleAssetsGenerate(client: StudioClient, episodeId: number, fla
       continue
     }
     const res = await client.request<any>('POST', `/props/${pr.id}/generate-image`, { episode_id: episodeId })
-    if (res?.task_id || res?.id) submittedTaskIds.push(Number(res.task_id || res.id))
+    const tid = Number(res?.image_generation_id || res?.task_id || res?.id || 0)
+    if (tid > 0) submittedTaskIds.push(tid)
   }
 
   const waitResult = wait && submittedTaskIds.length ? await waitForTaskIds(client, submittedTaskIds) : null
+
+  // 第二波：待角色默认主形象图落盘后，再为缺失图片的造型卡生成三视图/定妆照，确保自动垫图锁脸生效
+  const stylingTaskIds: number[] = []
+  const refreshedChars = wait && submittedTaskIds.length
+    ? await client.request<any[]>('GET', `/episodes/${episodeId}/characters`)
+    : chars
+  for (const ch of refreshedChars) {
+    const stylings = Array.isArray(ch.stylings) ? ch.stylings : []
+    for (const st of stylings) {
+      if (onlyMissing && st.image_url) continue
+      const stAttempts = allTasks.filter(t => t.type === 'image' && Number(t.styling_id) === Number(st.id)).length
+      if (!force && stAttempts >= retryMax) {
+        circuitBroken.push({ kind: 'character_styling', id: st.id, character_id: ch.id, name: `${ch.name}-${st.name}`, attempts: stAttempts, retry_max: retryMax })
+        continue
+      }
+      const res = await client.request<any>('POST', `/characters/${ch.id}/stylings/${st.id}/generate-image`, { episode_id: episodeId })
+      const tid = Number(res?.image_generation_id || res?.task_id || res?.id || 0)
+      if (tid > 0) stylingTaskIds.push(tid)
+    }
+  }
+  const stylingWaitResult = wait && stylingTaskIds.length ? await waitForTaskIds(client, stylingTaskIds) : null
+
   return {
     episode_id: episodeId,
-    submitted_task_ids: submittedTaskIds,
+    submitted_task_ids: [...submittedTaskIds, ...stylingTaskIds],
     circuit_broken: circuitBroken,
     wait_result: waitResult,
+    ...(stylingWaitResult ? { styling_wait_result: stylingWaitResult } : {}),
   }
 }
 
@@ -518,6 +560,8 @@ async function handleShotsGenerate(
   const wait = flagBool(flags, 'wait')
   const overrideModel = flagStr(flags, 'model')
   const overrideConfigId = flagNum(flags, 'config')
+  const concurrent = flagBool(flags, 'concurrent')
+  const chainPrevTail = !flagBool(flags, 'no-chain-tail')
 
   const { drama, episode } = await getEpisodeContext(client, episodeId)
   const [sbs, taskBundle] = await Promise.all([
@@ -527,6 +571,75 @@ async function handleShotsGenerate(
   const allTasks: any[] = taskBundle?.tasks || []
   const submittedTaskIds: number[] = []
   const circuitBroken: any[] = []
+
+  // 视频生成默认走后端「顺序链式生成（mode=sequential）」：上一镜完成后自动提取尾帧并衔接到下一镜提示词上下文
+  if (mediaType === 'video' && !concurrent) {
+    const eligibleSbIds: number[] = []
+    for (const sb of sbs) {
+      if (shotNums && !shotNums.includes(Number(sb.storyboard_number)) && !shotNums.includes(Number(sb.id))) {
+        continue
+      }
+      if (onlyMissing && !shotNums && (sb.video_url || sb.composed_video_url)) {
+        continue
+      }
+      const attempts = allTasks.filter(t => t.type === 'video' && Number(t.storyboard_id) === Number(sb.id)).length
+      if (!force && attempts >= retryMax) {
+        circuitBroken.push({
+          storyboard_id: sb.id,
+          storyboard_number: sb.storyboard_number,
+          media_type: 'video',
+          attempts,
+          retry_max: retryMax,
+          reason: `已达单镜头最大重试上限 (${retryMax})，触发成本熔断（如需强行重抽请显式传入 --force）`,
+        })
+        continue
+      }
+      eligibleSbIds.push(Number(sb.id))
+    }
+
+    if (!eligibleSbIds.length) {
+      return {
+        episode_id: episodeId,
+        media_type: 'video',
+        mode: 'sequential',
+        chain_prev_tail: chainPrevTail,
+        retry_max: retryMax,
+        submitted_task_ids: [],
+        circuit_broken: circuitBroken,
+        wait_result: null,
+      }
+    }
+
+    const startRes = await client.request<any>('POST', `/episodes/${episodeId}/generate-videos`, {
+      mode: 'sequential',
+      chain_prev_tail: chainPrevTail,
+      storyboard_ids: eligibleSbIds,
+      ...(overrideModel ? { model: overrideModel } : {}),
+      ...(overrideConfigId ? { config_id: overrideConfigId } : {}),
+      force_new: true,
+    })
+
+    let finalChain = startRes
+    if (wait) {
+      while (true) {
+        const st = await client.request<any>('GET', `/episodes/${episodeId}/video-chain-status`)
+        finalChain = st
+        if (!st || st.status !== 'running') break
+        await sleep(3000)
+      }
+    }
+
+    return {
+      episode_id: episodeId,
+      media_type: 'video',
+      mode: 'sequential',
+      chain_prev_tail: chainPrevTail,
+      retry_max: retryMax,
+      submitted_task_ids: finalChain?.task_ids || [],
+      circuit_broken: circuitBroken,
+      chain_status: finalChain,
+    }
+  }
 
   for (const sb of sbs) {
     if (shotNums && !shotNums.includes(Number(sb.storyboard_number)) && !shotNums.includes(Number(sb.id))) {
@@ -650,7 +763,9 @@ async function handleShotsGenerateStoryboards(
   const shotNums = parseNumberList(flagStr(flags, 'shots'))
   const force = flagBool(flags, 'force')
   const wait = flagBool(flags, 'wait')
-  const autoRewrite = !flagBool(flags, 'no-auto-rewrite')
+  const autoRewrite = flagBool(flags, 'rewrite-prompt') || flagBool(flags, 'auto-rewrite')
+  const includePrevTail = !flagBool(flags, 'no-prev-tail')
+  const includeBlocking = flagBool(flags, 'with-blocking')
   const overrideModel = flagStr(flags, 'model')
   const overrideConfigId = flagNum(flags, 'config')
   const visionModel = flagStr(flags, 'vision-model')
@@ -669,6 +784,8 @@ async function handleShotsGenerateStoryboards(
     ...(overrideModel ? { model: overrideModel } : {}),
     ...(overrideConfigId ? { config_id: overrideConfigId } : {}),
     auto_rewrite_prompt: autoRewrite,
+    include_prev_tail: includePrevTail,
+    include_blocking_for_complex: includeBlocking,
     ...(visionModel ? { vision_model: visionModel } : {}),
     ...(visionConfigId ? { vision_config_id: visionConfigId } : {}),
     force: force || Boolean(storyboardIds?.length),
@@ -783,8 +900,7 @@ async function handleEditRender(client: StudioClient, episodeId: number, wait: b
   const mergeId = Number(res?.merge_id)
   if (!wait || !mergeId) return res
 
-  const deadline = Date.now() + 300_000
-  while (Date.now() < deadline) {
+  while (true) {
     await sleep(2500)
     const bundle = await client.request<any>('GET', `/episodes/${episodeId}/generation-tasks`)
     const merge = (bundle?.merges || []).find((m: any) => Number(m.id) === mergeId)
@@ -799,7 +915,6 @@ async function handleEditRender(client: StudioClient, episodeId: number, wait: b
       throw new Error(`精剪成片渲染失败 (#${mergeId}): ${merge.error_msg || 'unknown'}`)
     }
   }
-  throw new Error(`精剪成片渲染超时 (#${mergeId})`)
 }
 
 async function handlePipelineRun(client: StudioClient, episodeId: number, flags: Record<string, string | boolean>) {
@@ -873,25 +988,27 @@ async function handlePipelineRun(client: StudioClient, episodeId: number, flags:
     }
   }
 
-  // 4. 分镜拆解（模型感知动态时长 + 多格故事板提示词）
+  // 4. 分镜拆解（模型感知动态时长 + 高密度 video_prompt；故事板图与 image_prompt 默认不生成，留作按需调优）
   const sbs0 = await client.request<any[]>('GET', `/episodes/${episodeId}/storyboards`)
   if (!sbs0.length) {
     const { drama } = await getEpisodeContext(client, episodeId)
     await client.streamAgent('storyboard_breaker', {
       drama_id: drama.id,
       episode_id: episodeId,
-      message: '请将当前剧集剧本拆解为完整分镜列表（按视频模型能力与镜头信息量动态设定合理时长，并生成多格分镜故事板 image_prompt 与高密度 video_prompt）并保存。',
+      message: '请将当前剧集剧本拆解为完整分镜列表（按视频模型能力与镜头信息量动态设定合理时长，精准绑定角色/场景/道具资产并产出高密度 video_prompt；默认无需生成叙事故事板 image_prompt 或站位骨架 blocking_prompt）并保存。',
     })
     stepsLog.push({ step: 'storyboards_decompose', status: 'done' })
   }
 
-  // 4.5 生成缺失的多格分镜故事板并自动 VLM 看图精写高密度 video_prompt + 故事板质检联排图
-  const sbGen = await handleShotsGenerateStoryboards(client, episodeId, { wait: true })
-  stepsLog.push({ step: 'shots_generate_storyboards', ...sbGen })
-  const sbQa = await client.request<any>('POST', `/qa/episodes/${episodeId}/storyboards`, {})
-  stepsLog.push({ step: 'qa_storyboards', summary: sbQa.summary, duration_stats: sbQa.duration_stats, contact_sheets: sbQa.contact_sheets })
+  // 4.5 叙事故事板默认跳过（按需调优工具）；仅在显式传入 --with-storyboards 时才批量生成故事板与质检联排图
+  if (flagBool(flags, 'with-storyboards')) {
+    const sbGen = await handleShotsGenerateStoryboards(client, episodeId, { wait: true, 'rewrite-prompt': true })
+    stepsLog.push({ step: 'shots_generate_storyboards', ...sbGen })
+    const sbQa = await client.request<any>('POST', `/qa/episodes/${episodeId}/storyboards`, {})
+    stepsLog.push({ step: 'qa_storyboards', summary: sbQa.summary, duration_stats: sbQa.duration_stats, contact_sheets: sbQa.contact_sheets })
+  }
 
-  // 5. 生成缺失分镜视频（@故事板 + 资产参考图 + 角色音色，受 2 次熔断上限保护）
+  // 5. 生成缺失分镜视频（顺序链式生成：前镜尾帧 + 资产参考图 + 角色音色，受 2 次熔断上限保护）
   const vidGen = await handleShotsGenerate(client, episodeId, 'video', { 'only-missing': true, wait: true, 'retry-max': '2' })
   stepsLog.push({ step: 'shots_generate_videos', ...vidGen })
 
@@ -899,10 +1016,22 @@ async function handlePipelineRun(client: StudioClient, episodeId: number, flags:
   const videoQa = await client.request<any>('POST', `/qa/episodes/${episodeId}/videos`, {})
   stepsLog.push({ step: 'qa_videos', summary: videoQa.summary, contact_sheets: videoQa.contact_sheets })
 
-  // 7. 自动分析时间线并应用可剪辑抢救的 trim
+  // 7. 自动分析时间线并应用可剪辑抢救的 trim（最后一镜压轴结尾钩子镜严禁自动裁尾）
   await client.request('POST', `/timeline/episodes/${episodeId}/analyze`, { enable_cloud_probe: false })
+  const maxShotNumber = Math.max(0, ...(videoQa.shots || []).map((s: any) => Number(s.storyboard_number) || 0))
   for (const shot of videoQa.shots || []) {
     if (shot.verdict === 'salvageable_by_trim' && shot.recommended_trim) {
+      const isEndingHook = Number(shot.storyboard_number) === maxShotNumber && maxShotNumber > 0
+      if (isEndingHook) {
+        // 压轴结尾钩子镜只允许在确有明显片头静帧时微调 trim-in，严禁自动 trim-out 切掉结尾钩子
+        if (Number(shot.recommended_trim.trim_in_sec) > 0.2) {
+          await handleEditPatchClip(client, episodeId, {
+            shot: String(shot.storyboard_number),
+            'trim-in': String(shot.recommended_trim.trim_in_sec),
+          })
+        }
+        continue
+      }
       await handleEditPatchClip(client, episodeId, {
         shot: String(shot.storyboard_number),
         'trim-in': String(shot.recommended_trim.trim_in_sec),
@@ -945,20 +1074,32 @@ function printHelp() {
   assets generate --episode <id> [--only-missing] [--retry-max 3] [--wait]
   voice list --drama <id> | --episode <id>     查看整剧/单集全部角色的参考音色绑定状态
   voice design --drama <id> | --episode <id> | --character <id> [--only-missing] [--prompt "..."] [--text "..."] [--config <id>]
-  voice bind --character <id> --file <path>    将本地 MP3/WAV/M4A 音频文件直接上传并绑定到指定角色
+  voice bind --character <id> --file <path> | --voice <voiceId>
+                                               上传本地音频（自动录入音色库）或从音色库选绑到指定角色
+  voice library | sync-curated [--force]       查看全局跨剧音色库（含使用记录）或同步 15 款免费参考音色
   storyboards list --episode <id> | decompose --episode <id> [--video-model <m>] | prompts --episode <id> [--force] [--shots 1,3] [--wait]
   storyboards rewrite-prompts --episode <id> [--shots 1,3] [--vision-model <m>]
                                                由多模态视觉模型同时读取多格故事板图+资产参考图，重写高密度 video_prompt
   storyboards update <storyboardId> [--image-prompt "..."] [--video-prompt "..."] [--duration 5]
-  shots generate-storyboards --episode <id> [--shots 1,3] [--no-auto-rewrite] [--force] [--wait]
-                                               生成多格分镜故事板图（默认成图后自动 VLM 看图重写视频提示词）
+  shots generate-storyboards --episode <id> [--shots 1,3] [--no-prev-tail] [--with-blocking] [--rewrite-prompt] [--force] [--wait]
+                                               按需生成图1 电影多格叙事故事板（默认自动参考上一镜尾帧+全量绑定多参，不自动覆写视频词）
+  shots generate-blocking --episode <id> [--shots 2,5] [--no-prev-tail] [--auto-storyboard] [--wait]
+                                               按需单独生成图2《场景与走位设计》站位骨架故事板
   shots generate-images --episode <id> [--shots 1,3] [--model <id>] [--wait]
                                                同 generate-storyboards
-  shots generate-videos --episode <id> [--shots 1,3] [--model <id>] [--only-missing] [--retry-max 2] [--wait]
+  shots generate-videos --episode <id> [--shots 1,3] [--concurrent] [--no-chain-tail] [--model <id>] [--only-missing] [--retry-max 2] [--wait]
+                                               默认顺序链式生成（上一镜尾帧自动衔接下一镜提示词上下文）
   qa assets --episode <id>                     生成资产硬指标报告 + 高清资产总览联排图
   qa storyboards --episode <id> [--shots 1,2]  生成多格故事板质检报告 + 参考图对比联排图
   qa videos --episode <id> [--shots 1,2]       生成视频探针报告 + 分页参考对比联排图（每页5镜）
-  bgm list | generate --mood <mood> --prompt "..." [--title "..."] [--duration 35]
+  bgm list [--mood <mood>]                     查看工作台配乐库（支持按情绪筛选）
+  bgm sync-curated [--force]                   一键同步 60 首抖音/汽水短剧同款高频纯音乐入库
+  bgm import --file <path> | --dir <folder> [--title "..."] [--mood <mood>] [--tags "..."] [--bpm 110]
+                                               导入本地音频（或整目录批量导入汽水导出 BGM）
+  bgm delete <id>                              删除指定配乐曲目
+  bgm generate --mood <mood> --prompt "..." [--title "..."] [--duration 35]
+  sfx list [--category <cat>] | sync-curated [--force] | import --file <path> [--category <cat>] [--tags "..."] | delete <id>
+                                               管理短剧常用音效库（36 首免费真实拟音 + 智能打标）
   edit analyze --episode <id>                  智能时间线分析
   edit patch-clip --episode <id> --shot <num> [--trim-in 0.2] [--trim-out 4.1] [--speed 1.05]
   edit render --episode <id> [--wait]          渲染精剪成片 MP4
@@ -968,7 +1109,7 @@ function printHelp() {
   skills import --file <absZipPath> [--disable]
                                                一键导入 .zip 技能包到全局扩展技能库（默认开启）
   skills read <id> [--ref <relPath>]           按需读取指定技能的 SKILL.md 正文或 references/ 参考子文档
-  pipeline run --episode <id> [--until assets|final] [--auto]
+  pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]
 `)
 }
 
@@ -1089,12 +1230,24 @@ async function main() {
   } else if (cmd === 'voice') {
     if (sub === 'list') {
       output = await handleVoiceList(client, flags)
+    } else if (sub === 'library') {
+      output = await client.request('GET', '/voice-library')
+    } else if (sub === 'sync-curated') {
+      output = await client.request('POST', '/voice-library/sync-curated', {
+        only_missing: !flagBool(flags, 'force'),
+      }, 300_000)
     } else if (sub === 'design') {
       output = await handleVoiceDesign(client, flags)
     } else if (sub === 'bind') {
-      output = await handleVoiceBind(client, flags)
+      const voiceId = flagNum(flags, 'voice')
+      const charId = flagNum(flags, 'character')
+      if (voiceId && charId) {
+        output = await client.request('POST', `/characters/${charId}/voice/select`, { voice_id: voiceId })
+      } else {
+        output = await handleVoiceBind(client, flags)
+      }
     } else {
-      throw new Error(`未知 voice 子命令: ${sub}（支持 list | design | bind）`)
+      throw new Error(`未知 voice 子命令: ${sub}（支持 list | library | sync-curated | design | bind）`)
     }
   } else if (cmd === 'storyboards') {
     if (sub === 'list') {
@@ -1110,7 +1263,7 @@ async function main() {
         episode_id: epId,
         ...(videoModel ? { video_model: videoModel } : {}),
         ...(videoConfigId ? { video_config_id: videoConfigId } : {}),
-        message: '请将当前剧本拆解为完整分镜（按视频模型能力与镜头信息量动态设定合理时长，严禁全员 9 秒，并同步生成多格分镜故事板 image_prompt 与高密度 video_prompt）并保存。',
+        message: '请将当前剧本拆解为完整分镜（按视频模型能力与镜头信息量动态设定合理时长，严禁全员 9 秒，精准绑定角色/场景/道具资产并产出高密度 video_prompt；默认无需生成叙事故事板 image_prompt 或站位骨架 blocking_prompt）并保存。',
       })
     } else if (sub === 'rewrite-prompts') {
       const epId = flagNum(flags, 'episode') || Number(arg3)
@@ -1158,6 +1311,30 @@ async function main() {
     const epId = flagNum(flags, 'episode') || Number(arg3)
     if (sub === 'generate-storyboards' || sub === 'generate-images') {
       output = await handleShotsGenerateStoryboards(client, epId, flags)
+    } else if (sub === 'generate-blocking') {
+      const shotNums = parseNumberList(flagStr(flags, 'shots'))
+      const wait = flagBool(flags, 'wait')
+      const autoSb = flagBool(flags, 'auto-storyboard')
+      const overrideModel = flagStr(flags, 'model')
+      const overrideConfigId = flagNum(flags, 'config')
+      const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+      const targets = shotNums?.length
+        ? sbs.filter((sb: any) => shotNums.includes(Number(sb.storyboard_number)) || shotNums.includes(Number(sb.id)))
+        : sbs.filter((sb: any) => sb.is_complex_blocking)
+      const taskIds: number[] = []
+      const storyboardIds: number[] = []
+      for (const sb of targets) {
+        const res = await client.request<any>('POST', `/storyboards/${sb.id}/generate-blocking-image`, {
+          ...(overrideModel ? { model: overrideModel } : {}),
+          ...(overrideConfigId ? { config_id: overrideConfigId } : {}),
+          include_prev_tail: !flagBool(flags, 'no-prev-tail'),
+          auto_generate_storyboard: autoSb,
+        })
+        if (res?.task_id) taskIds.push(Number(res.task_id))
+        storyboardIds.push(Number(sb.id))
+      }
+      const waitResult = wait && taskIds.length ? await waitForTaskIds(client, taskIds) : null
+      output = { episode_id: epId, task_ids: taskIds, storyboard_ids: storyboardIds, wait_result: waitResult }
     } else if (sub === 'generate-videos') {
       output = await handleShotsGenerate(client, epId, 'video', flags)
     } else {
@@ -1184,7 +1361,60 @@ async function main() {
     }
   } else if (cmd === 'bgm') {
     if (sub === 'list') {
-      output = await client.request('GET', '/timeline/bgm')
+      const tracks = await client.request<any[]>('GET', '/timeline/bgm')
+      const moodFilter = flagStr(flags, 'mood')
+      output = moodFilter ? tracks.filter((t: any) => t.mood === moodFilter) : tracks
+    } else if (sub === 'sync-curated') {
+      output = await client.request('POST', '/timeline/bgm/sync-curated', {
+        only_missing: !flagBool(flags, 'force'),
+      }, 300_000)
+    } else if (sub === 'import') {
+      const dirPath = flagStr(flags, 'dir')
+      const filePath = flagStr(flags, 'file') || arg3
+      const mood = flagStr(flags, 'mood')
+      const tags = flagStr(flags, 'tags')
+      const bpm = flagNum(flags, 'bpm')
+      if (dirPath) {
+        const absDir = path.resolve(dirPath)
+        if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+          throw new Error(`目录不存在: ${absDir}`)
+        }
+        const audioExts = new Set(['.mp3', '.wav', '.m4a', '.aac'])
+        const files = fs.readdirSync(absDir)
+          .filter(name => audioExts.has(path.extname(name).toLowerCase()))
+          .sort()
+          .map(name => path.join(absDir, name))
+        if (!files.length) throw new Error(`目录下未找到 .mp3/.wav/.m4a/.aac 音频文件: ${absDir}`)
+        const imported: any[] = []
+        const errors: Array<{ file: string; error: string }> = []
+        for (const f of files) {
+          try {
+            const item = await client.request('POST', '/timeline/bgm/import-local', {
+              file_path: f,
+              mood,
+              tags,
+              bpm,
+            }, 60_000)
+            imported.push(item)
+          } catch (err: any) {
+            errors.push({ file: f, error: String(err?.message || err) })
+          }
+        }
+        output = { imported_count: imported.length, error_count: errors.length, imported, errors }
+      } else {
+        if (!filePath) throw new Error('请通过 --file <audioPath> 或 --dir <folderPath> 指定要导入的音频')
+        output = await client.request('POST', '/timeline/bgm/import-local', {
+          file_path: path.resolve(filePath),
+          title: flagStr(flags, 'title'),
+          mood,
+          tags,
+          bpm,
+        }, 60_000)
+      }
+    } else if (sub === 'delete') {
+      const id = Number(arg3 || flagStr(flags, 'id'))
+      if (!Number.isSafeInteger(id) || id <= 0) throw new Error('请指定要删除的配乐 ID，例如 ./pds bgm delete 5')
+      output = await client.request('DELETE', `/timeline/bgm/${id}`)
     } else if (sub === 'generate') {
       output = await client.request('POST', '/timeline/bgm/generate', {
         title: flagStr(flags, 'title'),
@@ -1196,6 +1426,31 @@ async function main() {
       }, 240_000)
     } else {
       throw new Error(`未知 bgm 子命令: ${sub}`)
+    }
+  } else if (cmd === 'sfx') {
+    if (sub === 'list') {
+      const tracks = await client.request<any[]>('GET', '/timeline/sfx')
+      const catFilter = flagStr(flags, 'category')
+      output = catFilter ? tracks.filter((t: any) => t.category === catFilter) : tracks
+    } else if (sub === 'sync-curated') {
+      output = await client.request('POST', '/timeline/sfx/sync-curated', {
+        only_missing: !flagBool(flags, 'force'),
+      }, 300_000)
+    } else if (sub === 'import') {
+      const filePath = flagStr(flags, 'file') || arg3
+      if (!filePath) throw new Error('请通过 --file <audioPath> 指定要导入的音效文件')
+      output = await client.request('POST', '/timeline/sfx/import-local', {
+        file_path: path.resolve(filePath),
+        title: flagStr(flags, 'title'),
+        category: flagStr(flags, 'category'),
+        tags: flagStr(flags, 'tags'),
+      }, 60_000)
+    } else if (sub === 'delete') {
+      const id = Number(arg3 || flagStr(flags, 'id'))
+      if (!Number.isSafeInteger(id) || id <= 0) throw new Error('请指定要删除的音效 ID，例如 ./pds sfx delete 5')
+      output = await client.request('DELETE', `/timeline/sfx/${id}`)
+    } else {
+      throw new Error(`未知 sfx 子命令: ${sub}（支持 list | sync-curated | import | delete）`)
     }
   } else if (cmd === 'edit') {
     const epId = flagNum(flags, 'episode') || Number(arg3)

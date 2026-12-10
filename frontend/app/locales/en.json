@@ -277,6 +277,7 @@
       "general": "General",
       "ai": "AI Services",
       "styles": "Style Presets",
+      "bgm": "Audio Library",
       "storage": "Storage",
       "about": "About & Updates",
       "agents": "Agent Config"
@@ -405,6 +406,7 @@
       "reset": "Reset to default",
       "promptReset": "Default prompt restored (prompt file deleted)",
       "saved": "{agent} config saved",
+      "studioDirector": "Global Studio Director",
       "scriptRewriter": "Script Rewriter",
       "extractor": "Asset Extractor",
       "storyboardBreaker": "Storyboard Breaker",

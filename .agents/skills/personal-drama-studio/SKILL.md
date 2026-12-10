@@ -18,6 +18,9 @@ description: >-
 3. **里程碑卡点策略（Asset Lock Checkpoint）**：
    - **默认模式（非 `--auto`）**：推进完「剧本 → 资产提取 → 角色图/场景图/道具图 → 角色参考音色 → `pds qa assets` 质检拼图」后，先由你用 `read_file` 审阅 `episode_<id>_assets_sheet.jpg` 并修复明显废图，再**停在资产定妆卡点向用户展示定妆结果**，确认主角长相/音色/画风满意后再推进后续烧额度的分镜视频生成。
    - **无人值守模式（用户明确要求全自动）**：直接执行 `./pds pipeline run --episode <id> --auto --json`。
+4. **成片结尾钩子完整性铁律（对成片结尾绝对负责）**：
+   - 短剧单集的留存与追剧转化完全系于片尾悬念钩子（通常为全集最后 1~2 个压轴镜头：反转台词、关键道具/真相揭示、压迫感眼神定格、卡点音效/动作）。
+   - **严禁把结尾钩子 Cut 没或削弱**：绝对不允许为了“掐片尾余白 / 去静帧 / 压节奏”而把压轴钩子镜的反转动作、揭秘画面、台词尾字或落幅悬念定格裁掉；如果当前素材没拍出完整钩子，**宁可抽卡重抽，绝不靠一裁了之残缺交片**，详见下方「成片结尾钩子保护与终审铁律」。
 
 ---
 
@@ -112,21 +115,27 @@ description: >-
   - **场景空镜**：重点排查**是否误画入路人或主角**（空镜混入人物会导致后续视频人物重影）。
   - **角色音色**：若某角色未绑定音色，执行 `./pds voice design --character <charId> --json`；必要时直接 `read_file` 原音频试听。
 
-### 2. 分镜故事板先行 + 多模态视觉（VLM）精写视频提示词（Phase 3.5 — 必经环节）
+### 2. 分镜拆解、顺序链式视频生成与按需故事板调优
 - **模型能力感知动态时长**：分镜拆解时自动读取目标视频模型的真实支持区间（Seedance 2.0 / MiniMax H3: `4–15s`；Seedance 2.5: `4–30s` 推荐 `4–18s`；Wan 3.0: `2–30s` 推荐 `3–18s`），按「快切反应 4–6s / 常规叙事 7–10s / 高潮爆发 11–15s+」动态定秒，彻底告别全员 9 秒。
-- **先画多格视觉故事板，再看图重写高密度视频提示词，最后带 `@故事板`（参考图 1）生视频**：
+- **叙事故事板与故事板提示词默认不生成（按需调优工具）**：
+  - `storyboards decompose` 与 `pipeline run` **默认不生成** `image_prompt`、`blocking_prompt` 及叙事故事板图，直接专注高精度 `video_prompt` 与资产绑定，避免无谓的生图耗时与额度消耗。
+  - 当某镜头需要精细调优构图、人物关系或复杂走位时，才按需触发 **图1 电影多格叙事分镜故事板** 或 **图2《场景与走位设计》站位骨架故事板**。
+  - 按需生成故事板时，后端会自动将**上一镜头的尾帧（`prevTailFrameUrl`）作为参考图 1**，并叠加**当前镜全量绑定多参**（场景空镜 + 所有绑定角色定妆/造型图 + 绑定道具图 + 站位骨架图 + 额外参考图，最多 8 张），默认不覆写已有 `video_prompt`（仅显式传 `--rewrite-prompt` 时才 VLM 看图精写）。
+- **同集默认「顺序链式视频生成」+ 前镜尾帧自动衔接下一镜提示词上下文**：
+  - `shots generate-videos` 默认走 `mode=sequential`（按镜号串行生成），上一镜视频落盘后自动提取高清结尾帧 `_tail.jpg`（写入 `last_frame_image`），自动将前镜落幅姿态/左右站位/视线/光影衔接注入下一镜 `video_prompt` 上下文并作为 `@上一镜尾帧` 参考图传入（如需并发赶工可显式传 `--concurrent`）。
 ```bash
-# 1. 拆解分镜（产出动态时长 + 多格故事板 image_prompt + 初版 video_prompt）
+# 1. 拆解分镜（产出动态时长 + 资产绑定 + 高密度 video_prompt，默认不生成故事板提示词）
 ./pds storyboards decompose --episode <episodeId> --json
 
-# 2. 批量生成 2~4 格连续视觉故事板图（自动带入场景/角色/道具参考图，成图后自动调用视觉模型看图重写高密度 video_prompt）
-./pds shots generate-storyboards --episode <episodeId> --wait --json
+# 2. 默认顺序链式生成整集视频（自动提取上一镜结尾帧衔接到下一镜提示词上下文与 @上一镜尾帧 参考图）
+./pds shots generate-videos --episode <episodeId> --wait --json
 
-# 3. 故事板多模态质检联排图（用 read_file 审阅角色/场景一致性与无气泡纯视觉构图，满意后再烧视频额度）
-./pds qa storyboards --episode <episodeId> --json
+# 3.（按需调优）仅对需要精调构图的单镜生成图1 叙事故事板（自动参考上一镜尾帧 + 全量绑定多参）
+./pds shots generate-storyboards --episode <episodeId> --shots 2,5 --wait --json
 
-# 4. 如需单独触发/重跑 VLM 看图精写视频提示词
-./pds storyboards rewrite-prompts --episode <episodeId> --shots 1,2 --json
+# 3b.（按需调优）对复杂群戏镜生成图2《场景与走位设计》站位骨架图，或按需查看故事板质检图
+./pds shots generate-blocking --episode <episodeId> --shots 2,5 --wait --json
+./pds qa storyboards --episode <episodeId> --shots 2,5 --json
 ```
 
 ### 3. 分镜视频质检（对比联排图 Contact Sheet）
@@ -140,14 +149,14 @@ description: >-
     1. **身份一致性**：中途是否换脸、换装、性别漂移？
     2. **画面完整性**：肢体/物体是否融化穿模、是否出现乱码伪字幕？
     3. **台词与声音**：有台词的镜头是否出现 `missing_vocal`？重点高潮镜可直接 `read_file` 对应的 `abs_video_path` 复核原片。
+    4. **压轴结尾钩子完整性专项核查（必检）**：对最后 1~2 个压轴镜头，必须对照剧本结尾钩子逐帧核查反转动作、关键特写/揭示物、台词尾字与落幅悬念余韵是否完整拍出；必要时直接对最后一镜的 `abs_video_path` 调用 `read_file` 看原片确认。
 
 ---
 
-## 废片处置与成本熔断铁律（Salvage-First, Capped-Retry）
+## 废片处置、成本熔断与成片结尾钩子铁律（Salvage-First & Ending Hook Integrity）
 
-1. **优先零成本剪辑抢救（`salvageable_by_trim`）**：
-   - 若瑕疵仅出现在片头起势静止、片尾静止呆滞、片尾 1 秒人物崩坏或末尾闪切，**绝不花钱重抽视频**！
-   - 直接用 `pds edit patch-clip` 裁掉坏段：
+1. **中间普通镜头优先零成本剪辑抢救（`salvageable_by_trim`）**：
+   - 对非压轴的中间普通镜头，若瑕疵仅出现在片头起势静止、片尾静止呆滞、片尾 1 秒人物崩坏或末尾闪切，**绝不花钱重抽视频**，直接用 `pds edit patch-clip` 裁掉坏段：
      ```bash
      ./pds edit patch-clip --episode <id> --shot <shotNumber> --trim-in <sec> --trim-out <sec> --json
      ```
@@ -156,9 +165,19 @@ description: >-
      ```bash
      ./pds shots generate-videos --episode <id> --shots <shotNumber> --retry-max 2 --wait --json
      ```
-3. **严格遵守重试上限熔断**：
-   - **单张图片最多重抽 3 次**（`--retry-max 3`），**单条视频最多重抽 2 次**（`--retry-max 2`）。
-   - 触发 `circuit_broken` 时必须停止自动重抽并向用户汇报失败原因与候选方案，未经用户同意严禁传 `--force`。
+3. **严格遵守常规镜头重试上限熔断**：
+   - **单张图片最多重抽 3 次**（`--retry-max 3`），**普通单条视频最多重抽 2 次**（`--retry-max 2`）。
+   - 触发 `circuit_broken` 时停止自动重抽并向用户汇报失败原因与候选方案，未经用户同意不随意传 `--force`（片尾压轴钩子镜见下方第 4 条专项规则）。
+4. **成片结尾钩子保护与终审铁律（对成片结尾绝对负责）**：
+   - **禁止对压轴钩子镜盲目裁尾**：全集最后一镜（及承载结尾反转的倒数第二镜）严禁套用常规“台词说完 `0.5s` 即切”或“无对白空镜强压时长”。台词落音后的 `1.2s–2.5s+` 悬念眼神、微表情反应、关键道具揭示或定格留白是核心戏剧钩子，绝非 AI 废死帧；必须保持 `speed = 1.0` 并完整保留至钩子落幅结束。
+   - **素材拍丢钩子必须抽卡重抽，绝不残缺凑合交片**：若压轴镜头未拍出剧本设计的结尾钩子动作/揭示物、反转台词被截断、或后半段崩坏导致一旦 `trim-out` 就会把钩子切没，**严禁用 `edit patch-clip` 一裁了之凑合渲染**！必须先补强该镜 `video_prompt`（必要时按需为该镜生成故事板锁定构图），再定向重抽：
+     ```bash
+     ./pds shots generate-videos --episode <id> --shots <lastShotNumber> --wait --json
+     ```
+     若常规 2 次重抽内仍未完整拍出结尾钩子，在调优提示词或用 `./pds models --type video --verify --only-available --json` 切换更稳视频模型后，可显式补抽（或向用户汇报候选方案请求确认），**直到结尾钩子完整立住为止**。
+   - **成片渲染前后的「片尾钩子双保险终审」**：
+     1. `./pds edit analyze` 后、`./pds edit render` 前，必须检查时间线最后一镜的 `in_sec / out_sec`；若发现自动出点把钩子余韵切短，立即用 `./pds edit patch-clip --episode <id> --shot <lastShotNumber> --trim-out <fullOrHookEndSec> --json` 恢复完整钩子区间；
+     2. `./pds edit render --wait` 产出最终成片 MP4 后，**必须核验成片末尾**（对照剧本结尾钩子检查成片末尾画面与音频，必要时用 `read_file` 复核成片/尾镜），确认结尾钩子 100% 完整体现、未被提前硬切或淡黑转场吞掉，方可交付。
 
 ---
 
@@ -175,10 +194,21 @@ description: >-
 # 2. 一键推进到资产定妆卡点（默认安全模式）
 ./pds pipeline run --episode <id> --until assets --json
 
-# 3. 资产确认后，推进完分镜、视频、质检、剪辑抢救与成片渲染
+# 3. 资产确认后，推进完分镜、顺序链式视频、质检、剪辑抢救与成片渲染（默认不批量生故事板；需要时加 --with-storyboards）
 ./pds pipeline run --episode <id> --until final --json
 
-# 4. 单独生成真实 AI 情绪配乐（无本地合成兜底）
+# 3b. 单集视频生成控制（默认顺序链式；并发或关闭前镜尾帧衔接可显式传参）
+./pds shots generate-videos --episode <id> --wait --json
+./pds shots generate-videos --episode <id> --shots 2,5 --no-chain-tail --wait --json
+
+# 3c. 按需为指定镜头生成图1 叙事故事板（默认携带上一镜尾帧+多参，不覆写 video_prompt；需精写词加 --rewrite-prompt）
+./pds shots generate-storyboards --episode <id> --shots 2,5 --wait --json
+
+# 4. 配乐库管理：一键同步 60 首短剧精选纯音乐 / 导入本地汽水音频 / 真实 AI 配乐生成
+./pds bgm list --json
+./pds bgm sync-curated --json
+./pds bgm import --file /abs/path/to/qishui_bgm.mp3 --mood conflict_tension --tags "豪门对峙,压迫" --json
+./pds bgm import --dir /abs/path/to/qishui_exports --json
 ./pds bgm generate --mood dark_suspense --prompt "霓虹雨夜大提琴与低频脉冲" --duration 40 --json
 
 # 5. 智能分析时间线 -> 微调单镜裁切 -> 渲染成片

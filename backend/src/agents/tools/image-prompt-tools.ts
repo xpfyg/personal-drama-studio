@@ -13,7 +13,7 @@ import { z } from 'zod'
 import { db, schema } from '../../db/index.js'
 import { and, eq, isNull } from 'drizzle-orm'
 import { now } from '../../utils/response.js'
-import { getDramaStylePrompt } from '../../services/style-preset.js'
+import { getDramaStyleInfo, getDramaStylePrompt } from '../../services/style-preset.js'
 import { getStylingsByCharacterIds } from '../../services/character-stylings.js'
 import { getDramaId } from '../context.js'
 
@@ -29,8 +29,20 @@ const readCharacters = createTool({
     const chars = (await db.select().from(schema.characters)
       .where(eq(schema.characters.dramaId, dramaId)))
       .filter(c => !c.deletedAt)
+    const styleInfo = await getDramaStyleInfo(dramaId)
+    const visualMode = styleInfo.isLiveAction ? 'live_action' : 'stylized'
+    const castingGuidance = styleInfo.liveVariant === 'western'
+      ? 'Live-action Western drama casting: describe original non-celebrity Western actors, natural human bone structure, skin pores, hair texture, authentic fabric weave and drape, natural relaxed upright studio posture (not rigid anime A-pose).'
+      : styleInfo.liveVariant === 'urban'
+        ? 'Live-action modern urban drama casting: describe original non-celebrity East Asian actors, natural human bone structure, skin pores, realistic hair strands, tailored contemporary wardrobe fabric drape, natural relaxed upright studio posture (not rigid anime A-pose).'
+        : styleInfo.isLiveAction
+          ? 'Live-action drama casting: describe original non-celebrity live-action actors, natural human skin texture and bone structure, authentic fabric drape, natural relaxed upright studio posture.'
+          : ''
     const stylingsMap = await getStylingsByCharacterIds(chars.map(c => c.id))
     return {
+      drama_style: styleInfo.style,
+      visual_mode: visualMode,
+      ...(castingGuidance ? { casting_guidance: castingGuidance } : {}),
       characters: chars.map(c => ({
         id: c.id,
         name: c.name,

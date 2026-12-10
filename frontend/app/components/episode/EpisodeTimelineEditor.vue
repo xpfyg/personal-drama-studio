@@ -24,6 +24,10 @@
           <span>{{ isZh ? `字幕 ${timeline.subtitles?.length || 0} 条 (${presetLabel})` : `${timeline.subtitles?.length || 0} subs` }}</span>
           <span>·</span>
           <span>{{ isZh ? `情绪配乐 ${timeline.bgmClips?.length || 0} 段` : `${timeline.bgmClips?.length || 0} BGM` }}</span>
+          <template v-if="timeline.sfxClips?.length">
+            <span>·</span>
+            <span>{{ isZh ? `音效 ${timeline.sfxClips.length} 段` : `${timeline.sfxClips.length} SFX` }}</span>
+          </template>
           <span v-if="timeline.ducking?.enabled" class="nle-duck-badge">{{ isZh ? '人声闪避已开' : 'Ducking ON' }}</span>
         </div>
         <p v-else class="nle-card-empty-desc">
@@ -91,6 +95,7 @@
       :export-merges="exportMerges"
       :initial-timeline="timeline"
       :initial-bgm-tracks="bgmTracks"
+      :initial-sfx-tracks="sfxTracks"
       :running="running"
       :running-type="runningType"
       :agent-step-label="agentStepLabel"
@@ -135,6 +140,7 @@ const isEditorRunning = computed(() => Boolean(props.running && props.runningTyp
 const nleModalOpen = ref(false)
 const timeline = ref<any>(null)
 const bgmTracks = ref<any[]>([])
+const sfxTracks = ref<any[]>([])
 const rendering = ref(false)
 
 const savedPct = computed(() => {
@@ -157,6 +163,7 @@ async function loadTimeline() {
     const res = await timelineAPI.get(props.episodeId)
     timeline.value = res?.timeline || null
     bgmTracks.value = res?.bgm_tracks || []
+    sfxTracks.value = res?.sfx_tracks || []
   } catch { /* 旧后端或尚未初始化时静默 */ }
 }
 

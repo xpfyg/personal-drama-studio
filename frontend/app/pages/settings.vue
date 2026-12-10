@@ -387,6 +387,434 @@
           </section>
         </div>
 
+        <!-- ===== 配乐 · 音色库 · 音效库（三合一音频中心） ===== -->
+        <div v-else-if="tab === 'bgm'" class="settings-scroll">
+          <div class="settings-head">
+            <h2 class="settings-title">{{ isZhUi ? '音频素材库（配乐 · 音色 · 音效）' : 'Audio Library (BGM · Voices · SFX)' }}</h2>
+            <p class="settings-desc">
+              {{ isZhUi
+                ? '统一管理个人工作台的短剧配乐、跨剧复用角色音色与常用拟音音效。AI 剪辑成片时会自动匹配情绪配乐与场景音效，角色资产也可直接选用音色库。'
+                : 'Manage curated BGM, cross-drama reusable character voices, and smart-tagged SFX for AI editing & NLE studio.' }}
+            </p>
+            <div class="audio-subtabs">
+              <button type="button" :class="['audio-subtab', { on: audioSubTab === 'bgm' }]" @click="switchAudioSubTab('bgm')">
+                <Music :size="13" /> {{ isZhUi ? '配乐库' : 'BGM' }} <span class="mono">({{ bgmLibrary.length }})</span>
+              </button>
+              <button type="button" :class="['audio-subtab', { on: audioSubTab === 'voice' }]" @click="switchAudioSubTab('voice')">
+                <AudioLines :size="13" /> {{ isZhUi ? '音色库' : 'Voices' }} <span class="mono">({{ voiceLibrary.length }})</span>
+              </button>
+              <button type="button" :class="['audio-subtab', { on: audioSubTab === 'sfx' }]" @click="switchAudioSubTab('sfx')">
+                <Zap :size="13" /> {{ isZhUi ? '音效库' : 'SFX' }} <span class="mono">({{ sfxLibrary.length }})</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Sub-tab 1: 配乐库 -->
+          <template v-if="audioSubTab === 'bgm'">
+          <section class="card svc-group">
+            <div class="svc-group-head">
+              <div class="svc-group-heading">
+                <span class="svc-group-title">{{ isZhUi ? '导入与同步配乐' : 'Import & Sync BGM' }}</span>
+                <div class="svc-group-sub">
+                  {{ isZhUi
+                    ? `当前工作台共收录 ${bgmLibrary.length} 首可用配乐 · 支持多选上传 .mp3 / .wav / .m4a / .aac（可将汽水音乐导出的音频直接批量拖入）`
+                    : `${bgmLibrary.length} tracks in library · Multi-file upload (.mp3 / .wav / .m4a / .aac)` }}
+                </div>
+              </div>
+              <div class="bgm-head-actions">
+                <button class="btn btn-sm" :disabled="bgmSyncing" @click="handleSyncCuratedBgm">
+                  <Loader2 v-if="bgmSyncing" :size="12" class="animate-spin" />
+                  <Sparkles v-else :size="12" />
+                  {{ isZhUi ? '同步短剧热门精选曲库' : 'Sync Curated Pack' }}
+                </button>
+                <button class="btn btn-primary btn-sm" :disabled="bgmUploading" @click="settingsBgmUploadInput?.click()">
+                  <Loader2 v-if="bgmUploading" :size="12" class="animate-spin" />
+                  <Upload v-else :size="12" />
+                  {{ isZhUi ? '上传本地 / 汽水音频' : 'Upload Audio' }}
+                </button>
+                <input
+                  ref="settingsBgmUploadInput"
+                  type="file"
+                  multiple
+                  accept=".mp3,.wav,.m4a,.aac"
+                  style="display:none"
+                  @change="handleSettingsUploadBgm"
+                />
+              </div>
+            </div>
+
+            <div class="bgm-upload-meta-row">
+              <select v-model="bgmUploadMood" class="input bgm-select">
+                <option value="auto">{{ isZhUi ? '上传情绪：自动识别' : 'Mood: Auto-detect' }}</option>
+                <option v-for="m in BGM_MOOD_OPTIONS" :key="m.value" :value="m.value">
+                  {{ isZhUi ? m.labelZh : m.labelEn }}
+                </option>
+              </select>
+              <input
+                v-model.trim="bgmUploadTags"
+                class="input bgm-tags-input"
+                :placeholder="isZhUi ? '可选：为本次上传附带场景标签，如 豪门对峙,钢琴,打脸,汽水热曲' : 'Optional tags (comma-separated)'"
+              />
+            </div>
+          </section>
+
+          <section class="card svc-group">
+            <div class="bgm-filter-bar">
+              <div class="bgm-mood-pills">
+                <button
+                  type="button"
+                  :class="['bgm-pill', { on: bgmFilterMood === 'all' }]"
+                  @click="bgmFilterMood = 'all'"
+                >
+                  {{ isZhUi ? '全部' : 'All' }} ({{ bgmLibrary.length }})
+                </button>
+                <button
+                  v-for="m in BGM_MOOD_OPTIONS"
+                  :key="m.value"
+                  type="button"
+                  :class="['bgm-pill', { on: bgmFilterMood === m.value }]"
+                  @click="bgmFilterMood = m.value"
+                >
+                  {{ isZhUi ? m.labelZh : m.labelEn }} ({{ bgmCountByMood(m.value) }})
+                </button>
+              </div>
+              <input
+                v-model.trim="bgmSearch"
+                class="input bgm-search-input"
+                :placeholder="isZhUi ? '搜索曲名 / 乐器 / 剧情标签…' : 'Search title or tags…'"
+              />
+            </div>
+
+            <div v-if="bgmLoading" class="config-empty">
+              <Loader2 :size="14" class="animate-spin" /> {{ t('common.loading') }}
+            </div>
+            <div v-else-if="!filteredBgmLibrary.length" class="config-empty">
+              {{ isZhUi ? '当前筛选下暂无配乐，可点击上方「同步短剧热门精选曲库」或上传本地音频。' : 'No matching BGM tracks.' }}
+            </div>
+            <div v-else class="bgm-track-list">
+              <div v-for="track in filteredBgmLibrary" :key="track.id" class="config-row bgm-track-row">
+                <button
+                  type="button"
+                  class="btn btn-icon btn-sm bgm-play-btn"
+                  :title="bgmPlayingId === track.id ? (isZhUi ? '暂停' : 'Pause') : (isZhUi ? '试听' : 'Preview')"
+                  @click="toggleSettingsBgmPlay(track)"
+                >
+                  <Pause v-if="bgmPlayingId === track.id" :size="14" />
+                  <Play v-else :size="14" />
+                </button>
+                <div class="config-main">
+                  <div class="config-line">
+                    <span class="config-name">{{ track.title }}</span>
+                    <span class="tag">{{ bgmSourceLabel(track.source) }}</span>
+                    <span class="tag mono">{{ track.bpm || 90 }} BPM · {{ Math.round(track.durationSec || track.duration_sec || 0) }}s</span>
+                  </div>
+                  <div v-if="track.tags" class="bgm-tag-chips">
+                    <span v-for="tg in splitBgmTags(track.tags).slice(0, 10)" :key="tg" class="bgm-tag-chip">{{ tg }}</span>
+                  </div>
+                </div>
+                <div class="bgm-row-actions">
+                  <select
+                    class="input bgm-inline-mood"
+                    :value="track.mood"
+                    @change="handleUpdateBgmMood(track, $event.target.value)"
+                  >
+                    <option v-for="m in BGM_MOOD_OPTIONS" :key="m.value" :value="m.value">
+                      {{ isZhUi ? m.labelZh : m.labelEn }}
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    class="btn btn-icon btn-sm btn-ghost"
+                    :title="isZhUi ? '删除配乐' : 'Delete BGM'"
+                    @click="handleDeleteBgmTrack(track)"
+                  >
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </div>
+            </div>
+            <audio ref="settingsBgmAudioEl" style="display:none" @ended="bgmPlayingId = null" />
+          </section>
+          </template>
+
+          <!-- Sub-tab 2: 音色库（跨剧一音多用 + 使用记录追踪） -->
+          <template v-else-if="audioSubTab === 'voice'">
+            <section class="card svc-group">
+              <div class="svc-group-head">
+                <div class="svc-group-heading">
+                  <span class="svc-group-title">{{ isZhUi ? '跨剧复用角色音色库' : 'Cross-Drama Voice Library' }}</span>
+                  <div class="svc-group-sub">
+                    {{ isZhUi
+                      ? `共收录 ${voiceLibrary.length} 款角色音色 · 同一个音色可绑定不同剧的不同角色，人物资产上传的音色也会自动录入此处`
+                      : `${voiceLibrary.length} voices · Reuse one voice across multiple dramas and characters` }}
+                  </div>
+                </div>
+                <div class="bgm-head-actions">
+                  <button class="btn btn-sm" :disabled="voiceSyncing" @click="handleSyncCuratedVoices">
+                    <Loader2 v-if="voiceSyncing" :size="12" class="animate-spin" />
+                    <Sparkles v-else :size="12" />
+                    {{ isZhUi ? '同步免费常用音色' : 'Sync Free Voices' }}
+                  </button>
+                  <button class="btn btn-primary btn-sm" :disabled="voiceUploading" @click="settingsVoiceUploadInput?.click()">
+                    <Loader2 v-if="voiceUploading" :size="12" class="animate-spin" />
+                    <Upload v-else :size="12" />
+                    {{ isZhUi ? '上传新音色' : 'Upload Voice' }}
+                  </button>
+                  <input
+                    ref="settingsVoiceUploadInput"
+                    type="file"
+                    multiple
+                    accept=".mp3,.wav,.m4a,.aac"
+                    style="display:none"
+                    @change="handleSettingsUploadVoice"
+                  />
+                </div>
+              </div>
+              <div class="bgm-upload-meta-row">
+                <select v-model="voiceUploadGender" class="input bgm-select">
+                  <option value="auto">{{ isZhUi ? '声线性别：自动识别' : 'Gender: Auto' }}</option>
+                  <option v-for="g in VOICE_GENDER_OPTIONS" :key="g.value" :value="g.value">
+                    {{ isZhUi ? g.labelZh : g.labelEn }}
+                  </option>
+                </select>
+                <input
+                  v-model.trim="voiceUploadTags"
+                  class="input bgm-tags-input"
+                  :placeholder="isZhUi ? '可选：补充人设标签，如 霸总,清冷女主,磁性,温柔' : 'Optional tags (comma-separated)'"
+                />
+              </div>
+            </section>
+
+            <section class="card svc-group">
+              <div class="bgm-filter-bar">
+                <div class="bgm-mood-pills">
+                  <button type="button" :class="['bgm-pill', { on: voiceFilterGender === 'all' }]" @click="voiceFilterGender = 'all'">
+                    {{ isZhUi ? '全部' : 'All' }} ({{ voiceLibrary.length }})
+                  </button>
+                  <button
+                    v-for="g in VOICE_GENDER_OPTIONS"
+                    :key="g.value"
+                    type="button"
+                    :class="['bgm-pill', { on: voiceFilterGender === g.value }]"
+                    @click="voiceFilterGender = g.value"
+                  >
+                    {{ isZhUi ? g.labelZh : g.labelEn }} ({{ voiceCountByGender(g.value) }})
+                  </button>
+                </div>
+                <input
+                  v-model.trim="voiceSearch"
+                  class="input bgm-search-input"
+                  :placeholder="isZhUi ? '搜音色名 / 标签 / 使用过的剧名角色…' : 'Search voices or usage…'"
+                />
+              </div>
+
+              <div v-if="voiceLoading" class="config-empty">
+                <Loader2 :size="14" class="animate-spin" /> {{ t('common.loading') }}
+              </div>
+              <div v-else-if="!filteredVoiceLibrary.length" class="config-empty">
+                {{ isZhUi ? '当前筛选下暂无音色，可点击上方「同步免费常用音色」或上传本地参考音色。' : 'No matching voices.' }}
+              </div>
+              <div v-else class="bgm-track-list">
+                <div v-for="v in filteredVoiceLibrary" :key="v.id" class="config-row bgm-track-row">
+                  <button type="button" class="btn btn-icon btn-sm bgm-play-btn" @click="toggleSettingsVoicePlay(v)">
+                    <Pause v-if="voicePlayingId === v.id" :size="14" />
+                    <Play v-else :size="14" />
+                  </button>
+                  <div class="config-main">
+                    <div class="config-line">
+                      <span class="config-name">{{ v.title }}</span>
+                      <span class="tag">{{ voiceSourceLabel(v.source) }}</span>
+                      <span class="tag mono">{{ v.language === 'en' ? 'EN' : v.language === 'zh' ? 'ZH' : 'MULTI' }} · {{ Number(v.durationSec || 3.5).toFixed(1) }}s</span>
+                    </div>
+                    <div v-if="v.tags" class="bgm-tag-chips">
+                      <span v-for="tg in splitBgmTags(v.tags).slice(0, 8)" :key="tg" class="bgm-tag-chip">{{ tg }}</span>
+                    </div>
+                    <div class="voice-usage-line">
+                      <span class="voice-usage-label">{{ isZhUi ? '已绑定角色：' : 'Used by:' }}</span>
+                      <template v-if="v.used_by?.length">
+                        <span
+                          v-for="u in v.used_by"
+                          :key="`${u.drama_id}-${u.character_id}`"
+                          class="voice-usage-badge"
+                        >
+                          《{{ u.drama_title }}》{{ u.character_name }}
+                          <button
+                            type="button"
+                            class="voice-unbind-x"
+                            :title="isZhUi ? '解除此角色绑定' : 'Unbind'"
+                            @click="handleUnbindVoiceFromChar(v, u)"
+                          >×</button>
+                        </span>
+                      </template>
+                      <span v-else class="voice-usage-empty">{{ isZhUi ? '暂未绑定（可点右侧绑定到任意剧角色）' : 'Not bound yet' }}</span>
+                    </div>
+                  </div>
+                  <div class="bgm-row-actions">
+                    <button type="button" class="btn btn-sm" @click="openVoiceBindModal(v)">
+                      <Plus :size="12" /> {{ isZhUi ? '绑定角色' : 'Bind' }}
+                    </button>
+                    <button type="button" class="btn btn-icon btn-sm btn-ghost" @click="handleDeleteVoiceTrack(v)">
+                      <Trash2 :size="13" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <audio ref="settingsVoiceAudioEl" style="display:none" @ended="voicePlayingId = null" />
+            </section>
+          </template>
+
+          <!-- Sub-tab 3: 音效库（智能打标 + 剪辑台自动引用） -->
+          <template v-else>
+            <section class="card svc-group">
+              <div class="svc-group-head">
+                <div class="svc-group-heading">
+                  <span class="svc-group-title">{{ isZhUi ? '短剧常用音效库（智能打标 · 自动引用）' : 'Short Drama SFX Library' }}</span>
+                  <div class="svc-group-sub">
+                    {{ isZhUi
+                      ? `共收录 ${sfxLibrary.length} 条可用音效 · 上传自动智能识别分类与标签；AI 精剪与在线剪辑台均自动匹配引用`
+                      : `${sfxLibrary.length} SFX tracks · Smart auto-tagging & automatic timeline matching` }}
+                  </div>
+                </div>
+                <div class="bgm-head-actions">
+                  <button class="btn btn-sm" :disabled="sfxSyncing" @click="handleSyncCuratedSfx">
+                    <Loader2 v-if="sfxSyncing" :size="12" class="animate-spin" />
+                    <Sparkles v-else :size="12" />
+                    {{ isZhUi ? '同步免费常用音效 (36)' : 'Sync Free SFX' }}
+                  </button>
+                  <button class="btn btn-primary btn-sm" :disabled="sfxUploading" @click="settingsSfxUploadInput?.click()">
+                    <Loader2 v-if="sfxUploading" :size="12" class="animate-spin" />
+                    <Upload v-else :size="12" />
+                    {{ isZhUi ? '上传本地音效' : 'Upload SFX' }}
+                  </button>
+                  <input
+                    ref="settingsSfxUploadInput"
+                    type="file"
+                    multiple
+                    accept=".mp3,.wav,.m4a,.aac"
+                    style="display:none"
+                    @change="handleSettingsUploadSfx"
+                  />
+                </div>
+              </div>
+              <div class="bgm-upload-meta-row">
+                <select v-model="sfxUploadCategory" class="input bgm-select">
+                  <option value="auto">{{ isZhUi ? '分类：智能自动识别' : 'Category: Auto-detect' }}</option>
+                  <option v-for="c in SFX_CATEGORY_OPTIONS" :key="c.value" :value="c.value">
+                    {{ isZhUi ? c.labelZh : c.labelEn }}
+                  </option>
+                </select>
+                <input
+                  v-model.trim="sfxUploadTags"
+                  class="input bgm-tags-input"
+                  :placeholder="isZhUi ? '可选：附加触发标签（系统也会按文件名自动补全双语场景标签）' : 'Optional tags (auto-tagged from filename)'"
+                />
+              </div>
+            </section>
+
+            <section class="card svc-group">
+              <div class="bgm-filter-bar">
+                <div class="bgm-mood-pills">
+                  <button type="button" :class="['bgm-pill', { on: sfxFilterCategory === 'all' }]" @click="sfxFilterCategory = 'all'">
+                    {{ isZhUi ? '全部' : 'All' }} ({{ sfxLibrary.length }})
+                  </button>
+                  <button
+                    v-for="c in SFX_CATEGORY_OPTIONS"
+                    :key="c.value"
+                    type="button"
+                    :class="['bgm-pill', { on: sfxFilterCategory === c.value }]"
+                    @click="sfxFilterCategory = c.value"
+                  >
+                    {{ isZhUi ? c.labelZh : c.labelEn }} ({{ sfxCountByCategory(c.value) }})
+                  </button>
+                </div>
+                <input
+                  v-model.trim="sfxSearch"
+                  class="input bgm-search-input"
+                  :placeholder="isZhUi ? '搜音效名 / 触发词，如 巴掌、摔门、震动…' : 'Search SFX or tags…'"
+                />
+              </div>
+
+              <div v-if="sfxLoading" class="config-empty">
+                <Loader2 :size="14" class="animate-spin" /> {{ t('common.loading') }}
+              </div>
+              <div v-else-if="!filteredSfxLibrary.length" class="config-empty">
+                {{ isZhUi ? '当前筛选下暂无音效，可点击上方「同步免费常用音效」或上传本地音效。' : 'No matching SFX.' }}
+              </div>
+              <div v-else class="bgm-track-list">
+                <div v-for="s in filteredSfxLibrary" :key="s.id" class="config-row bgm-track-row">
+                  <button type="button" class="btn btn-icon btn-sm bgm-play-btn" @click="toggleSettingsSfxPlay(s)">
+                    <Pause v-if="sfxPlayingId === s.id" :size="14" />
+                    <Play v-else :size="14" />
+                  </button>
+                  <div class="config-main">
+                    <div class="config-line">
+                      <span class="config-name">{{ s.title }}</span>
+                      <span class="tag">{{ s.source === 'curated' ? (isZhUi ? '免费精选' : 'Curated') : (isZhUi ? '本地上传' : 'Uploaded') }}</span>
+                      <span class="tag mono">{{ Number(s.durationSec || 1.5).toFixed(1) }}s</span>
+                    </div>
+                    <div v-if="s.tags" class="bgm-tag-chips">
+                      <span v-for="tg in splitBgmTags(s.tags).slice(0, 10)" :key="tg" class="bgm-tag-chip">{{ tg }}</span>
+                    </div>
+                  </div>
+                  <div class="bgm-row-actions">
+                    <select
+                      class="input bgm-inline-mood"
+                      :value="s.category"
+                      @change="handleUpdateSfxCategory(s, $event.target.value)"
+                    >
+                      <option v-for="c in SFX_CATEGORY_OPTIONS" :key="c.value" :value="c.value">
+                        {{ isZhUi ? c.labelZh : c.labelEn }}
+                      </option>
+                    </select>
+                    <button type="button" class="btn btn-icon btn-sm btn-ghost" @click="handleDeleteSfxTrack(s)">
+                      <Trash2 :size="13" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <audio ref="settingsSfxAudioEl" style="display:none" @ended="sfxPlayingId = null" />
+            </section>
+          </template>
+
+          <!-- 跨剧绑定音色到角色弹窗 -->
+          <div v-if="voiceBindTarget" class="dialog-mask" @click.self="voiceBindTarget = null">
+            <div class="dialog voice-bind-dialog" @click.stop>
+              <div class="dialog-head">
+                <div>
+                  <h3 class="dialog-title">{{ isZhUi ? `绑定音色「${voiceBindTarget.title}」到角色` : `Bind Voice to Character` }}</h3>
+                  <p class="dialog-sub">{{ isZhUi ? '可重复绑定到不同剧目的不同角色，实现一个音色多处复用。' : 'Bind this voice to any character across dramas.' }}</p>
+                </div>
+                <button type="button" class="btn btn-icon btn-sm btn-ghost" @click="voiceBindTarget = null"><X :size="14" /></button>
+              </div>
+              <div class="dialog-body voice-bind-body">
+                <div class="field">
+                  <label class="field-label">{{ isZhUi ? '选择剧目' : 'Select Drama' }}</label>
+                  <select v-model="bindDramaId" class="input" @change="bindCharId = ''">
+                    <option value="">{{ isZhUi ? '请选择剧目…' : 'Choose drama…' }}</option>
+                    <option v-for="d in bindDramas" :key="d.id" :value="d.id">{{ d.title }} ({{ (d.characters || []).length }} 角色)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label">{{ isZhUi ? '选择角色' : 'Select Character' }}</label>
+                  <select v-model="bindCharId" class="input" :disabled="!bindDramaId">
+                    <option value="">{{ isZhUi ? '请选择角色…' : 'Choose character…' }}</option>
+                    <option v-for="c in bindDramaCharacters" :key="c.id" :value="c.id">
+                      {{ c.name }}{{ c.role ? ` (${c.role})` : '' }}{{ c.voice_audio_url ? (isZhUi ? ' · 已有音色将替换' : ' · has voice') : '' }}
+                    </option>
+                  </select>
+                </div>
+              </div>
+              <div class="dialog-foot">
+                <button type="button" class="btn btn-sm" @click="voiceBindTarget = null">{{ t('common.cancel') }}</button>
+                <button type="button" class="btn btn-primary btn-sm" :disabled="!bindCharId || bindingVoice" @click="confirmBindVoiceToChar">
+                  <Loader2 v-if="bindingVoice" :size="12" class="animate-spin" />
+                  {{ isZhUi ? '确认绑定' : 'Bind' }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- ===== 存储位置 ===== -->
         <div v-else-if="tab === 'storage'" class="settings-scroll">
           <div class="settings-head">
@@ -941,14 +1369,14 @@
 </template>
 
 <script setup>
-import { Plus, Pencil, Trash2, FileText, ChevronDown, Check, Loader2, Bot, Cpu, Sparkles, Palette, ExternalLink, Star, HardDrive, Database, RefreshCw, Download, Upload, Languages, SunMoon, X } from 'lucide-vue-next'
+import { Plus, Pencil, Trash2, FileText, ChevronDown, Check, Loader2, Bot, Cpu, Sparkles, Palette, ExternalLink, Star, HardDrive, Database, RefreshCw, Download, Upload, Languages, SunMoon, X, Music, Play, Pause, AudioLines, Zap } from 'lucide-vue-next'
 import BaseSelect from '~/components/BaseSelect.vue'
 import StorageGcCard from '~/components/StorageGcCard.vue'
 import MediaRelayCard from '~/components/MediaRelayCard.vue'
 import { toast } from 'vue-sonner'
 import { toastError } from '~/composables/useToast'
 import { useI18n } from 'vue-i18n'
-import { aiConfigAPI, promptAPI, skillsAPI, storageAPI, stylePresetAPI, settingsAPI, serverUpdateAPI } from '~/composables/useApi'
+import { aiConfigAPI, dramaAPI, promptAPI, skillsAPI, storageAPI, stylePresetAPI, settingsAPI, serverUpdateAPI, timelineAPI, voiceLibraryAPI } from '~/composables/useApi'
 import { useDesktopBridge } from '~/composables/useDesktopBridge'
 import { useAppUpdater } from '~/composables/useAppUpdater'
 import { useMigrateState } from '~/composables/useMigrateState'
@@ -967,6 +1395,7 @@ const baseTabs = computed(() => [
   { id: 'ai', label: t('settings.tabs.ai'), icon: Cpu },
   { id: 'general', label: t('settings.tabs.general'), icon: Languages },
   { id: 'styles', label: t('settings.tabs.styles'), icon: Palette },
+  { id: 'bgm', label: t('settings.tabs.bgm'), icon: Music },
   { id: 'agents', label: t('settings.tabs.agents'), icon: Bot },
   { id: 'storage', label: t('settings.tabs.storage'), icon: HardDrive },
   { id: 'about', label: t('settings.tabs.about'), icon: RefreshCw },
@@ -1540,6 +1969,7 @@ const agentForm = reactive({ system_prompt: '' })
 
 const agentDefs = computed(() => [
   { type: 'library', label: isZhUi.value ? '全局扩展技能库' : 'Shared Skill Library', icon: '🧩' },
+  { type: 'studio_director', label: isZhUi.value ? '全局导演助手' : t('settings.agents.studioDirector'), icon: '🤖' },
   { type: 'script_rewriter', label: t('settings.agents.scriptRewriter'), icon: '📝' },
   { type: 'extractor', label: t('settings.agents.extractor'), icon: '🔍' },
   { type: 'storyboard_breaker', label: t('settings.agents.storyboardBreaker'), icon: '🎬' },
@@ -1999,6 +2429,26 @@ async function saveStyle() {
   } catch (e) { toastError(e) }
 }
 
+import { registerAssistantPageState, bumpAssistantContext } from '~/composables/useAssistantContext'
+
+const SETTINGS_TAB_LABELS = {
+  ai: 'AI 服务配置',
+  agents: 'Agent 配置与技能库',
+  styles: '风格预设',
+  storage: '存储与配乐',
+  general: '常规设置',
+}
+
+registerAssistantPageState({
+  id: 'settings',
+  getState: () => ({
+    pageType: 'settings',
+    subTab: SETTINGS_TAB_LABELS[tab.value] || tab.value,
+  }),
+  refresh: () => { loadCfgs(); loadAgents(); loadAllSkills() },
+})
+watch(tab, () => bumpAssistantContext())
+
 onMounted(() => { loadCfgs(); loadAgents(); loadAllSkills(); loadAgentPrompt(selectedAgent.value); loadStylePresets() })
 
 // ===== 应用内引导（设置页）：快捷配置 + 手动模板两步 =====
@@ -2123,12 +2573,475 @@ async function applyUpdate() {
 
 watch(tab, (t) => {
   if (t === 'about') refreshUpdateState()
+  if (t === 'bgm') {
+    loadBgmLibrary()
+    loadVoiceLibrary()
+    loadSfxLibrary()
+  } else {
+    if (settingsBgmAudioEl.value) { settingsBgmAudioEl.value.pause(); bgmPlayingId.value = null }
+    if (settingsVoiceAudioEl.value) { settingsVoiceAudioEl.value.pause(); voicePlayingId.value = null }
+    if (settingsSfxAudioEl.value) { settingsSfxAudioEl.value.pause(); sfxPlayingId.value = null }
+  }
   // 进入 Agent 页总是按当前内容语言重载（幂等）：兜住「先切语言、后进 Agent」的时序
   if (t === 'agents') {
     loadAgentPrompt(selectedAgent.value)
     loadAllSkills()
   }
 })
+
+const audioSubTab = ref('bgm')
+function switchAudioSubTab(next) {
+  audioSubTab.value = next
+  if (settingsBgmAudioEl.value) { settingsBgmAudioEl.value.pause(); bgmPlayingId.value = null }
+  if (settingsVoiceAudioEl.value) { settingsVoiceAudioEl.value.pause(); voicePlayingId.value = null }
+  if (settingsSfxAudioEl.value) { settingsSfxAudioEl.value.pause(); sfxPlayingId.value = null }
+  if (next === 'voice' && !voiceLibrary.value.length) loadVoiceLibrary()
+  if (next === 'sfx' && !sfxLibrary.value.length) loadSfxLibrary()
+}
+
+// ===== 配乐曲库管理 =====
+const BGM_MOOD_OPTIONS = [
+  { value: 'warm_healing', labelZh: '温情治愈 / 甜宠', labelEn: 'Warm / Romance' },
+  { value: 'conflict_tension', labelZh: '冲突压迫 / 对峙', labelEn: 'Conflict / Tension' },
+  { value: 'dark_suspense', labelZh: '悬疑反转 / 暗夜', labelEn: 'Dark / Suspense' },
+  { value: 'sad_destiny', labelZh: '虐心哭戏 / 宿命', labelEn: 'Sad / Destiny' },
+  { value: 'quirky_irony', labelZh: '荒诞反讽 / 搞笑', labelEn: 'Quirky / Comedy' },
+  { value: 'climax_epic', labelZh: '高燃打脸 / 决战', labelEn: 'Climax / Epic' },
+]
+
+const bgmLibrary = ref([])
+const bgmLoading = ref(false)
+const bgmSyncing = ref(false)
+const bgmUploading = ref(false)
+const bgmFilterMood = ref('all')
+const bgmSearch = ref('')
+const bgmUploadMood = ref('auto')
+const bgmUploadTags = ref('')
+const bgmPlayingId = ref(null)
+const settingsBgmUploadInput = ref(null)
+const settingsBgmAudioEl = ref(null)
+
+const filteredBgmLibrary = computed(() => {
+  const kw = bgmSearch.value.trim().toLowerCase()
+  return bgmLibrary.value.filter((tr) => {
+    if (bgmFilterMood.value !== 'all' && tr.mood !== bgmFilterMood.value) return false
+    if (!kw) return true
+    const hay = `${tr.title || ''} ${tr.tags || ''} ${tr.mood || ''} ${tr.prompt || ''}`.toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+function bgmCountByMood(mood) {
+  return bgmLibrary.value.filter(t => t.mood === mood).length
+}
+
+function splitBgmTags(tags) {
+  return String(tags || '').split(/[,，、;；]+/).map(s => s.trim()).filter(Boolean)
+}
+
+function bgmSourceLabel(source) {
+  if (source === 'curated') return isZhUi.value ? '短剧热曲精选' : 'Curated'
+  if (source === 'upload') return isZhUi.value ? '本地导入' : 'Uploaded'
+  if (source === 'ai_generated') return isZhUi.value ? 'AI 生成' : 'AI Gen'
+  return source || 'BGM'
+}
+
+function bgmMediaUrl(url) {
+  if (!url) return ''
+  if (/^https?:\/\//.test(url)) return url
+  return url.startsWith('/') ? url : `/${url}`
+}
+
+async function loadBgmLibrary() {
+  bgmLoading.value = true
+  try {
+    bgmLibrary.value = await timelineAPI.listBgm()
+  } catch (e) {
+    toastError(e)
+  } finally {
+    bgmLoading.value = false
+  }
+}
+
+function toggleSettingsBgmPlay(track) {
+  const el = settingsBgmAudioEl.value
+  if (!el) return
+  if (bgmPlayingId.value === track.id) {
+    el.pause()
+    bgmPlayingId.value = null
+    return
+  }
+  el.src = bgmMediaUrl(track.audioUrl || track.audio_url)
+  void el.play().catch(() => {})
+  bgmPlayingId.value = track.id
+}
+
+async function handleSyncCuratedBgm() {
+  bgmSyncing.value = true
+  try {
+    const res = await timelineAPI.syncCuratedBgm(true)
+    bgmLibrary.value = res?.tracks || await timelineAPI.listBgm()
+    toast.success(
+      isZhUi.value
+        ? `同步完成：新增 ${res?.added_count || 0} 首，跳过已有 ${res?.skipped_count || 0} 首，当前共 ${bgmLibrary.value.length} 首`
+        : `Synced: +${res?.added_count || 0}, total ${bgmLibrary.value.length}`,
+    )
+  } catch (e) {
+    toastError(e)
+  } finally {
+    bgmSyncing.value = false
+  }
+}
+
+async function handleSettingsUploadBgm(ev) {
+  const input = ev.target
+  const files = Array.from(input?.files || [])
+  if (input) input.value = ''
+  if (!files.length) return
+  bgmUploading.value = true
+  let okCount = 0
+  try {
+    for (const file of files) {
+      try {
+        const created = await timelineAPI.uploadBgm(file, {
+          mood: bgmUploadMood.value,
+          tags: bgmUploadTags.value || undefined,
+        })
+        bgmLibrary.value = [created, ...bgmLibrary.value]
+        okCount++
+      } catch (e) {
+        toastError(e)
+      }
+    }
+    if (okCount > 0) {
+      toast.success(isZhUi.value ? `已导入 ${okCount} 首配乐到工作台曲库` : `Uploaded ${okCount} track(s)`)
+    }
+  } finally {
+    bgmUploading.value = false
+  }
+}
+
+async function handleUpdateBgmMood(track, mood) {
+  try {
+    const updated = await timelineAPI.updateBgm(track.id, { mood })
+    bgmLibrary.value = bgmLibrary.value.map(item => (item.id === track.id ? updated : item))
+    toast.success(isZhUi.value ? `已更新「${track.title}」情绪分类` : 'Updated BGM mood')
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+async function handleDeleteBgmTrack(track) {
+  try {
+    if (bgmPlayingId.value === track.id) {
+      settingsBgmAudioEl.value?.pause()
+      bgmPlayingId.value = null
+    }
+    await timelineAPI.deleteBgm(track.id)
+    bgmLibrary.value = bgmLibrary.value.filter(item => item.id !== track.id)
+    toast.success(isZhUi.value ? `已删除配乐「${track.title}」` : `Deleted ${track.title}`)
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+// ===== 音色库管理（跨剧复用 + 使用记录） =====
+const VOICE_GENDER_OPTIONS = [
+  { value: 'male', labelZh: '男声', labelEn: 'Male' },
+  { value: 'female', labelZh: '女声', labelEn: 'Female' },
+  { value: 'child', labelZh: '少年 / 童声', labelEn: 'Youth / Child' },
+  { value: 'elder', labelZh: '长辈 / 成熟', labelEn: 'Elder' },
+  { value: 'neutral', labelZh: '中性 / 旁白', labelEn: 'Neutral' },
+]
+
+const voiceLibrary = ref([])
+const voiceLoading = ref(false)
+const voiceSyncing = ref(false)
+const voiceUploading = ref(false)
+const voiceFilterGender = ref('all')
+const voiceSearch = ref('')
+const voiceUploadGender = ref('auto')
+const voiceUploadTags = ref('')
+const voicePlayingId = ref(null)
+const settingsVoiceUploadInput = ref(null)
+const settingsVoiceAudioEl = ref(null)
+
+const voiceBindTarget = ref(null)
+const bindDramas = ref([])
+const bindDramaId = ref('')
+const bindCharId = ref('')
+const bindingVoice = ref(false)
+
+const bindDramaCharacters = computed(() => {
+  const d = bindDramas.value.find(item => String(item.id) === String(bindDramaId.value))
+  return (d?.characters || []).filter(c => !c.deleted_at)
+})
+
+const filteredVoiceLibrary = computed(() => {
+  const kw = voiceSearch.value.trim().toLowerCase()
+  return voiceLibrary.value.filter((v) => {
+    if (voiceFilterGender.value !== 'all' && v.gender !== voiceFilterGender.value) return false
+    if (!kw) return true
+    const usedText = (v.used_by || []).map(u => `${u.drama_title} ${u.character_name}`).join(' ')
+    const hay = `${v.title || ''} ${v.tags || ''} ${v.sampleText || ''} ${usedText}`.toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+function voiceCountByGender(g) {
+  return voiceLibrary.value.filter(v => v.gender === g).length
+}
+
+function voiceSourceLabel(source) {
+  if (source === 'curated') return isZhUi.value ? '免费常用' : 'Curated'
+  if (source === 'ai_designed') return isZhUi.value ? 'AI 音色设计' : 'AI Designed'
+  return isZhUi.value ? '本地上传' : 'Uploaded'
+}
+
+async function loadVoiceLibrary() {
+  voiceLoading.value = true
+  try {
+    voiceLibrary.value = await voiceLibraryAPI.list()
+  } catch (e) {
+    toastError(e)
+  } finally {
+    voiceLoading.value = false
+  }
+}
+
+function toggleSettingsVoicePlay(v) {
+  const el = settingsVoiceAudioEl.value
+  if (!el) return
+  if (voicePlayingId.value === v.id) {
+    el.pause()
+    voicePlayingId.value = null
+    return
+  }
+  el.src = bgmMediaUrl(v.audioUrl || v.audio_url)
+  void el.play().catch(() => {})
+  voicePlayingId.value = v.id
+}
+
+async function handleSyncCuratedVoices() {
+  voiceSyncing.value = true
+  try {
+    const res = await voiceLibraryAPI.syncCurated(true)
+    voiceLibrary.value = res?.tracks || await voiceLibraryAPI.list()
+    toast.success(
+      isZhUi.value
+        ? `同步完成：新增 ${res?.added_count || 0} 款，回填已有角色音色 ${res?.backfilled_count || 0} 款，共 ${voiceLibrary.value.length} 款`
+        : `Synced ${voiceLibrary.value.length} voices`,
+    )
+  } catch (e) {
+    toastError(e)
+  } finally {
+    voiceSyncing.value = false
+  }
+}
+
+async function handleSettingsUploadVoice(ev) {
+  const input = ev.target
+  const files = Array.from(input?.files || [])
+  if (input) input.value = ''
+  if (!files.length) return
+  voiceUploading.value = true
+  let okCount = 0
+  try {
+    for (const file of files) {
+      try {
+        const created = await voiceLibraryAPI.upload(file, {
+          gender: voiceUploadGender.value,
+          tags: voiceUploadTags.value || undefined,
+        })
+        voiceLibrary.value = [created, ...voiceLibrary.value]
+        okCount++
+      } catch (e) {
+        toastError(e)
+      }
+    }
+    if (okCount > 0) toast.success(isZhUi.value ? `已上传 ${okCount} 款音色到音色库` : `Uploaded ${okCount} voice(s)`)
+  } finally {
+    voiceUploading.value = false
+  }
+}
+
+async function openVoiceBindModal(v) {
+  voiceBindTarget.value = v
+  bindDramaId.value = ''
+  bindCharId.value = ''
+  try {
+    const res = await dramaAPI.list()
+    bindDramas.value = res?.items || []
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+async function confirmBindVoiceToChar() {
+  if (!voiceBindTarget.value || !bindCharId.value) return
+  bindingVoice.value = true
+  try {
+    await voiceLibraryAPI.bindCharacter(voiceBindTarget.value.id, Number(bindCharId.value))
+    await loadVoiceLibrary()
+    toast.success(isZhUi.value ? `已将音色「${voiceBindTarget.value.title}」绑定到该角色` : 'Voice bound to character')
+    voiceBindTarget.value = null
+  } catch (e) {
+    toastError(e)
+  } finally {
+    bindingVoice.value = false
+  }
+}
+
+async function handleUnbindVoiceFromChar(v, u) {
+  try {
+    await voiceLibraryAPI.unbindCharacter(v.id, u.character_id)
+    await loadVoiceLibrary()
+    toast.success(isZhUi.value ? `已解除《${u.drama_title}》${u.character_name} 的音色绑定` : 'Unbound voice')
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+async function handleDeleteVoiceTrack(v) {
+  try {
+    if (voicePlayingId.value === v.id) {
+      settingsVoiceAudioEl.value?.pause()
+      voicePlayingId.value = null
+    }
+    await voiceLibraryAPI.del(v.id)
+    voiceLibrary.value = voiceLibrary.value.filter(item => item.id !== v.id)
+    toast.success(isZhUi.value ? `已删除音色「${v.title}」` : `Deleted ${v.title}`)
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+// ===== 音效库管理（智能打标 + 自动引用） =====
+const SFX_CATEGORY_OPTIONS = [
+  { value: 'action_impact', labelZh: '动作打击', labelEn: 'Action & Impact' },
+  { value: 'foley_life', labelZh: '门窗脚步', labelEn: 'Foley & Life' },
+  { value: 'digital_office', labelZh: '数码职场', labelEn: 'Digital & Office' },
+  { value: 'weather_env', labelZh: '天气环境', labelEn: 'Weather & Env' },
+  { value: 'human_crowd', labelZh: '人群生理', labelEn: 'Human & Crowd' },
+  { value: 'cinematic_transition', labelZh: '悬疑转场', labelEn: 'Cinematic & Trans' },
+]
+
+const sfxLibrary = ref([])
+const sfxLoading = ref(false)
+const sfxSyncing = ref(false)
+const sfxUploading = ref(false)
+const sfxFilterCategory = ref('all')
+const sfxSearch = ref('')
+const sfxUploadCategory = ref('auto')
+const sfxUploadTags = ref('')
+const sfxPlayingId = ref(null)
+const settingsSfxUploadInput = ref(null)
+const settingsSfxAudioEl = ref(null)
+
+const filteredSfxLibrary = computed(() => {
+  const kw = sfxSearch.value.trim().toLowerCase()
+  return sfxLibrary.value.filter((s) => {
+    if (sfxFilterCategory.value !== 'all' && s.category !== sfxFilterCategory.value) return false
+    if (!kw) return true
+    const hay = `${s.title || ''} ${s.tags || ''} ${s.category || ''}`.toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+function sfxCountByCategory(cat) {
+  return sfxLibrary.value.filter(s => s.category === cat).length
+}
+
+async function loadSfxLibrary() {
+  sfxLoading.value = true
+  try {
+    sfxLibrary.value = await timelineAPI.listSfx()
+  } catch (e) {
+    toastError(e)
+  } finally {
+    sfxLoading.value = false
+  }
+}
+
+function toggleSettingsSfxPlay(s) {
+  const el = settingsSfxAudioEl.value
+  if (!el) return
+  if (sfxPlayingId.value === s.id) {
+    el.pause()
+    sfxPlayingId.value = null
+    return
+  }
+  el.src = bgmMediaUrl(s.audioUrl || s.audio_url)
+  void el.play().catch(() => {})
+  sfxPlayingId.value = s.id
+}
+
+async function handleSyncCuratedSfx() {
+  sfxSyncing.value = true
+  try {
+    const res = await timelineAPI.syncCuratedSfx(true)
+    sfxLibrary.value = res?.tracks || await timelineAPI.listSfx()
+    toast.success(
+      isZhUi.value
+        ? `同步完成：新增 ${res?.added_count || 0} 条，跳过已有 ${res?.skipped_count || 0} 条，共 ${sfxLibrary.value.length} 条音效`
+        : `Synced ${sfxLibrary.value.length} SFX tracks`,
+    )
+  } catch (e) {
+    toastError(e)
+  } finally {
+    sfxSyncing.value = false
+  }
+}
+
+async function handleSettingsUploadSfx(ev) {
+  const input = ev.target
+  const files = Array.from(input?.files || [])
+  if (input) input.value = ''
+  if (!files.length) return
+  sfxUploading.value = true
+  let okCount = 0
+  try {
+    for (const file of files) {
+      try {
+        const created = await timelineAPI.uploadSfx(file, {
+          category: sfxUploadCategory.value,
+          tags: sfxUploadTags.value || undefined,
+        })
+        sfxLibrary.value = [created, ...sfxLibrary.value]
+        okCount++
+      } catch (e) {
+        toastError(e)
+      }
+    }
+    if (okCount > 0) toast.success(isZhUi.value ? `已上传 ${okCount} 条音效并自动打标` : `Uploaded ${okCount} SFX`)
+  } finally {
+    sfxUploading.value = false
+  }
+}
+
+async function handleUpdateSfxCategory(s, category) {
+  try {
+    const updated = await timelineAPI.updateSfx(s.id, { category })
+    sfxLibrary.value = sfxLibrary.value.map(item => (item.id === s.id ? updated : item))
+    toast.success(isZhUi.value ? `已更新「${s.title}」分类` : 'Updated SFX category')
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+async function handleDeleteSfxTrack(s) {
+  try {
+    if (sfxPlayingId.value === s.id) {
+      settingsSfxAudioEl.value?.pause()
+      sfxPlayingId.value = null
+    }
+    await timelineAPI.deleteSfx(s.id)
+    sfxLibrary.value = sfxLibrary.value.filter(item => item.id !== s.id)
+    toast.success(isZhUi.value ? `已删除音效「${s.title}」` : `Deleted ${s.title}`)
+  } catch (e) {
+    toastError(e)
+  }
+}
 
 onBeforeUnmount(stopUsagePoll)
 </script>
@@ -3034,6 +3947,35 @@ onBeforeUnmount(stopUsagePoll)
 .test-result-preview { font-size: 11.5px; color: var(--text-2); word-break: break-all; }
 
 .storage-breakdown { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.bgm-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.bgm-upload-meta-row { display: flex; align-items: center; gap: 10px; padding: 10px 16px 14px; flex-wrap: wrap; }
+.bgm-select { width: 190px; }
+.bgm-tags-input { flex: 1; min-width: 220px; }
+.bgm-filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border-subtle); flex-wrap: wrap; }
+.bgm-mood-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.bgm-pill { border: 1px solid var(--border); background: var(--bg-1); color: var(--text-2); border-radius: 999px; padding: 4px 10px; font-size: 11.5px; cursor: pointer; transition: all 0.15s ease; }
+.bgm-pill:hover { color: var(--text-0); border-color: var(--accent); }
+.bgm-pill.on { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.bgm-search-input { width: 210px; }
+.bgm-track-list { display: flex; flex-direction: column; }
+.bgm-track-row { align-items: center; gap: 12px; }
+.bgm-play-btn { flex-shrink: 0; }
+.bgm-tag-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.bgm-tag-chip { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: var(--bg-2); color: var(--text-2); }
+.bgm-row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.bgm-inline-mood { width: 150px; font-size: 12px; }
+.audio-subtabs { display: inline-flex; gap: 6px; margin-top: 12px; padding: 4px; border-radius: 12px; background: var(--bg-2); border: 1px solid var(--border-subtle); }
+.audio-subtab { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 9px; border: none; background: transparent; color: var(--text-2); font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all 0.15s ease; }
+.audio-subtab:hover { color: var(--text-0); }
+.audio-subtab.on { background: var(--bg-0); color: var(--accent); box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+.voice-usage-line { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 5px; font-size: 11px; }
+.voice-usage-label { color: var(--text-3); }
+.voice-usage-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; background: var(--accent-bg); color: var(--accent); font-weight: 500; font-size: 11px; }
+.voice-unbind-x { border: none; background: none; color: inherit; cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1; opacity: 0.7; }
+.voice-unbind-x:hover { opacity: 1; color: var(--error); }
+.voice-usage-empty { color: var(--text-3); font-size: 11px; opacity: 0.8; }
+.voice-bind-dialog { width: min(460px, 92vw); }
+.voice-bind-body { display: flex; flex-direction: column; gap: 14px; padding: 14px 18px; }
 .migrate-warn { color: var(--error); }
 .update-bar {
   width: 220px;

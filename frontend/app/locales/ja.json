@@ -255,6 +255,7 @@
       "general": "一般",
       "ai": "AI サービス",
       "styles": "スタイルプリセット",
+      "bgm": "オーディオ庫",
       "storage": "保存場所",
       "about": "更新について",
       "agents": "Agent 設定"
@@ -383,6 +384,7 @@
       "reset": "デフォルトに戻す",
       "promptReset": "デフォルトプロンプトに戻しました（prompt ファイルを削除）",
       "saved": "{agent} の設定を保存しました",
+      "studioDirector": "グローバル監督アシスタント",
       "scriptRewriter": "脚本リライト",
       "extractor": "キャラクター・シーン抽出",
       "storyboardBreaker": "分镜分解",
