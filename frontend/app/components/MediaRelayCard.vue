@@ -164,13 +164,49 @@ onMounted(loadRelay)
 
 <style scoped>
 .media-relay-card {
-  margin-top: 14px;
+  margin-top: 18px;
+  overflow: hidden;
+  border-radius: 24px;
+}
+.svc-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.svc-group-heading {
+  flex: 1;
+  min-width: 0;
+}
+.svc-group-title {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-0);
+  line-height: 1.4;
+}
+.svc-group-sub {
+  font-size: 12px;
+  color: var(--text-2);
+  margin-top: 3px;
+  line-height: 1.5;
+}
+.config-switch {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.ml-auto {
+  margin-left: auto;
 }
 .relay-body {
-  padding: 14px 16px 16px;
+  padding: 16px 22px 20px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 .relay-presets {
   display: flex;

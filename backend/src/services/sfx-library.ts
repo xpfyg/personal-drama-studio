@@ -11,6 +11,7 @@ import { v4 as uuid } from 'uuid'
 import { desc, eq } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
+import { getBundledCuratedDurationSec, resolveBundledCuratedMediaFile } from './curated-media-bundle.js'
 import { now } from '../utils/response.js'
 import { ffmpeg, checkFfmpegSuite } from '../utils/ffmpeg.js'
 import { AUDIO_MAX_BYTES, AudioUploadError, saveAudioUpload } from '../utils/audio-upload.js'
@@ -448,6 +449,46 @@ export async function listSfxTracks() {
   return db.select().from(schema.sfxTracks).orderBy(desc(schema.sfxTracks.id))
 }
 
+/** 启动离线装载：将仓库/安装包内置的短剧音效复制到本地存储并幂等入库（零网络请求） */
+export async function ensureBundledSfxTracks(): Promise<{ seeded: number; copied: number }> {
+  const curatedDir = path.join(STORAGE_ROOT, 'sfx', 'curated')
+  await fsp.mkdir(curatedDir, { recursive: true })
+
+  const existingRows = await db.select().from(schema.sfxTracks)
+  const existingByUrl = new Map(existingRows.map(r => [r.audioUrl, r]))
+
+  let seeded = 0
+  let copied = 0
+  for (const item of CURATED_SHORT_DRAMA_SFX) {
+    const bundledPath = resolveBundledCuratedMediaFile('sfx', item.slug)
+    if (!bundledPath) continue
+
+    const relUrl = `static/sfx/curated/${item.slug}.mp3`
+    const absPath = path.join(DATA_ROOT, relUrl)
+    const fileOk = fs.existsSync(absPath) && fs.statSync(absPath).size > 1500
+    if (!fileOk) {
+      await fsp.copyFile(bundledPath, absPath)
+      copied++
+    }
+    if (!existingByUrl.has(relUrl)) {
+      const ts = now()
+      const durationSec = getBundledCuratedDurationSec('sfx', item.slug, 2)
+      await db.insert(schema.sfxTracks).values({
+        title: item.title,
+        category: item.category,
+        tags: item.tags,
+        durationSec,
+        audioUrl: relUrl,
+        source: 'curated',
+        createdAt: ts,
+        updatedAt: ts,
+      })
+      seeded++
+    }
+  }
+  return { seeded, copied }
+}
+
 export async function syncCuratedShortDramaSfx(options: { onlyMissing?: boolean; slugs?: string[] } = {}) {
   const onlyMissing = options.onlyMissing !== false
   const slugFilter = options.slugs?.length ? new Set(options.slugs) : null
@@ -492,6 +533,14 @@ export async function syncCuratedShortDramaSfx(options: { onlyMissing?: boolean;
       const rawTmp = path.join(curatedDir, `.raw-${item.slug}-${uuid()}${ext}`)
       const mp3Tmp = path.join(curatedDir, `.mp3-${item.slug}-${uuid()}.mp3`)
       try {
+        const bundledPath = resolveBundledCuratedMediaFile('sfx', item.slug)
+        if (bundledPath) {
+          await fsp.copyFile(bundledPath, absPath)
+          const durationSec = getBundledCuratedDurationSec('sfx', item.slug, 2)
+          downloaded.push({ item, relUrl, durationSec })
+          logTaskProgress('SFXLibrary', 'curated-bundled', { slug: item.slug, category: item.category, durationSec })
+          continue
+        }
         const buf = await fetchBufferWithRetry(item.url, 2)
         await fsp.writeFile(rawTmp, buf)
         const durationSec = await transcodeSfxToMp3(rawTmp, mp3Tmp, item.maxDurationSec)

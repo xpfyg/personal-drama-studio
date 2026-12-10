@@ -30,7 +30,7 @@ let backendBundle = BACKEND_BUNDLE
 let runtimeResourcesDir = ''
 
 /** workspace 模板版本：内置模板更新时递增，触发向用户目录同步内置提示词与核心 Agent 技能 */
-const TEMPLATE_VERSION = '16'
+const TEMPLATE_VERSION = '17'
 const STORAGE_CONFIG_FILE = 'storage-config.json'
 
 let mainWindow: BrowserWindow | null = null
@@ -246,6 +246,9 @@ function startBackend(): void {
     SQLITE_PATH: path.join(currentDataDir, 'huobao.sqlite3'),
     WORKSPACE_PATH: currentWorkspaceDir,
     FRONTEND_DIST: currentFrontendDist,
+    CURATED_MEDIA_DIR: app.isPackaged
+      ? path.join(resources, 'curated-media')
+      : path.join(REPO_ROOT, 'backend', 'assets', 'curated'),
   }
   if (app.isPackaged) {
     const exe = process.platform === 'win32' ? '.exe' : ''

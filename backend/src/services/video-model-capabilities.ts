@@ -28,6 +28,10 @@ export interface VideoModelCapability {
   maxDurationSec: number
   recommendedMaxSec: number
   maxReferenceImages: number
+  /** 是否支持 30-45s 长视频模型（可主动将同场景连续文戏合并为 14-22s 长镜） */
+  supportsLongTakeMerge: boolean
+  /** 长视频模型推荐的连贯长镜甜蜜区间（秒） */
+  longTakeSweetSpotSec?: [number, number]
 }
 
 export function resolveVideoModelCapabilityBySpec(
@@ -48,8 +52,10 @@ export function resolveVideoModelCapabilityBySpec(
       label,
       minDurationSec: 2,
       maxDurationSec: 45,
-      recommendedMaxSec: 20,
+      recommendedMaxSec: 22,
       maxReferenceImages: 50,
+      supportsLongTakeMerge: true,
+      longTakeSweetSpotSec: [14, 22],
     }
   }
   if (/(?:doubao-)?seedance-2-5/i.test(m)) {
@@ -61,8 +67,10 @@ export function resolveVideoModelCapabilityBySpec(
       label,
       minDurationSec: 4,
       maxDurationSec: 30,
-      recommendedMaxSec: 18,
+      recommendedMaxSec: 20,
       maxReferenceImages: 9,
+      supportsLongTakeMerge: true,
+      longTakeSweetSpotSec: [14, 20],
     }
   }
   if (/(?:doubao-)?seedance-2-0/i.test(m)) {
@@ -76,6 +84,7 @@ export function resolveVideoModelCapabilityBySpec(
       maxDurationSec: 15,
       recommendedMaxSec: 15,
       maxReferenceImages: 9,
+      supportsLongTakeMerge: false,
     }
   }
   if (p === 'minimax' || /^(?:minimax-h3|hailuo)/i.test(m)) {
@@ -89,6 +98,7 @@ export function resolveVideoModelCapabilityBySpec(
       maxDurationSec: 15,
       recommendedMaxSec: 15,
       maxReferenceImages: 9,
+      supportsLongTakeMerge: false,
     }
   }
   if (p === 'aliyun' || /^wan3/i.test(m)) {
@@ -100,8 +110,10 @@ export function resolveVideoModelCapabilityBySpec(
       label,
       minDurationSec: 2,
       maxDurationSec: 30,
-      recommendedMaxSec: 18,
+      recommendedMaxSec: 20,
       maxReferenceImages: 10,
+      supportsLongTakeMerge: true,
+      longTakeSweetSpotSec: [14, 20],
     }
   }
   return {
@@ -114,6 +126,7 @@ export function resolveVideoModelCapabilityBySpec(
     maxDurationSec: 15,
     recommendedMaxSec: 15,
     maxReferenceImages: 9,
+    supportsLongTakeMerge: false,
   }
 }
 

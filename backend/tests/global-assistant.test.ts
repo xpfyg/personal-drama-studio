@@ -22,6 +22,7 @@ const { validAgentTypes, agentRegistry } = await import('../src/agents/index.js'
 const { AGENT_SKILL_MAP, loadAgentSkills, loadVideoModelPromptSkill, setSkillEnabled } = await import('../src/agents/skills.js')
 const { buildAgentRequestContext, getInvokedSkillsFromRC } = await import('../src/agents/context.js')
 const { resolveVideoModelCapabilityBySpec } = await import('../src/services/video-model-capabilities.js')
+const { buildLanguageDirective } = await import('../src/agents/language.js')
 const { pdsDirectorTools } = await import('../src/agents/tools/pds-director-tools.js')
 const {
   auditAndRepairNextShotPrompt,
@@ -1510,4 +1511,17 @@ test('video model prompt skills auto-route per model family (happywan / wan3 / m
     setSkillEnabled('library/happywan-video-prompt', true)
   }
   assert.ok(loadVideoModelPromptSkill(happyCap, 'zh'))
+})
+
+test('buildLanguageDirective enforces Chinese directorial prompts + localized dialogue/cast/scene/in-frame text for overseas markets', () => {
+  assert.equal(buildLanguageDirective('zh'), '')
+  const enDir = buildLanguageDirective('en')
+  assert.match(enDir, /中文导演提示词 \+ 目标市场本土化呈现/)
+  assert.match(enDir, /全部用简体中文编写/)
+  assert.match(enDir, /English/)
+  assert.match(enDir, /严禁出现中文汉字/)
+
+  const jaDir = buildLanguageDirective('ja')
+  assert.match(jaDir, /日本語/)
+  assert.match(jaDir, /日本本土人物面孔/)
 })

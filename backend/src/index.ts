@@ -35,6 +35,9 @@ import { resumeInterruptedTasks } from './services/generation.js'
 import { resumeInterruptedVideoChains } from './services/video-chain.js'
 import { registerInternalAppFetch } from './services/pds-client.js'
 import { recoverStaleAssistantSessions } from './services/assistant-runner.js'
+import { ensureBundledBgmTracks } from './services/bgm-library.js'
+import { ensureBundledCharacterVoices } from './services/voice-library.js'
+import { ensureBundledSfxTracks } from './services/sfx-library.js'
 import { DATA_ROOT } from './utils/paths.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -114,5 +117,12 @@ console.log(`🚀 Tuotu Drama Studio server on http://localhost:${port}`)
 await resumeInterruptedTasks()
 await resumeInterruptedVideoChains()
 await recoverStaleAssistantSessions()
+await Promise.all([
+  ensureBundledBgmTracks(),
+  ensureBundledCharacterVoices(),
+  ensureBundledSfxTracks(),
+]).catch((err) => {
+  console.warn('⚠️ 内置离线音频装载失败（不影响服务启动）:', err?.message || err)
+})
 
 serve({ fetch: app.fetch, port })

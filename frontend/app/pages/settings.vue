@@ -414,7 +414,7 @@
           <section class="card svc-group">
             <div class="svc-group-head">
               <div class="svc-group-heading">
-                <span class="svc-group-title">{{ isZhUi ? '导入与同步配乐' : 'Import & Sync BGM' }}</span>
+                <span class="svc-group-title">{{ isZhUi ? '本地配乐库' : 'BGM Library' }}</span>
                 <div class="svc-group-sub">
                   {{ isZhUi
                     ? `当前工作台共收录 ${bgmLibrary.length} 首可用配乐 · 支持多选上传 .mp3 / .wav / .m4a / .aac（可将汽水音乐导出的音频直接批量拖入）`
@@ -422,11 +422,6 @@
                 </div>
               </div>
               <div class="bgm-head-actions">
-                <button class="btn btn-sm" :disabled="bgmSyncing" @click="handleSyncCuratedBgm">
-                  <Loader2 v-if="bgmSyncing" :size="12" class="animate-spin" />
-                  <Sparkles v-else :size="12" />
-                  {{ isZhUi ? '同步短剧热门精选曲库' : 'Sync Curated Pack' }}
-                </button>
                 <button class="btn btn-primary btn-sm" :disabled="bgmUploading" @click="settingsBgmUploadInput?.click()">
                   <Loader2 v-if="bgmUploading" :size="12" class="animate-spin" />
                   <Upload v-else :size="12" />
@@ -489,7 +484,7 @@
               <Loader2 :size="14" class="animate-spin" /> {{ t('common.loading') }}
             </div>
             <div v-else-if="!filteredBgmLibrary.length" class="config-empty">
-              {{ isZhUi ? '当前筛选下暂无配乐，可点击上方「同步短剧热门精选曲库」或上传本地音频。' : 'No matching BGM tracks.' }}
+              {{ isZhUi ? '当前筛选下暂无配乐，可切换筛选条件或上传本地音频。' : 'No matching BGM tracks.' }}
             </div>
             <div v-else class="bgm-track-list">
               <div v-for="track in filteredBgmLibrary" :key="track.id" class="config-row bgm-track-row">
@@ -550,11 +545,6 @@
                   </div>
                 </div>
                 <div class="bgm-head-actions">
-                  <button class="btn btn-sm" :disabled="voiceSyncing" @click="handleSyncCuratedVoices">
-                    <Loader2 v-if="voiceSyncing" :size="12" class="animate-spin" />
-                    <Sparkles v-else :size="12" />
-                    {{ isZhUi ? '同步免费常用音色' : 'Sync Free Voices' }}
-                  </button>
                   <button class="btn btn-primary btn-sm" :disabled="voiceUploading" @click="settingsVoiceUploadInput?.click()">
                     <Loader2 v-if="voiceUploading" :size="12" class="animate-spin" />
                     <Upload v-else :size="12" />
@@ -612,7 +602,7 @@
                 <Loader2 :size="14" class="animate-spin" /> {{ t('common.loading') }}
               </div>
               <div v-else-if="!filteredVoiceLibrary.length" class="config-empty">
-                {{ isZhUi ? '当前筛选下暂无音色，可点击上方「同步免费常用音色」或上传本地参考音色。' : 'No matching voices.' }}
+                {{ isZhUi ? '当前筛选下暂无音色，可切换筛选条件或上传本地参考音色。' : 'No matching voices.' }}
               </div>
               <div v-else class="bgm-track-list">
                 <div v-for="v in filteredVoiceLibrary" :key="v.id" class="config-row bgm-track-row">
@@ -676,11 +666,6 @@
                   </div>
                 </div>
                 <div class="bgm-head-actions">
-                  <button class="btn btn-sm" :disabled="sfxSyncing" @click="handleSyncCuratedSfx">
-                    <Loader2 v-if="sfxSyncing" :size="12" class="animate-spin" />
-                    <Sparkles v-else :size="12" />
-                    {{ isZhUi ? '同步免费常用音效 (36)' : 'Sync Free SFX' }}
-                  </button>
                   <button class="btn btn-primary btn-sm" :disabled="sfxUploading" @click="settingsSfxUploadInput?.click()">
                     <Loader2 v-if="sfxUploading" :size="12" class="animate-spin" />
                     <Upload v-else :size="12" />
@@ -738,7 +723,7 @@
                 <Loader2 :size="14" class="animate-spin" /> {{ t('common.loading') }}
               </div>
               <div v-else-if="!filteredSfxLibrary.length" class="config-empty">
-                {{ isZhUi ? '当前筛选下暂无音效，可点击上方「同步免费常用音效」或上传本地音效。' : 'No matching SFX.' }}
+                {{ isZhUi ? '当前筛选下暂无音效，可切换筛选条件或上传本地音效。' : 'No matching SFX.' }}
               </div>
               <div v-else class="bgm-track-list">
                 <div v-for="s in filteredSfxLibrary" :key="s.id" class="config-row bgm-track-row">
@@ -3121,7 +3106,7 @@ onBeforeUnmount(stopUsagePoll)
 .nav-item:focus-visible { outline: none; box-shadow: 0 0 0 2.5px var(--button-focus); }
 
 .settings-content { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
-.settings-scroll { height: 100%; overflow-y: auto; padding: 24px 32px 64px; animation: fadeUp 0.32s var(--ease-out); }
+.settings-scroll { height: 100%; overflow-y: auto; padding: 24px 32px 96px; animation: fadeUp 0.32s var(--ease-out); }
 .settings-scroll > .card + .card { margin-top: 18px; }
 .settings-scroll > * { width: 100%; }
 .settings-head { margin-bottom: 22px; }

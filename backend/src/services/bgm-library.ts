@@ -13,6 +13,7 @@ import { v4 as uuid } from 'uuid'
 import { desc, eq } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
+import { getBundledCuratedDurationSec, resolveBundledCuratedMediaFile } from './curated-media-bundle.js'
 import { now } from '../utils/response.js'
 import { ffmpeg, checkFfmpegSuite } from '../utils/ffmpeg.js'
 import { AUDIO_MAX_BYTES, AudioUploadError, saveAudioUpload } from '../utils/audio-upload.js'
@@ -980,7 +981,50 @@ async function fetchAudioBufferWithRetry(url: string, maxAttempts = 2): Promise<
   throw lastErr || new Error(`下载失败: ${url}`)
 }
 
-/** 同步 60 首抖音/汽水短剧同款高频公版纯音乐原曲到本地工作台曲库（4 并发下载 + ffprobe 校验 + 幂等入库） */
+/** 启动离线装载：将仓库/安装包内置的精选配乐复制到本地存储并幂等入库（零网络请求） */
+export async function ensureBundledBgmTracks(): Promise<{ seeded: number; copied: number }> {
+  await purgeLegacyBuiltinBgmTracks()
+  const curatedDir = path.join(STORAGE_ROOT, 'bgm', 'curated')
+  await fsp.mkdir(curatedDir, { recursive: true })
+
+  const existingRows = await db.select().from(schema.bgmTracks)
+  const existingByUrl = new Map(existingRows.map(r => [r.audioUrl, r]))
+
+  let seeded = 0
+  let copied = 0
+  for (const item of CURATED_SHORT_DRAMA_BGMS) {
+    const bundledPath = resolveBundledCuratedMediaFile('bgm', item.slug)
+    if (!bundledPath) continue
+
+    const relUrl = `static/bgm/curated/${item.slug}.mp3`
+    const absPath = path.join(DATA_ROOT, relUrl)
+    const fileOk = fs.existsSync(absPath) && fs.statSync(absPath).size > 10_000
+    if (!fileOk) {
+      await fsp.copyFile(bundledPath, absPath)
+      copied++
+    }
+    if (!existingByUrl.has(relUrl)) {
+      const ts = now()
+      const durationSec = getBundledCuratedDurationSec('bgm', item.slug, 90)
+      await db.insert(schema.bgmTracks).values({
+        title: item.title,
+        mood: item.mood,
+        tags: item.tags,
+        bpm: item.bpm,
+        durationSec,
+        audioUrl: relUrl,
+        source: 'curated',
+        prompt: item.attribution,
+        createdAt: ts,
+        updatedAt: ts,
+      })
+      seeded++
+    }
+  }
+  return { seeded, copied }
+}
+
+/** 同步 60 首抖音/汽水短剧同款高频公版纯音乐原曲到本地工作台曲库（优先离线内置包，缺失时再 4 并发下载） */
 export async function syncCuratedShortDramaBgms(options: {
   onlyMissing?: boolean
   slugs?: string[]
@@ -1027,6 +1071,14 @@ export async function syncCuratedShortDramaBgms(options: {
       const absPath = path.join(DATA_ROOT, relUrl)
       const tmpPath = path.join(curatedDir, `.tmp-${item.slug}-${uuid()}.mp3`)
       try {
+        const bundledPath = resolveBundledCuratedMediaFile('bgm', item.slug)
+        if (bundledPath) {
+          await fsp.copyFile(bundledPath, absPath)
+          const durationSec = getBundledCuratedDurationSec('bgm', item.slug, 90)
+          downloaded.push({ item, relUrl, durationSec })
+          logTaskProgress('BGMLibrary', 'curated-bundled', { slug: item.slug, mood: item.mood, durationSec })
+          continue
+        }
         const buf = await fetchAudioBufferWithRetry(item.url, 2)
         await fsp.writeFile(tmpPath, buf)
         const durationSec = await probeValidAudioDurationSec(tmpPath)

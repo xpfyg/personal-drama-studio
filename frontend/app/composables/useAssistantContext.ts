@@ -179,7 +179,7 @@ export function useAssistantContext() {
       return [
         { label: '🩺 全面体检 5 类服务', prompt: '请运行 PDS 服务体检，帮我检查当前配置是否全部连通可用。' },
         { label: '🔎 探测最新可用视频模型', prompt: '请实时探测当前网关可用的视频模型（verify + only_available），并推荐最稳的默认模型。' },
-        { label: '🎵 同步 60 首精选 BGM', prompt: '请帮我同步 60 首短剧精选纯音乐到配乐库。' },
+        { label: '🎵 查看内置精选配乐库', prompt: '请帮我查看当前配乐库里不同情绪的内置精选音乐。' },
       ]
     }
     if (ctx.pageType === 'drama_detail') {

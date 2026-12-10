@@ -56,7 +56,7 @@
 
           <div class="vp-list">
             <div v-if="loadingVoices" class="vp-empty"><Loader2 :size="14" class="animate-spin" /> {{ isZh ? '加载音色库中…' : 'Loading…' }}</div>
-            <div v-else-if="!filteredVoices.length" class="vp-empty">{{ isZh ? '暂无匹配音色，可先在「设置 → 配乐与音色 → 音色库」同步免费音色或直接上传。' : 'No voices found.' }}</div>
+            <div v-else-if="!filteredVoices.length" class="vp-empty">{{ isZh ? '暂无匹配音色，可调整筛选或在「设置 → 配乐与音色 → 音色库」上传本地参考音色。' : 'No voices found.' }}</div>
             <div v-for="v in filteredVoices" :key="v.id" class="vp-row" :class="{ current: isCurrentVoice(v) }">
               <button type="button" class="btn btn-icon btn-sm" @click="togglePreview(v)">
                 <Pause v-if="previewingId === v.id" :size="13" />

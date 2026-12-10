@@ -104,16 +104,48 @@ async function cleanOrphans() {
 
 <style scoped>
 .storage-gc-card {
-  margin-top: 14px;
+  margin-top: 18px;
+  overflow: hidden;
+  border-radius: 24px;
+}
+.svc-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+.storage-gc-card:not(:has(.gc-result-row)) .svc-group-head {
+  border-bottom: none;
+}
+.svc-group-heading {
+  flex: 1;
+  min-width: 240px;
+}
+.svc-group-title {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-0);
+  line-height: 1.4;
+}
+.svc-group-sub {
+  font-size: 12px;
+  color: var(--text-2);
+  margin-top: 3px;
+  line-height: 1.5;
 }
 .gc-actions {
   margin-left: auto;
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 8px;
 }
 .gc-result-row {
-  padding: 12px 16px;
+  padding: 14px 22px 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;

@@ -32,6 +32,7 @@ import {
   readSkillReferenceFile,
   VIDEO_MODEL_SKILL_ID_SET,
 } from '../agents/skills.js'
+import { buildLanguageDirective } from '../agents/language.js'
 import { applyOpenAICompatibleThinkingBody } from './thinking-bridge.js'
 
 const VISION_MODEL_RE = /(omni|vl\b|-vl-|vision|qwen(?:3\.[7-9]|4)|glm-5\.(?:3-flash|4)|kimi-k(?:2\.5|3)|gpt-4o|gpt-4\.1|gpt-[5-9]|gemini|claude-(?:[3-9]|opus|sonnet|haiku)|pixtral|minimax-m3)/i
@@ -2110,11 +2111,12 @@ function buildRewritePrompts(
   skillGuidancePrompt = '',
   includePrevTail = true,
 ): { system: string; user: string } {
-  const isZh = ctx.language.startsWith('zh')
+  // 统一采用「中文导演提示词 + 目标市场原生台词/地域/画面文字」双轨策略
+  const marketLangDirective = buildLanguageDirective(ctx.language)
   const duration = ctx.storyboard.duration || 8
-  const sbAnchor = isZh ? '@故事板' : '@Storyboard'
-  const blockingAnchor = isZh ? '@站位骨架' : '@Blocking'
-  const prevTailAnchor = isZh ? '@上一镜尾帧' : '@PrevTail'
+  const sbAnchor = '@故事板'
+  const blockingAnchor = '@站位骨架'
+  const prevTailAnchor = '@上一镜尾帧'
   const hasBlocking = Boolean(ctx.storyboard.blockingImage?.trim())
   const hasPrevTail = Boolean(includePrevTail && ctx.prevTailFrameUrl)
   const sameSceneAsPrev = Boolean(
@@ -2123,12 +2125,12 @@ function buildRewritePrompts(
       || (ctx.storyboard.location && ctx.prevStoryboard.location === ctx.storyboard.location)),
   )
 
-  const boundSceneMention = ctx.scene ? `@${ctx.scene.location}` : (isZh ? '（无场景）' : '(none)')
-  const boundCharMentions = ctx.refs.filter(r => r.kind === 'character').map(r => `@${r.name}`).join(', ') || (isZh ? '（无角色）' : '(none)')
-  const boundPropMentions = ctx.refs.filter(r => r.kind === 'prop').map(r => `@${r.name}`).join(', ') || (isZh ? '（无道具）' : '(none)')
+  const boundSceneMention = ctx.scene ? `@${ctx.scene.location}` : '（无场景）'
+  const boundCharMentions = ctx.refs.filter(r => r.kind === 'character').map(r => `@${r.name}`).join(', ') || '（无角色）'
+  const boundPropMentions = ctx.refs.filter(r => r.kind === 'prop').map(r => `@${r.name}`).join(', ') || '（无道具）'
   const voiceList = [...ctx.validVoiceNames].map(n => `#${n}`).join(', ')
 
-  if (isZh) {
+  {
     const anchorsDesc = [
       ctx.storyboard.composedImage ? `${sbAnchor}（参考多格分镜演进与构图）` : '',
       hasBlocking ? `${blockingAnchor}（参考《场景与走位设计》空间透视、人物前中后景左右站位与机位轴线）` : '',
@@ -2149,11 +2151,12 @@ function buildRewritePrompts(
       '   - 景别、机位角度与运镜轨迹（推/拉/摇/移/跟拍/甩镜/焦点切换，严格贴合故事板对应格画面与站位机位图）；',
       '   - 前景/中景/背景的空间构图与人物左右站位朝向（严守 180° 轴线）；',
       '   - 精细人物微表情、眼神焦点、肢体动作与道具/环境物理交互（衣角翻飞、雨滴溅射、火花、灰尘、光斑变化）；',
-      '   - 若该段有台词或旁白，完整保留原分镜 description 中的台词，不得篡改或遗漏。',
+      '   - 若该段有台词或旁白，完整保留原分镜 description 中的原语言台词，不得篡改或遗漏。',
       voiceList
         ? `4. 音色引用规则：仅在以下角色开口说台词时使用对应音色标签：${voiceList}。除此之外，全文严禁出现任何 # 符号（禁止 #镜头1、#Panel1 或 Markdown # 标题）。`
         : '4. 全文严禁出现任何 # 符号（当前分镜无绑定音色角色，禁止 #镜头1、#Panel1 或 Markdown # 标题）。',
       '5. 只输出最终可直接落库的 video_prompt 正文，不要输出解释、前言、标题或代码块围栏。',
+      ...(marketLangDirective ? ['', marketLangDirective] : []),
       ...(skillGuidancePrompt ? ['', skillGuidancePrompt] : []),
     ].filter(Boolean).join('\n')
 
@@ -2175,52 +2178,6 @@ function buildRewritePrompts(
 
     return { system, user }
   }
-
-  const anchorsDescEn = [
-    ctx.storyboard.composedImage ? `${sbAnchor} (visual blueprint for sequential framing & cuts)` : '',
-    hasBlocking ? `${blockingAnchor} (overhead architectural spatial blocking & camera placement)` : '',
-    hasPrevTail ? `${prevTailAnchor} (${sameSceneAsPrev ? 'same-scene direct pose/eyeline/lighting continuation from previous video ending frame' : 'cross-scene momentum & continuity bridge from previous video ending frame'})` : '',
-  ].filter(Boolean).join(', ')
-
-  const system = [
-    'You are an elite film cinematographer and AI video prompt director. Inspect the provided multi-panel Storyboard Sheet, optional Overhead Blocking Blueprint, optional Previous Shot Ending Frame, and Scene/Character/Prop references, and translate them into a rich, high-information-density video_prompt.',
-    '',
-    'Hard rules:',
-    `1. Line 1 is the Visual & Continuity Anchor: cite ${anchorsDescEn || 'bound assets'}, exact @references (${boundSceneMention}, ${boundCharMentions}, ${boundPropMentions}), plus lighting direction, color contrast, lens texture, and atmospheric medium.`,
-    '   - Purity Guardrail: Storyboard borders, corner SHOT/scale badges, and bottom timecode bars in @Storyboard are director layout aids ONLY — the video must be full-bleed pure cinema footage with ZERO borders, badges, or caption bars.',
-    hasPrevTail
-      ? `   - Previous Tail Continuity: Observe the exact final pose, screen-left/right position, gaze direction, prop state, and lighting in ${prevTailAnchor} and explicitly anchor [0s-...] to continue cleanly from ${prevTailAnchor}.`
-      : '',
-    `2. Subsequent lines use exact dynamic timecode spans aligned to the storyboard panels (e.g. [0s-1.8s], [1.8s-5s], [5s-${duration}s]) summing strictly to ${duration}s. NEVER use mechanical 3-second chunks!`,
-    '3. Every timecoded line must pack 4 dense visual layers:',
-    '   - Shot size, camera angle, and camera motion matching the storyboard panels and blocking cameras;',
-    '   - Foreground/midground/background depth and 180° screen-left/right positioning & facing direction;',
-    '   - Fine facial micro-expressions, eye-line shifts, hand/prop interaction, and physical environment reaction;',
-    '   - Verbatim spoken dialogue or narration from the shot description (never alter or drop lines).',
-    voiceList
-      ? `4. Voice reference rule: ONLY use these exact voice tags when the corresponding character speaks: ${voiceList}. NEVER use '#' for anything else (NO #Shot1, NO #Panel1, NO Markdown headings).`
-      : '4. NEVER use any "#" character anywhere in the output (no bound voices on this shot; NO #Shot1, NO #Panel1, NO Markdown headings).',
-    '5. Output ONLY the final video_prompt text — no preamble, no explanation, no markdown code fences.',
-    ...(skillGuidancePrompt ? ['', skillGuidancePrompt] : []),
-  ].filter(Boolean).join('\n')
-
-  const user = [
-    hasVisualImages ? `Attached images (in order): ${imageLabels.join(' | ')}` : '(No image attached; write a cinematically dense video_prompt from the structured storyboard data below.)',
-    `Target video model: ${videoCap.label} (supports ${videoCap.minDurationSec}-${videoCap.maxDurationSec}s), Aspect Ratio: ${ctx.aspectRatio}, Shot Duration: ${duration}s`,
-    `Bound Scene: ${boundSceneMention}`,
-    `Bound Characters: ${boundCharMentions}`,
-    `Bound Props: ${boundPropMentions}`,
-    hasPrevTail && ctx.prevStoryboard
-      ? `Previous Shot (#${ctx.prevStoryboard.storyboardNumber}) Ending Beat (${sameSceneAsPrev ? 'Same Scene' : 'Scene Cut'}): ${(ctx.prevStoryboard.description || ctx.prevStoryboard.videoPrompt || '').slice(-220)}`
-      : '',
-    `Original Shot Description & Dialogue:\n${ctx.storyboard.description || '(empty)'}`,
-    `Atmosphere: ${ctx.storyboard.atmosphere || '(empty)'}`,
-    ctx.storyboard.imagePrompt ? `Storyboard Sheet Panel Blueprint (image_prompt):\n${ctx.storyboard.imagePrompt}` : '',
-    hasBlocking ? serializeStagingSummaryForStoryboard(ctx.stagingPlan, false) : '',
-    'Now inspect the attached blueprints and references above and write the upgraded high-density video_prompt:',
-  ].filter(Boolean).join('\n\n')
-
-  return { system, user }
 }
 
 export interface RewriteVideoPromptResult {

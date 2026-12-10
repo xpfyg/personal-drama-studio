@@ -21,3 +21,7 @@ export const DATA_ROOT = process.env.HUOBAO_DATA_DIR
     : path.join(repoRoot, 'data'))
 
 export const STORAGE_ROOT = process.env.STORAGE_PATH ?? path.join(DATA_ROOT, 'static')
+
+/** 内置离线精选媒体目录（配乐 / 音色 / 音效），随仓库与桌面安装包一并分发 */
+export const CURATED_MEDIA_ROOT = process.env.CURATED_MEDIA_DIR
+  ?? path.join(repoRoot, 'backend', 'assets', 'curated')

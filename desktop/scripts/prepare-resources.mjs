@@ -52,6 +52,15 @@ const workspaceSrc = path.join(REPO, 'backend', 'workspace')
 fs.cpSync(workspaceSrc, path.join(RES, 'workspace-template'), { recursive: true })
 console.log('resources/workspace-template ✓')
 
+// 2b. 内置离线精选媒体（配乐 / 音色 / 音效）
+const curatedMediaSrc = path.join(REPO, 'backend', 'assets', 'curated')
+if (fs.existsSync(curatedMediaSrc)) {
+  fs.cpSync(curatedMediaSrc, path.join(RES, 'curated-media'), { recursive: true })
+  console.log('resources/curated-media ✓')
+} else {
+  console.warn('提示: 未找到 backend/assets/curated，跳过内置媒体拷贝')
+}
+
 // 3. macOS 两种架构独立准备；ffprobe-static 的 arm64 目录实际可能含 x64 二进制，
 //    因此两种媒体工具统一使用 ffmpeg-static 对应版本的官方发布产物。
 const req = createRequire(import.meta.url)
