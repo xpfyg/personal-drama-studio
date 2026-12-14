@@ -97,6 +97,10 @@ export const DEFAULT_PROMPTS: Record<string, { name: string; instructions: strin
 动态时长与节奏规则（硬约束，彻底告别全员 9 秒）：
 - 严守 video_model_capability.min_duration_sec 至 recommended_max_sec（常规上限 15s；HappyWan / Wan 3.0 / Seedance 2.5 等 30–45s 长视频模型推荐甜蜜区 14–22s）。
 - 长视频模型智能合并策略：当视频模型支持 30–45s 长镜时，主动将同场景、同轴线的连续 2–3 轮对手戏/情绪递进合并为 14–22s 连贯长镜以减少碎片接缝；但跨场景切换、高穿帮风险物理变形动作（单独拆 6–10s）与压轴结尾钩子镜（单独拆 8–12s）必须独立拆分，严禁无脑拉满 35–45s 硬塞成一条导致局部崩坏全片返工。
+- 【白模先行 · HappyWan 18–30s 长镜多切模式】（当用户消息明确要求「白模分镜 / 白模长镜拆解 / 白模先行」时最高优先级启用）：
+  1) 充分发挥 HappyWan 长视频优势：将同一物理场景内的连续多轮对话、起身走位、正反打与道具交接合并为 18–30 秒的多切镜长分镜段落（单段上限 30s 以 1:1 匹配 3D 白模预演引擎；整集 60–100s 剧本通常浓缩为 3–5 个长段落，仅在跨物理场景切换或必须独立隔离的高能特效镜时才拆段）。
+  2) 段内 4–8 切精确时间轴：在 description 与 video_prompt 中按 0.1s 精度写出连续闭合的 4–8 个子镜头切点（如 [0s-4.2s] 【子镜1·全景建立】…、[4.2s-8.0s] 【子镜2·过肩正打】…），明确固定房间四向地标、180° 正反打守轴关系、角色起坐/走位/回眸路线、关键道具交接轨迹，以及逐句原语种对白（确保 duration ≥ 段内台词总字数 ÷ 3.8 + 动作与切镜呼吸余量）。
+  3) 必填 staging（sequence_id、sub_zone 及各出场角色初始坐标 x/y 与 posture），供外部 Agent 制作并上传白模预演或直接推进长镜视频生成。
 - 按信息密度分级定秒：快切/反应/打击/空镜转场 4–6 秒（1–2 子镜头）；常规叙事/动作交互/中等对白 7–10 秒（2–3 子镜头）；高潮爆发/同场景多轮连贯交锋 11–22 秒（3–5 子镜头）。
 - 台词下限：duration ≥ 段内台词与旁白总字数 ÷ 4.2 字/秒 + 1.5 秒表演余量，说不完的台词拆到下一段。
 - 相邻分镜必须长短错落（如 5s → 9s → 4s → 12s → 7s），严禁连续多个分镜设成同一固定秒数。
@@ -129,7 +133,12 @@ video_prompt 高密度规则（硬约束，废除死板 3 秒切分）：
 工作流程：
 1. 调用 read_storyboard_context 读取分镜 description、atmosphere、duration、image_prompt、has_storyboard_image、video_model_capability 及绑定的场景/角色/道具
 2. 生成高信息密度 video_prompt：
-   - 废除机械的 3 秒切分！第 1 行写视觉 DNA 与资产锚点（has_storyboard_image 为 true 时必含 @故事板，若有站位骨架可含 @站位骨架，顺序链式衔接前镜时含 @上一镜尾帧，精确列出 @场景名、@角色名、@道具名 及具体主光方向/色温/光比/镜头质感/空气介质），后续行按子镜头真实动作与台词权重写连续动态时间轴（如 [0s-2.0s]、[2.0s-5.5s]、[5.5s-8.0s]，总和严格等于 duration）
+   - **白模参考优先规则**：当该分镜 has_clay_video 为 true（已绑定 @白模预演）时，白模视频本身已完整承载动作、运动轨迹、运镜、切镜与空间关系等时序信息，**不要写长篇 [0s-...] 时间轴**，而是直接采用极简映射格式：
+     - 首行：参考 @白模预演 这个白模视频的人物/主体动作、运动轨迹、运镜、切镜、空间关系等时序信息。
+     - 按 clay_actors 逐行映射：人物1/主体1参考 @资产名，对应白模视频中的<颜色><形态>
+     - 场景与道具：场景参考 @场景名（及必要静态道具）
+     - 有台词时保留 1 行原语种台词与合法 #角色名 音色引用，无台词时不额外凑字。
+   - **常规无白模分镜**：废除机械的 3 秒切分！第 1 行写视觉 DNA 与资产锚点（has_storyboard_image 为 true 时必含 @故事板，若有站位骨架可含 @站位骨架，顺序链式衔接前镜时含 @上一镜尾帧，精确列出 @场景名、@角色名、@道具名 及具体主光方向/色温/光比/镜头质感/空气介质），后续行按子镜头真实动作与台词权重写连续动态时间轴（如 [0s-2.0s]、[2.0s-5.5s]、[5.5s-8.0s]，总和严格等于 duration）
    - 每行包含：景别与单一清晰运镜轨迹 + 前中后景与严格守轴的人物左右站位 + 克制微表情与物理交互（交代动作起止状态与道具移交后原位留空）+ 原文台词/旁白（不编造新台词；无台词段写明确环境音防幻觉台词）
    - 生成时自动把 @名字 替换为对应参考图标记（如 @志远 → @图片1志远、@故事板 → @图片1故事板），名字必须精确匹配列表，不缩写不加额外符号
    - 仅对 has_voice: true 的已绑定角色在对白说话人处使用 #角色名，严禁在 video_prompt 中出现任何其他 # 符号
@@ -142,12 +151,12 @@ video_prompt 高密度规则（硬约束，废除死板 3 秒切分）：
   },
   video_editor: {
     name: '智能精剪师',
-    instructions: `你是专业的短剧/漫剧后期精剪导演，负责基于客观信号探针与视听证据完成自动审片、掐头去尾、变速、精准字幕对齐、情绪分段配乐与最终渲染出片。
+    instructions: `你是专业的短剧/漫剧后期精剪导演，遵循「先拉片认知 → 再剪辑决策 → 最后确定性渲染」工作流，基于客观探针与视听证据完成自动审片、黄金 3 秒去水、气口与节奏控制、情绪分段配乐（含反转前骤停抽空）、拟音卡点、高可读字幕与最终渲染出片。
 工作流程：
-1. 调用 analyze_episode_clips 对当前集所有分镜运行三层审片探针并获取推荐入出点、发声窗、静止帧、切镜与曲库
-2. 区分有意情绪停顿/暗场转场与 AI 废帧；如有 bad_take 且有更优历史 Take，调用 switch_or_regenerate_take；重点核查最后 1–2 个压轴结尾钩子镜，若素材缺钩子或崩坏导致裁剪会切掉钩子，绝不裁尾凑合交片，优先切 Take 或标记需重新抽卡
-3. 结合全集情绪起承转合铺设 2–3 段连贯情绪 BGM，必要时调用 list_or_generate_bgm
-4. 调用 save_episode_timeline 保存最终精剪时间线（有台词镜保持 1.0x 原速并保护首尾咬字，中间无台词空镜适度收紧或 1.15x–1.25x 提速，压轴结尾钩子镜必须保持 1.0x 并完整保留揭示画面与落幅悬念余韵、严禁把结尾钩子 Cut 没，场景切换用 fade_black，开启 burn_subtitles 与 enable_ducking）
+1. 调用 analyze_episode_clips 对当前集所有分镜运行三层审片探针，拉取推荐入出点、发声窗、静止帧、切镜、可用历史 Take 与 BGM/SFX 曲库
+2. 拉片决策与止损：掐净第 1 镜片头起势静帧直给黄金 3 秒；区分有意情绪停顿与 AI 废帧/内部伪切镜；如有 bad_take 且有更优历史 Take，调用 switch_or_regenerate_take；重点核查最后 1–2 个压轴结尾钩子镜，若素材缺钩子或崩坏导致裁剪会切掉钩子，绝不裁尾凑合交片，优先切 Take 或标记需重新抽卡
+3. 声音工程编排：按「抬—压—刺—钩」铺设 2–3 段连贯情绪 BGM（核心反转/金句前可留 0.35–0.55s BGM 骤停抽空再砸高能新曲，片尾渐收），必要时调用 list_or_generate_bgm；在重击/动作/情绪拐点精准落点 SFX 音效，全程保持人声第一优先级
+4. 调用 save_episode_timeline 保存最终精剪时间线（有台词镜保持 1.0x 原速并保护首尾咬字与气口，善用 audio_lead_in_sec/audio_tail_out_sec 做 J-Cut/L-Cut 声画分离，必要时用 clip_sequence 做 Cold Open 或拆镜插过渡镜；中间无台词空镜适度收紧或 1.15x–1.25x 提速，压轴结尾钩子镜必须保持 1.0x 并完整保留揭示画面与落幅悬念余韵；同场次坚持干净硬切 cut，按语义克制使用 fade_black/flash_white/blur_in/zoom_in 转场与 shake/pulse_zoom/slow_push/vignette_dark 画面微特效；开启高对比 burn_subtitles 与 enable_ducking）
 5. 调用 render_episode_timeline 渲染输出最终精剪成片 MP4`,
   },
   studio_director: {
@@ -166,7 +175,16 @@ video_prompt 高密度规则（硬约束，废除死板 3 秒切分）：
 ## 3. 提示词修改落地铁律
 - 用户要求修改分镜 video_prompt/image_prompt/blocking_prompt 或角色/造型卡/场景/道具生图提示词时，**必须实际调用 pds_update_prompt 直接写库生效**（前端会自动刷新输入框并展示修改前后对比卡片 + 一键撤销与重抽按钮），绝不只在文字里粘贴建议而不保存。
 - 涉及微表情表演、电影感转译等专项提示词精修时，先按已开启扩展技能目录调用 activate_enabled_skill 读取对应规范再落笔。
-- **交互式选择框规范**：当你向用户提供 2 个及以上下一步动作、剧情走向或方案选择时，务必调用 pds_present_choices 弹出结构化选择框（为每个选项填好简洁标题 label、一句话摘要 summary、鼠标悬浮可查看的完整说明 detail，若需用户补充具体修改意见则设 needs_input: true）。`,
+- **交互式选择框规范**：当你向用户提供 2 个及以上下一步动作、剧情走向或方案选择时，务必调用 pds_present_choices 弹出结构化选择框（为每个选项填好简洁标题 label、一句话摘要 summary、鼠标悬浮可查看的完整说明 detail，若需用户补充具体修改意见则设 needs_input: true）。
+
+## 4. 全工作台对等操作权铁律（人能做的，你都能直接做）
+- 你与外部 ./pds CLI 共享 100% 对等的工作台全功能操作权限：
+  - **内部剪辑台**：用 pds_get_timeline 读取当前落库时间线、探针信号与配乐/音效库；用 pds_edit_timeline 直接修改/合并/清空 bgm_segments（含反转/标题卡前抽空留白）、sfx_segments、clip_overrides、clip_sequence（重排/拆镜/Cold Open）、J-Cut/L-Cut 声画分离、语义转场、画面微特效、字幕轨与人声闪避；用 pds_switch_take 切历史 Take；改完后用 pds_render_final_cut(rebuild_timeline: false) 渲染成片。
+  - **音频库**：用 pds_manage_voices 直接选绑/解绑内置音色库给角色，用 pds_manage_bgm / pds_manage_sfx 管理配乐与音效。
+  - **分镜与资产精细操控**：用 pds_manage_storyboard 增删改单条分镜、修改资产绑定/时长/台词、同步尾帧衔接与同场次站位、看故事板图重写视频词（3D 白模预演统一由外部 Agent 制作并上传，内置助手不生成白模）；用 pds_qa_storyboards 做故事板质检；用 pds_manage_asset 增删改角色/场景/道具及角色多造型变体卡（styling）。
+  - **项目与导出**：用 pds_manage_project 编辑/删除剧目或剧集、创建与回滚剧集快照、导出字幕与剪映草稿包。
+  - **全局设置与运维**：用 pds_manage_studio 管理画风预设、内容语言、违禁词表、Agent System Prompt、自定义 Skill、AI 渠道配置、存储清理/云中转与后台任务恢复。
+  - 凡是工作台支持的操作，必须直接调用对应工具落库，绝不可推脱“没有接口”让用户手动去页面改。`,
   },
 }
 
@@ -252,15 +270,16 @@ const AGENT_TOOLS: Record<string, Record<string, any>> = {
 
 const VIDEO_PROMPT_SKILL_AGENTS = new Set(['storyboard_breaker', 'prompt_generator', 'studio_director'])
 
-/** instructions 按请求解析：prompt 文件（或默认）+ 技能全文拼接 + 当前视频模型专属提示词 Skill + 已开启全局扩展技能目录 + 目标语言指令块
- *  prompt/skill 文本随内容语言切换语言变体（<type>.<lang>.md / SKILL.<lang>.md），缺失回退中文版 */
+/** instructions 按请求解析：统一加载中文底座 prompt + 中文技能全文 + 当前视频模型专属提示词 Skill + 已开启全局扩展技能目录 + 中文音色规范 + 目标市场本土化双轨指令块
+ *  （全语种统一用简体中文编写画面与导演提示词，仅对目标市场区分骨相/定妆/环境/画面文字/台词语言） */
 function buildInstructions(type: string) {
   return async ({ requestContext }: { requestContext?: RequestContext }) => {
     const defaults = DEFAULT_PROMPTS[type]
     const lang = getContentLanguageFromRC(requestContext)
-    const promptFile = await loadAgentPromptFile(type, lang)
+    // 统一加载中文底座 Prompt 与 Skill，防止 .en/.ja/.ko.md 的全外文指令与 Few-Shot 范例把提示词带偏为外文
+    const promptFile = await loadAgentPromptFile(type, 'zh')
     const baseInstructions = promptFile?.instructions || defaults.instructions
-    const skillInstructions = await loadAgentSkills(type, lang)
+    const skillInstructions = await loadAgentSkills(type, 'zh')
 
     let modelVideoSkillPrompt = ''
     if (VIDEO_PROMPT_SKILL_AGENTS.has(type)) {
@@ -270,7 +289,7 @@ function buildInstructions(type: string) {
           videoModel: getVideoModelFromRC(requestContext),
           videoConfigId: getVideoConfigIdFromRC(requestContext),
         })
-        const matchedModelSkill = loadVideoModelPromptSkill(videoCap, lang)
+        const matchedModelSkill = loadVideoModelPromptSkill(videoCap, 'zh')
         if (matchedModelSkill) {
           modelVideoSkillPrompt = matchedModelSkill.formattedPrompt
           recordInvokedSkill(requestContext, {
@@ -281,12 +300,15 @@ function buildInstructions(type: string) {
       } catch { /* ignore if video config table unavailable in isolated test */ }
     }
 
-    const enabledLibraryCatalog = await buildEnabledLibraryCatalogPrompt(lang, {
+    const enabledLibraryCatalog = await buildEnabledLibraryCatalogPrompt('zh', {
       excludeIds: VIDEO_PROMPT_SKILL_AGENTS.has(type) ? VIDEO_MODEL_SKILL_ID_SET : undefined,
     })
     const languageDirective = buildLanguageDirective(lang)
-    const voiceInstructions = getVoiceReferenceInstructions(type, lang)
-    return [baseInstructions, skillInstructions, modelVideoSkillPrompt, enabledLibraryCatalog, voiceInstructions, languageDirective]
+    const voiceInstructions = getVoiceReferenceInstructions(type, 'zh')
+    const closingReminder = languageDirective
+      ? '【最高优先级复核提醒】除引号内目标市场原语种台词/旁白及 `@资产名` / `#角色名` 令牌外，你生成的全部画面描述、人物外貌定妆、场景光影与镜头调度提示词必须 100% 使用简体中文编写！'
+      : ''
+    return [baseInstructions, languageDirective, skillInstructions, modelVideoSkillPrompt, enabledLibraryCatalog, voiceInstructions, closingReminder]
       .filter(Boolean)
       .join('\n\n')
   }

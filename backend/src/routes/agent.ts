@@ -170,6 +170,12 @@ app.post('/:type/stream', async (c) => {
   return streamSSE(c, async (stream) => {
     const startTime = performance.now()
     const abortController = new AbortController()
+    const rawSignal = c.req.raw?.signal
+    if (rawSignal?.aborted) {
+      abortController.abort()
+    } else if (rawSignal) {
+      rawSignal.addEventListener('abort', () => abortController.abort(), { once: true })
+    }
     stream.onAbort(() => {
       abortController.abort()
     })

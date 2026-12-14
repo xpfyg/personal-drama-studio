@@ -13,6 +13,10 @@ import {
   skillsManagerWorkspace,
 } from '../agents/skills.js'
 import { importSkillZipFromBuffer, importSkillZipFromFile } from '../services/skill-importer.js'
+import {
+  getExternalAgentSkillsStatus,
+  installExternalAgentSkills,
+} from '../services/external-agent-skills.js'
 
 const app = new Hono()
 const fsm = () => skillsManagerWorkspace.filesystem!
@@ -166,6 +170,34 @@ app.post('/import-zip', async (c) => {
     return success(c, result)
   } catch (err: any) {
     return badRequest(c, err?.message || '导入 Skill 压缩包失败')
+  }
+})
+
+// GET /skills/external/status — 查询外部 Agent（.agents/skills）与全局 pds CLI 安装状态（可选 check_remote=1 对比远程仓库版本号）
+app.get('/external/status', async (c) => {
+  try {
+    const checkRemote = c.req.query('check_remote') === '1' || c.req.query('check_remote') === 'true'
+    const forceRefresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true'
+    const repo = c.req.query('repo') || undefined
+    return success(c, await getExternalAgentSkillsStatus({ checkRemote, forceRefresh, repo }))
+  } catch (err: any) {
+    return badRequest(c, err?.message || '查询外部 Agent 技能状态失败')
+  }
+})
+
+// POST /skills/external/install — 一键安装或更新工作台 .agents/skills 与全局 pds CLI 到外部 Agent（默认仅本地未安装或版本号低于目标源时才覆盖）
+app.post('/external/install', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const source = body?.source === 'github' ? 'github' : 'bundled'
+    const agents = Array.isArray(body?.agents) ? body.agents.map(String).filter(Boolean) : undefined
+    const skills = Array.isArray(body?.skills) ? body.skills.map(String).filter(Boolean) : undefined
+    const force = Boolean(body?.force)
+    const repo = typeof body?.repo === 'string' && body.repo.trim() ? body.repo.trim() : undefined
+    const result = await installExternalAgentSkills({ source, agents, skills, force, repo })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '安装外部 Agent 技能失败')
   }
 })
 

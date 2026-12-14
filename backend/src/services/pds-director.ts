@@ -22,6 +22,7 @@ import { now } from '../utils/response.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { ffmpeg, checkFfmpegSuite } from '../utils/ffmpeg.js'
 import { getDramaStylePrompt } from './style-preset.js'
+import { getBlenderEngineStatus } from './clay-render.js'
 import { captureScriptSnapshot } from './snapshots.js'
 import { resolveVoiceMentions } from './character-voice-references.js'
 import { getTextConfig, getTextProviderBaseUrl } from './ai.js'
@@ -172,6 +173,24 @@ export interface ChoicePromptCard {
   options: ChoiceOptionItem[]
 }
 
+export interface ClayRenderCard {
+  type: 'clay_render'
+  title: string
+  summary: string
+  clayVideoUrl: string
+  posterUrl?: string | null
+  contactSheetUrl?: string | null
+  editableProjectUrl?: string | null
+  blendUrl?: string | null
+  storyboardId?: number
+  shotNumber?: number
+  durationSec: number
+  aspectRatio: string
+  rendererTier?: 'blender_eevee' | 'webgl2' | 'software'
+  visionQaNote?: string | null
+  colorLegend: Array<{ name: string; color: string; archetype: string }>
+}
+
 export type AssistantCard =
   | PromptDiffCard
   | CheckpointCard
@@ -179,6 +198,7 @@ export type AssistantCard =
   | QaReportCard
   | FinalCutCard
   | ChoicePromptCard
+  | ClayRenderCard
 
 export interface AssistantDirectorCallbacks {
   onProgress?: (label: string, detail?: Record<string, any>) => void
@@ -226,15 +246,25 @@ function toStaticUrl(absOrRel?: string | null): string | undefined {
 }
 
 function isEpisodeTimelineStale(savedTimeline: any, readyStoryboards: any[]): boolean {
-  if (!savedTimeline || !Array.isArray(savedTimeline.videoClips)) return true
+  if (!savedTimeline || !Array.isArray(savedTimeline.videoClips) || savedTimeline.videoClips.length === 0) return true
   const clips: any[] = savedTimeline.videoClips
-  if (clips.length !== readyStoryboards.length) return true
+  const sbById = new Map<number, any>()
   for (const sb of readyStoryboards) {
-    const clip = clips.find((c: any) => Number(c.storyboardId) === Number(sb.id))
-    if (!clip) return true
+    sbById.set(Number(sb.id), sb)
+  }
+  const coveredSbIds = new Set<number>()
+  for (const clip of clips) {
+    const sbId = Number(clip.storyboardId)
+    const sb = sbById.get(sbId)
+    if (!sb) continue
+    coveredSbIds.add(sbId)
     const expectedUrl = String(sb.video_url || sb.composed_video_url || '').trim().replace(/^\/+/, '')
     const clipUrl = String(clip.videoUrl || '').trim().replace(/^\/+/, '')
     if (expectedUrl && clipUrl && expectedUrl !== clipUrl) return true
+  }
+  // 允许用户/AI 拆镜或 Cold Open（clips.length >= readyStoryboards.length），仅当有新生成分镜完全未入轨时判定过期
+  for (const sb of readyStoryboards) {
+    if (!coveredSbIds.has(Number(sb.id))) return true
   }
   return false
 }
@@ -465,6 +495,7 @@ export async function pdsDoctor(callbacks?: AssistantDirectorCallbacks) {
 
   return {
     status: 'ok',
+    blender_clay_engine: getBlenderEngineStatus(),
     bgm_library_count: Array.isArray(bgmTracks) ? bgmTracks.length : 0,
     services: probes,
   }
@@ -1533,11 +1564,13 @@ function detectDeterministicShotPromptIssues(
   const duration = Math.max(1, Number(ctx.storyboard.duration || 8))
   const issues: string[] = []
 
-  // 1. 时间轴完整性与时长闭合校验
+  // 1. 时间轴完整性与时长闭合校验（绑定白模预演的分镜采用极简映射格式，白模视频已承载完整时序动作与切镜，不强制要求 [0s-...] 时间轴）
+  const isClayRefShot = Boolean(ctx.storyboard.clayVideoUrl?.trim())
+    || /(?:@(?:白模预演|白模参考|视频1)|@(?:ClayRender|Video1)\b)|白模视频/i.test(prompt)
   const spans = parseTimecodeSpans(prompt)
   let missingTimecodes = false
   let durationMismatch = false
-  if (desc && spans.length === 0) {
+  if (desc && spans.length === 0 && !isClayRefShot) {
     missingTimecodes = true
     issues.push(`【缺失动态时间轴】本镜设定时长 ${duration}s 且剧本包含具体子镜头/动作，但当前 video_prompt 缺少 [0s-${duration}s] 动态时间轴段落`)
   } else if (spans.length > 0) {
@@ -1866,6 +1899,9 @@ export async function auditAndRepairNextShotPrompt(params: {
     videoCap ? `目标视频模型：${videoCap.label}（模型族=${videoCap.family}，时长区间 ${videoCap.minDurationSec}-${videoCap.maxDurationSec}s${activeModelSkill ? `，专属提示词指南=${activeModelSkill.name}` : ''}）` : '',
     activeModelSkill ? `【当前视频模型专属指南要点】：\n${activeModelSkill.instructions.slice(0, 1400)}` : '',
     `场景：${freshCtx.scene ? `@${freshCtx.scene.location}` : (freshCtx.storyboard.location || '未知')} | 设定时长：${duration}s | 尾帧门控：${freshCtx.prevTailGate.allowed ? '已放行（已传入 @上一镜尾帧 图）' : `已拦截（${freshCtx.prevTailGate.reason}，未传入尾帧图，正文严禁写 @上一镜尾帧 或 承接上一镜落幅）`}`,
+    freshCtx.storyboard.clayVideoUrl?.trim()
+      ? '白模预演参考：已绑定（@白模预演 / 参考视频1）。本镜采用极简白模映射提示词规则（白模视频已承载动作、运动轨迹、运镜、切镜与空间关系），严禁将其扩写为冗长的 [0s-...] 时间轴长文，仅核查主体颜色形态映射、资产引用、前镜衔接与 #音色 合法性。'
+      : '',
     boundCharsSummary ? `绑定角色：\n${boundCharsSummary}` : '绑定角色：无',
     boundPropsSummary ? `绑定道具：\n${boundPropsSummary}` : '绑定道具：无',
     `本镜原剧本（description）：\n${String(freshCtx.storyboard.description || '（空）').slice(0, 520)}`,
@@ -1878,7 +1914,7 @@ export async function auditAndRepairNextShotPrompt(params: {
     '',
     '【审查判断铁律】：',
     '1. 若初筛无问题且当前 video_prompt 与上一镜结尾帧在人物坐站姿态、屏幕左右站位、道具物理状态、台词完整性上衔接自然无冲突，请直接返回 `{"pass": true, "issues": [], "repaired_video_prompt": ""}`，绝不要为了改词而做同义词润色！',
-    '2. 若存在任何不合理之处（含上述初筛问题、姿态/左右跳轴矛盾、道具凭空复活或消失、漏子镜头/漏台词/漏 #音色、参考图 @引用 污染等），必须返回 `pass: false`，在 `issues` 数组中用简明中文逐条指出问题原因，并在 `repaired_video_prompt` 中给出可直接落库的完整修复稿（保留所有正确 @资产与合法 #角色名，时间轴严格从 0s 闭合到本镜设定时长，紧凑高密度控制在 400~750 字内）。',
+    '2. 若存在任何不合理之处（含上述初筛问题、姿态/左右跳轴矛盾、道具凭空复活或消失、漏子镜头/漏台词/漏 #音色、参考图 @引用 污染，或非台词画面调度误写成英文/外文等），必须返回 `pass: false`，在 `issues` 数组中用简明中文逐条指出问题原因，并在 `repaired_video_prompt` 中给出可直接落库的完整修复稿（**除引号内目标市场原语种台词及 `@资产名` / `#角色名` 外，全部景别/运镜/光影/动作描写必须使用简体中文**，时间轴严格从 0s 闭合到本镜设定时长，紧凑高密度控制在 400~750 字内）。',
     '3. 只输出严格合法的 JSON 对象，不要 markdown 代码块或其他废话。',
   ].join('\n')
 
@@ -2803,6 +2839,425 @@ export async function pdsPatchClip(params: {
   }
 }
 
+export async function pdsGetTimeline(params: {
+  episodeId: number
+  reanalyze?: boolean
+  subtitlePreset?: 'comic_cinema' | 'drama_karaoke' | 'clean_minimal'
+}, callbacks?: AssistantDirectorCallbacks) {
+  const client = createInternalStudioClient()
+  let data: any
+  if (params.reanalyze) {
+    callbacks?.onProgress?.('正在运行三层探针重新分析全集时间线…')
+    data = await client.request<any>('POST', `/timeline/episodes/${params.episodeId}/analyze`, {
+      enable_cloud_probe: false,
+      ...(params.subtitlePreset ? { subtitle_preset: params.subtitlePreset } : {}),
+    }, null, callbacks?.abortSignal)
+  } else {
+    data = await client.request<any>('GET', `/timeline/episodes/${params.episodeId}`, undefined, null, callbacks?.abortSignal)
+    if (!data?.timeline) {
+      callbacks?.onProgress?.('当前集尚未生成精剪时间线，正在自动初始化探针分析…')
+      data = await client.request<any>('POST', `/timeline/episodes/${params.episodeId}/analyze`, {
+        enable_cloud_probe: false,
+        ...(params.subtitlePreset ? { subtitle_preset: params.subtitlePreset } : {}),
+      }, null, callbacks?.abortSignal)
+    }
+  }
+
+  const timeline = data?.timeline || null
+  const qaReport: any[] = Array.isArray(data?.qa_report) ? data.qa_report : []
+  const bgmTracks: any[] = Array.isArray(data?.bgm_tracks) ? data.bgm_tracks : []
+  const sfxTracks: any[] = Array.isArray(data?.sfx_tracks) ? data.sfx_tracks : []
+
+  return {
+    episode_id: params.episodeId,
+    raw_duration_sec: timeline?.rawDurationSec ?? 0,
+    total_duration_sec: timeline?.totalDurationSec ?? 0,
+    subtitle_preset: timeline?.subtitlePreset ?? 'comic_cinema',
+    burn_subtitles: timeline?.burnSubtitles ?? true,
+    ducking: timeline?.ducking ?? { enabled: true },
+    video_clips: (timeline?.videoClips || []).map((c: any) => {
+      const qr = qaReport.find((r: any) => Number(r.storyboardId) === Number(c.storyboardId))
+      return {
+        id: c.id,
+        storyboard_id: c.storyboardId,
+        shot_number: c.storyboardNumber,
+        title: c.title || '',
+        location: c.location || '',
+        source_duration_sec: c.sourceDurationSec,
+        in_sec: c.inSec,
+        out_sec: c.outSec,
+        speed: c.speed,
+        volume: c.volume,
+        audio_lead_in_sec: c.audioLeadInSec || 0,
+        audio_tail_out_sec: c.audioTailOutSec || 0,
+        transition_in: c.transitionIn,
+        transition_sec: c.transitionSec,
+        video_effect: c.videoEffect || 'none',
+        effect_intensity: c.effectIntensity ?? 1.0,
+        timeline_start_sec: c.timelineStartSec,
+        timeline_end_sec: c.timelineEndSec,
+        qa_verdict: c.qaVerdict,
+        qa_note: c.qaNote,
+        vocal_bursts: qr?.vocalBursts || [],
+        freeze_windows: qr?.freezeWindows || [],
+        internal_scene_cuts: qr?.internalSceneCuts || [],
+        orphan_tail_cut_sec: qr?.orphanTailCutSec ?? null,
+        available_takes: (qr?.availableTakes || []).map((t: any) => ({
+          task_id: t.taskId,
+          created_at: t.createdAt,
+          is_current: t.isCurrent,
+        })),
+      }
+    }),
+    bgm_clips: (timeline?.bgmClips || []).map((b: any) => ({
+      id: b.id,
+      bgm_id: b.bgmId,
+      title: b.title,
+      mood: b.mood,
+      start_sec: b.timelineStartSec,
+      end_sec: b.timelineEndSec,
+      source_offset_sec: b.sourceOffsetSec || 0,
+      volume: b.volume,
+      fade_in_sec: b.fadeInSec,
+      fade_out_sec: b.fadeOutSec,
+    })),
+    sfx_clips: (timeline?.sfxClips || []).map((s: any) => ({
+      id: s.id,
+      sfx_id: s.sfxId,
+      title: s.title,
+      category: s.category,
+      start_sec: s.timelineStartSec,
+      end_sec: s.timelineEndSec,
+      source_offset_sec: s.sourceOffsetSec || 0,
+      volume: s.volume,
+      fade_in_sec: s.fadeInSec,
+      fade_out_sec: s.fadeOutSec,
+    })),
+    subtitles: (timeline?.subtitles || []).map((sub: any) => ({
+      id: sub.id,
+      storyboard_id: sub.storyboardId,
+      speaker: sub.speaker,
+      track: sub.track || 'dialogue',
+      text: sub.text,
+      start_sec: sub.startSec,
+      end_sec: sub.endSec,
+      detached: Boolean(sub.detached),
+    })),
+    available_bgm_library: bgmTracks.map((b: any) => ({
+      id: b.id,
+      title: b.title,
+      mood: b.mood,
+      tags: b.tags,
+      bpm: b.bpm,
+      duration_sec: b.durationSec ?? b.duration_sec,
+    })),
+    available_sfx_library: sfxTracks.map((s: any) => ({
+      id: s.id,
+      title: s.title,
+      category: s.category,
+      tags: s.tags,
+      duration_sec: s.durationSec ?? s.duration_sec,
+    })),
+  }
+}
+
+export async function pdsEditTimeline(params: {
+  episodeId: number
+  subtitlePreset?: 'comic_cinema' | 'drama_karaoke' | 'clean_minimal'
+  burnSubtitles?: boolean
+  enableDucking?: boolean
+  loudnorm?: boolean
+  sharpen?: number
+  ducking?: { threshold?: number; ratio?: number; attack_ms?: number; release_ms?: number }
+  clipOverrides?: Array<{
+    clip_id?: string
+    storyboard_id?: number
+    shot_number?: number
+    in_sec?: number
+    out_sec?: number
+    speed?: number
+    volume?: number
+    reverse?: boolean
+    mirror?: boolean
+    freeze_tail_sec?: number
+    keyframes?: Array<{ offset: number; scale: number; x?: number; y?: number; opacity?: number }>
+    brightness?: number
+    contrast?: number
+    saturation?: number
+    temperature?: number
+    deflicker?: boolean
+    audio_lead_in_sec?: number
+    audio_tail_out_sec?: number
+    transition_in?: 'cut' | 'fade_black' | 'flash_white' | 'blur_in' | 'zoom_in' | 'dissolve' | 'wipe_left' | 'wipe_right' | 'slide_left' | 'slide_right' | 'circle_open'
+    transition_sec?: number
+    video_effect?: 'none' | 'shake' | 'pulse_zoom' | 'slow_push' | 'vignette_dark'
+    effect_intensity?: number
+    qa_note?: string
+  }>
+  clipSequence?: Array<{
+    storyboard_id?: number
+    shot_number?: number
+    in_sec?: number
+    out_sec?: number
+    speed?: number
+    volume?: number
+    reverse?: boolean
+    mirror?: boolean
+    freeze_tail_sec?: number
+    keyframes?: Array<{ offset: number; scale: number; x?: number; y?: number; opacity?: number }>
+    brightness?: number
+    contrast?: number
+    saturation?: number
+    temperature?: number
+    deflicker?: boolean
+    audio_lead_in_sec?: number
+    audio_tail_out_sec?: number
+    transition_in?: 'cut' | 'fade_black' | 'flash_white' | 'blur_in' | 'zoom_in' | 'dissolve' | 'wipe_left' | 'wipe_right' | 'slide_left' | 'slide_right' | 'circle_open'
+    transition_sec?: number
+    video_effect?: 'none' | 'shake' | 'pulse_zoom' | 'slow_push' | 'vignette_dark'
+    effect_intensity?: number
+    qa_note?: string
+  }>
+  bgmSegments?: Array<{
+    bgm_id: number
+    start_sec: number
+    end_sec: number
+    source_offset_sec?: number
+    volume?: number
+    fade_in_sec?: number
+    fade_out_sec?: number
+  }>
+  sfxSegments?: Array<{
+    sfx_id: number
+    start_sec: number
+    end_sec?: number
+    source_offset_sec?: number
+    volume?: number
+    fade_in_sec?: number
+    fade_out_sec?: number
+  }>
+  subtitles?: Array<{
+    id?: string
+    storyboard_id?: number
+    speaker?: string
+    track?: 'dialogue' | 'narration'
+    text: string
+    start_sec: number
+    end_sec: number
+    detached?: boolean
+  }>
+}, callbacks?: AssistantDirectorCallbacks) {
+  const client = createInternalStudioClient()
+  const { drama } = await getEpisodeDramaPair(params.episodeId)
+
+  let data = await client.request<any>('GET', `/timeline/episodes/${params.episodeId}`, undefined, null, callbacks?.abortSignal)
+  if (!data?.timeline) {
+    data = await client.request<any>('POST', `/timeline/episodes/${params.episodeId}/analyze`, {
+      enable_cloud_probe: false,
+    }, null, callbacks?.abortSignal)
+  }
+
+  const timeline = structuredClone(data.timeline)
+  const bgmTracks: any[] = Array.isArray(data?.bgm_tracks) ? data.bgm_tracks : []
+  const sfxTracks: any[] = Array.isArray(data?.sfx_tracks) ? data.sfx_tracks : []
+
+  if (params.subtitlePreset) timeline.subtitlePreset = params.subtitlePreset
+  if (typeof params.burnSubtitles === 'boolean') timeline.burnSubtitles = params.burnSubtitles
+  if (typeof params.loudnorm === 'boolean') timeline.loudnorm = params.loudnorm
+  if (typeof params.sharpen === 'number') timeline.sharpen = params.sharpen
+  if (typeof params.enableDucking === 'boolean' || params.ducking) {
+    timeline.ducking = {
+      ...(timeline.ducking || { enabled: true, threshold: 0.035, ratio: 6, attackMs: 60, releaseMs: 500 }),
+      ...(typeof params.enableDucking === 'boolean' ? { enabled: params.enableDucking } : {}),
+      ...(typeof params.ducking?.threshold === 'number' ? { threshold: params.ducking.threshold } : {}),
+      ...(typeof params.ducking?.ratio === 'number' ? { ratio: params.ducking.ratio } : {}),
+      ...(typeof params.ducking?.attack_ms === 'number' ? { attackMs: params.ducking.attack_ms } : {}),
+      ...(typeof params.ducking?.release_ms === 'number' ? { releaseMs: params.ducking.release_ms } : {}),
+    }
+  }
+
+  const patchClip = (base: any, ov: any, idx?: number) => ({
+    ...base,
+    ...(typeof idx === 'number' ? { id: `clip-sb-${base.storyboardId}-${idx}` } : {}),
+    ...(typeof ov.in_sec === 'number' ? { inSec: ov.in_sec } : {}),
+    ...(typeof ov.out_sec === 'number' ? { outSec: ov.out_sec } : {}),
+    ...(typeof ov.speed === 'number' ? { speed: ov.speed } : {}),
+    ...(typeof ov.volume === 'number' ? { volume: ov.volume } : {}),
+    ...(typeof ov.reverse === 'boolean' ? { reverse: ov.reverse } : {}),
+    ...(typeof ov.mirror === 'boolean' ? { mirror: ov.mirror } : {}),
+    ...(typeof ov.freeze_tail_sec === 'number' ? { freezeTailSec: ov.freeze_tail_sec } : {}),
+    ...(Array.isArray(ov.keyframes) ? { keyframes: ov.keyframes } : {}),
+    ...(typeof ov.brightness === 'number' ? { brightness: ov.brightness } : {}),
+    ...(typeof ov.contrast === 'number' ? { contrast: ov.contrast } : {}),
+    ...(typeof ov.saturation === 'number' ? { saturation: ov.saturation } : {}),
+    ...(typeof ov.temperature === 'number' ? { temperature: ov.temperature } : {}),
+    ...(typeof ov.deflicker === 'boolean' ? { deflicker: ov.deflicker } : {}),
+    ...(typeof ov.audio_lead_in_sec === 'number' ? { audioLeadInSec: ov.audio_lead_in_sec } : {}),
+    ...(typeof ov.audio_tail_out_sec === 'number' ? { audioTailOutSec: ov.audio_tail_out_sec } : {}),
+    ...(ov.transition_in
+      ? {
+          transitionIn: ov.transition_in,
+          transitionSec: ov.transition_in === 'cut' ? 0 : (typeof ov.transition_sec === 'number' ? ov.transition_sec : 0.28),
+        }
+      : typeof ov.transition_sec === 'number'
+        ? { transitionSec: ov.transition_sec }
+        : {}),
+    ...(ov.video_effect ? { videoEffect: ov.video_effect } : {}),
+    ...(typeof ov.effect_intensity === 'number' ? { effectIntensity: ov.effect_intensity } : {}),
+    ...(ov.qa_note ? { qaNote: ov.qa_note } : {}),
+  })
+
+  if (params.clipSequence?.length) {
+    const bySbId = new Map<number, any>()
+    const byShotNo = new Map<number, any>()
+    for (const c of timeline.videoClips || []) {
+      if (!bySbId.has(Number(c.storyboardId))) bySbId.set(Number(c.storyboardId), c)
+      if (!byShotNo.has(Number(c.storyboardNumber))) byShotNo.set(Number(c.storyboardNumber), c)
+    }
+    const rebuilt = params.clipSequence
+      .map((item, idx) => {
+        const base = (item.storyboard_id != null ? bySbId.get(Number(item.storyboard_id)) : undefined)
+          || (item.shot_number != null ? byShotNo.get(Number(item.shot_number)) : undefined)
+        return base ? patchClip(base, item, idx) : null
+      })
+      .filter(Boolean)
+    if (rebuilt.length > 0) timeline.videoClips = rebuilt
+  } else if (params.clipOverrides?.length) {
+    timeline.videoClips = (timeline.videoClips || []).map((clip: any) => {
+      const ov = params.clipOverrides!.find(o =>
+        (o.clip_id && o.clip_id === clip.id)
+        || (o.storyboard_id != null && Number(o.storyboard_id) === Number(clip.storyboardId))
+        || (o.shot_number != null && Number(o.shot_number) === Number(clip.storyboardNumber)),
+      )
+      return ov ? patchClip(clip, ov) : clip
+    })
+  }
+
+  if (params.bgmSegments !== undefined) {
+    const bgmById = new Map(bgmTracks.map((b: any) => [Number(b.id), b]))
+    const missingBgmIds = params.bgmSegments
+      .map(s => Number(s.bgm_id))
+      .filter(id => !bgmById.has(id))
+    if (missingBgmIds.length > 0) {
+      throw new Error(`配乐库中未找到 bgm_id: ${missingBgmIds.join(', ')}，请先调用 pds_get_timeline 查看可用 available_bgm_library。`)
+    }
+    timeline.bgmClips = params.bgmSegments.map((seg, idx) => {
+      const track = bgmById.get(Number(seg.bgm_id))!
+      return {
+        id: `bgm-${idx + 1}`,
+        bgmId: track.id,
+        title: track.title,
+        mood: track.mood,
+        audioUrl: track.audioUrl ?? track.audio_url,
+        timelineStartSec: seg.start_sec,
+        timelineEndSec: seg.end_sec,
+        sourceOffsetSec: seg.source_offset_sec ?? 0,
+        volume: seg.volume ?? 0.30,
+        fadeInSec: seg.fade_in_sec ?? 1.2,
+        fadeOutSec: seg.fade_out_sec ?? 1.6,
+      }
+    })
+  }
+
+  if (params.sfxSegments !== undefined) {
+    const sfxById = new Map(sfxTracks.map((s: any) => [Number(s.id), s]))
+    const missingSfxIds = params.sfxSegments
+      .map(s => Number(s.sfx_id))
+      .filter(id => !sfxById.has(id))
+    if (missingSfxIds.length > 0) {
+      throw new Error(`音效库中未找到 sfx_id: ${missingSfxIds.join(', ')}，请先调用 pds_get_timeline 查看可用 available_sfx_library。`)
+    }
+    timeline.sfxClips = params.sfxSegments.map((seg, idx) => {
+      const track = sfxById.get(Number(seg.sfx_id))!
+      const dur = Math.max(0.35, Number(track.durationSec ?? track.duration_sec) || 2.0)
+      return {
+        id: `sfx-${idx + 1}`,
+        sfxId: track.id,
+        title: track.title,
+        category: track.category,
+        audioUrl: track.audioUrl ?? track.audio_url,
+        timelineStartSec: seg.start_sec,
+        timelineEndSec: seg.end_sec ?? (seg.start_sec + dur),
+        sourceOffsetSec: seg.source_offset_sec ?? 0,
+        volume: seg.volume ?? 0.38,
+        fadeInSec: seg.fade_in_sec ?? 0.04,
+        fadeOutSec: seg.fade_out_sec ?? 0.22,
+      }
+    })
+  }
+
+  if (params.subtitles !== undefined) {
+    timeline.subtitles = params.subtitles.map((sub, idx) => ({
+      id: sub.id || `sub-edit-${idx + 1}`,
+      storyboardId: sub.storyboard_id,
+      speaker: sub.speaker,
+      track: sub.track || 'dialogue',
+      text: sub.text,
+      startSec: sub.start_sec,
+      endSec: sub.end_sec,
+      detached: sub.detached ?? true,
+    }))
+  }
+
+  const saved = await client.request<any>('PUT', `/timeline/episodes/${params.episodeId}`, { timeline }, null, callbacks?.abortSignal)
+  callbacks?.onRefresh?.({ dramaId: drama.id, episodeId: params.episodeId, stage: 'export' })
+
+  const tl = saved?.timeline || timeline
+  return {
+    ok: true,
+    episode_id: params.episodeId,
+    raw_duration_sec: tl.rawDurationSec,
+    total_duration_sec: tl.totalDurationSec,
+    video_clip_count: (tl.videoClips || []).length,
+    bgm_clips: (tl.bgmClips || []).map((b: any) => ({
+      id: b.id,
+      bgm_id: b.bgmId,
+      title: b.title,
+      start_sec: b.timelineStartSec,
+      end_sec: b.timelineEndSec,
+      volume: b.volume,
+      fade_in_sec: b.fadeInSec,
+      fade_out_sec: b.fadeOutSec,
+    })),
+    sfx_clips: (tl.sfxClips || []).map((s: any) => ({
+      id: s.id,
+      sfx_id: s.sfxId,
+      title: s.title,
+      start_sec: s.timelineStartSec,
+      end_sec: s.timelineEndSec,
+      volume: s.volume,
+    })),
+    subtitle_count: (tl.subtitles || []).length,
+    subtitle_preset: tl.subtitlePreset,
+    burn_subtitles: tl.burnSubtitles,
+    enable_ducking: tl.ducking?.enabled ?? true,
+  }
+}
+
+export async function pdsSwitchTake(params: {
+  episodeId: number
+  storyboardId: number
+  taskId: number
+}, callbacks?: AssistantDirectorCallbacks) {
+  const { drama } = await getEpisodeDramaPair(params.episodeId)
+  const [task] = await db.select().from(schema.sysTask)
+    .where(and(eq(schema.sysTask.id, params.taskId), eq(schema.sysTask.storyboardId, params.storyboardId)))
+  if (!task || !task.localPath) {
+    throw new Error(`未找到分镜 #${params.storyboardId} 对应的历史 Take #${params.taskId}`)
+  }
+  await db.update(schema.storyboards)
+    .set({ videoUrl: task.localPath, updatedAt: now() })
+    .where(eq(schema.storyboards.id, params.storyboardId))
+  callbacks?.onRefresh?.({ dramaId: drama.id, episodeId: params.episodeId, stage: 'video' })
+  return {
+    ok: true,
+    episode_id: params.episodeId,
+    storyboard_id: params.storyboardId,
+    task_id: params.taskId,
+    switched_video_url: task.localPath,
+  }
+}
+
 export async function pdsRenderFinalCut(params: {
   episodeId: number
   rebuildTimeline?: boolean
@@ -2829,9 +3284,14 @@ export async function pdsRenderFinalCut(params: {
     throw new Error('当前剧集尚无已生成的分镜视频，无法渲染成片。')
   }
 
-  // 自动同步过期时间线：只要尚未建时间线、片段数与当前已生成分镜数不一致、或有分镜重抽换了新视频，先自动重建完整时间线再渲染
+  // 自动同步过期时间线：
+  // - rebuildTimeline === false 且已有时间线：严格尊重已保存的精剪时间线（绝不冲掉用户或 AI 刚改好的 BGM/SFX/拆镜）
+  // - rebuildTimeline === true 或（未显式禁止且时间线缺失/存在新分镜未入轨/分镜重抽换了新视频）：自动重建时间线
   const prevClipCount = Array.isArray(savedTlData?.timeline?.videoClips) ? savedTlData.timeline.videoClips.length : 0
-  if (params.rebuildTimeline === true || isEpisodeTimelineStale(savedTlData?.timeline, readyVideos)) {
+  const shouldRebuild = params.rebuildTimeline === true
+    || (params.rebuildTimeline !== false && (prevClipCount === 0 || isEpisodeTimelineStale(savedTlData?.timeline, readyVideos)))
+    || prevClipCount === 0
+  if (shouldRebuild) {
     callbacks?.onProgress?.(`正在同步重建全集精剪时间线（原 ${prevClipCount} 镜 → 当前已就绪 ${readyVideos.length} 镜）`)
     await client.request<any>('POST', `/timeline/episodes/${params.episodeId}/analyze`, {
       enable_cloud_probe: false,

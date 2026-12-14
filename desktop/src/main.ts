@@ -30,7 +30,7 @@ let backendBundle = BACKEND_BUNDLE
 let runtimeResourcesDir = ''
 
 /** workspace 模板版本：内置模板更新时递增，触发向用户目录同步内置提示词与核心 Agent 技能 */
-const TEMPLATE_VERSION = '17'
+const TEMPLATE_VERSION = '22'
 const STORAGE_CONFIG_FILE = 'storage-config.json'
 
 let mainWindow: BrowserWindow | null = null
@@ -208,6 +208,8 @@ function syncWorkspaceTemplate(templateDir: string, destDir: string) {
       fs.cpSync(src, path.join(destDir, 'skills', 'library', dir), { recursive: true, force: true })
     }
   }
+  // 清理旧版内置白模技能（白模预演已统一迁至外部 Agent 技能包 .agents/skills）
+  fs.rmSync(path.join(destDir, 'skills', 'library', 'happywan-clay-render'), { recursive: true, force: true })
   fs.writeFileSync(marker, TEMPLATE_VERSION)
 }
 
@@ -249,6 +251,14 @@ function startBackend(): void {
     CURATED_MEDIA_DIR: app.isPackaged
       ? path.join(resources, 'curated-media')
       : path.join(REPO_ROOT, 'backend', 'assets', 'curated'),
+    HUOBAO_VERSION: app.getVersion(),
+    HUOBAO_DESKTOP_EXEC: process.execPath,
+    AGENT_SKILLS_DIR: app.isPackaged
+      ? path.join(resolveResourceDir(), 'agent-skills')
+      : path.join(REPO_ROOT, '.agents', 'skills'),
+    PDS_CLI_BUNDLE: app.isPackaged
+      ? path.join(resolveResourceDir(), 'pds-cli', 'pds.mjs')
+      : path.join(DESKTOP_ROOT, 'build', 'pds.mjs'),
   }
   if (app.isPackaged) {
     const exe = process.platform === 'win32' ? '.exe' : ''

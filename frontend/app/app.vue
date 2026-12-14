@@ -3,7 +3,7 @@
     <NuxtPage />
   </NuxtLayout>
   <Toaster position="top-right" :duration="3000" :theme="resolvedTheme" />
-  <GlobalAgentAssistant />
+  <GlobalAgentAssistant v-if="floatingAssistantEnabled" />
   <MigrateOverlay />
   <AuthLockOverlay />
 </template>
@@ -19,9 +19,11 @@ import { useDesktopBridge } from '~/composables/useDesktopBridge'
 import { useAppUpdater } from '~/composables/useAppUpdater'
 import { useMigrateState } from '~/composables/useMigrateState'
 import { useTheme } from '~/composables/useTheme'
+import { useFloatingAssistant } from '~/composables/useFloatingAssistant'
 
 const { t } = useI18n()
 const { resolvedTheme } = useTheme()
+const { floatingAssistantEnabled, loadFloatingAssistantSetting } = useFloatingAssistant()
 
 // 响应式文档标题（nuxt.config.ts 的静态 title 仅作 SSR/兜底）
 useHead(() => ({ title: t('app.title') }))
@@ -31,6 +33,7 @@ const { refreshUpdateState, updateState } = useAppUpdater()
 const { state, begin, update, end } = useMigrateState()
 
 onMounted(() => {
+  void loadFloatingAssistantSetting()
   if (!bridge) return
   bridge.onMigrateProgress((p) => {
     if (p.phase === 'done') {

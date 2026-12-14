@@ -54,20 +54,27 @@ test('fresh DB defaults AI content language to English (en) and drama.language o
   setContentLanguage('en')
 })
 
-test('English storyboard_breaker uses word-rate duration rules and English output directive', async () => {
-  const drama = db.insert(schema.dramas).values({
-    title: 'Manhattan Revenge',
-    aspectRatio: '9:16',
-    language: 'en',
-    createdAt: ts,
-    updatedAt: ts,
-  }).returning().get()
-  const rc = buildAgentRequestContext({ dramaId: drama.id, episodeId: 1 })
-  const instructions = String(await agentRegistry.storyboard_breaker.getInstructions({ requestContext: rc }))
-  assert.match(instructions, /2\.4 words\/second/)
-  assert.match(instructions, /140/)
-  assert.match(instructions, /Output Language \(HIGHEST PRIORITY\)/)
-  assert.match(instructions, /English/)
+test('Overseas storyboard_breaker locks Chinese directorial prompts while injecting target-market word-rate & dialogue rules across en/es/ja/ko', async () => {
+  for (const [lang, expectedNative, expectedRate] of [
+    ['en', /English/, /2\.4 words\/second/],
+    ['es', /Español/, /2\.4 words\/second/],
+    ['ja', /日本語/, /4\.5 字符\/秒/],
+    ['ko', /한국어/, /4\.5 字符\/秒/],
+  ] as const) {
+    const drama = db.insert(schema.dramas).values({
+      title: `Overseas ${lang}`,
+      aspectRatio: '9:16',
+      language: lang,
+      createdAt: ts,
+      updatedAt: ts,
+    }).returning().get()
+    const rc = buildAgentRequestContext({ dramaId: drama.id, episodeId: 1 })
+    const instructions = String(await agentRegistry.storyboard_breaker.getInstructions({ requestContext: rc }))
+    assert.match(instructions, /目标市场本土化与双轨语言规范/, `missing dual-track directive for ${lang}`)
+    assert.match(instructions, /简体中文/, `missing Chinese prompt lock for ${lang}`)
+    assert.match(instructions, expectedNative, `missing native language for ${lang}`)
+    assert.match(instructions, expectedRate, `missing speech-rate rule for ${lang}`)
+  }
 })
 
 test('extractDialogueFromDescription supports multi-word English names and narration', () => {

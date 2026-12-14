@@ -2,7 +2,18 @@
  * 应用设置路由 — 全局配置的读写入口（当前：AI 内容语言）
  */
 import { Hono } from 'hono'
-import { getContentLanguage, setContentLanguage, getToursSeen, setToursSeen, getBannedWords, setBannedWords, CONTENT_LANGUAGES, type ContentLanguage } from '../services/app-settings.js'
+import {
+  getContentLanguage,
+  setContentLanguage,
+  getToursSeen,
+  setToursSeen,
+  getBannedWords,
+  setBannedWords,
+  getFloatingAssistantEnabled,
+  setFloatingAssistantEnabled,
+  CONTENT_LANGUAGES,
+  type ContentLanguage,
+} from '../services/app-settings.js'
 import { success, badRequest } from '../utils/response.js'
 
 const app = new Hono()
@@ -45,6 +56,20 @@ app.put('/banned-words', async (c) => {
   const body = await c.req.json().catch(() => null)
   if (!Array.isArray(body?.words)) return badRequest(c, 'words 必须是数组')
   return success(c, { words: setBannedWords(body.words) })
+})
+
+// GET /floating-assistant — 工作台悬浮助手开关（默认关闭，打开则悬浮）
+app.get('/floating-assistant', async (c) => {
+  return success(c, { enabled: getFloatingAssistantEnabled() })
+})
+
+// PUT /floating-assistant — 设置工作台悬浮助手开关（body: { enabled: boolean }）
+app.put('/floating-assistant', async (c) => {
+  const body = await c.req.json().catch(() => null)
+  if (typeof body?.enabled !== 'boolean') {
+    return badRequest(c, 'enabled 必须是布尔值')
+  }
+  return success(c, { enabled: setFloatingAssistantEnabled(body.enabled) })
 })
 
 export default app

@@ -294,9 +294,16 @@ export function abortSessionRun(sessionId: number): boolean {
     if (run.activeDramaId && run.activeDramaId > 0) {
       try { markSeriesPipelineStoppedByDrama(run.activeDramaId) } catch { /* ignore */ }
     }
+    pushRunEvent(run, 'step', { label: '正在中止当前任务…' })
     pushRunEvent(run, 'ui-refresh', {
       ...(run.activeDramaId ? { dramaId: run.activeDramaId } : {}),
     })
+  } else {
+    // 无活跃内存任务但库里可能滞留 running（例如刚重启服务），强制复位为 idle
+    void db.update(schema.assistantSessions)
+      .set({ status: 'idle', updatedAt: now() })
+      .where(eq(schema.assistantSessions.id, sessionId))
+      .catch(() => {})
   }
   // 兜底联动：即使当前 run 尚未记录到具体 episodeId，也按会话归属的 episodeId/dramaId 取消在途视频链与多集连载标记
   void db.select({

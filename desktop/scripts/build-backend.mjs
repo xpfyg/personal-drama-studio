@@ -14,6 +14,20 @@ import { fileURLToPath } from 'url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+const sharedBanner = {
+  // esbuild 打 CJS→ESM 不垫片 __dirname/__filename/require（fluent-ffmpeg 等依赖），
+  // 在产物顶层统一注入；__dirname 指向 build/ 目录，仅 presets 等未用到的模块相对路径受影响
+  js: [
+    `import { createRequire as __hbCreateRequire } from 'module'`,
+    `import __hbPath from 'path'`,
+    `import { fileURLToPath as __hbFileURLToPath } from 'url'`,
+    `const require = __hbCreateRequire(import.meta.url)`,
+    // 用 var：esbuild 对部分 CJS 依赖也会生成 var __filename，重复声明合法
+    `var __filename = __hbFileURLToPath(import.meta.url)`,
+    `var __dirname = __hbPath.dirname(__filename)`,
+  ].join('\n'),
+}
+
 await build({
   entryPoints: [path.resolve(__dirname, '../../backend/src/index.ts')],
   outfile: path.resolve(__dirname, '../build/backend.mjs'),
@@ -23,18 +37,19 @@ await build({
   target: 'node20',
   sourcemap: true,
   external: ['sharp', 'better-sqlite3', 'ffmpeg-static', 'ffprobe-static'],
-  banner: {
-    // esbuild 打 CJS→ESM 不垫片 __dirname/__filename/require（fluent-ffmpeg 等依赖），
-    // 在产物顶层统一注入；__dirname 指向 build/ 目录，仅 presets 等未用到的模块相对路径受影响
-    js: [
-      `import { createRequire as __hbCreateRequire } from 'module'`,
-      `import __hbPath from 'path'`,
-      `import { fileURLToPath as __hbFileURLToPath } from 'url'`,
-      `const require = __hbCreateRequire(import.meta.url)`,
-      // 用 var：esbuild 对部分 CJS 依赖也会生成 var __filename，重复声明合法
-      `var __filename = __hbFileURLToPath(import.meta.url)`,
-      `var __dirname = __hbPath.dirname(__filename)`,
-    ].join('\n'),
-  },
+  banner: sharedBanner,
+  logLevel: 'info',
+})
+
+// 单文件独立 CLI（零原生依赖），供安装包用户外部 Agent 免源码调用
+await build({
+  entryPoints: [path.resolve(__dirname, '../../backend/src/cli/pds.ts')],
+  outfile: path.resolve(__dirname, '../build/pds.mjs'),
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  sourcemap: false,
+  banner: sharedBanner,
   logLevel: 'info',
 })

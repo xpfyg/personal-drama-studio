@@ -21,7 +21,7 @@ test('resolveVideoModelCapabilityBySpec resolves exact limits for Seedance 2.0, 
   const s25 = resolveVideoModelCapabilityBySpec('openai', 'seedance-2-5-260628')
   assert.equal(s25.minDurationSec, 4)
   assert.equal(s25.maxDurationSec, 30)
-  assert.equal(s25.recommendedMaxSec, 18)
+  assert.equal(s25.recommendedMaxSec, 20)
 
   const wan = resolveVideoModelCapabilityBySpec('aliyun', 'wan3.0-video')
   assert.equal(wan.minDurationSec, 2)

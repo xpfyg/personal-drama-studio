@@ -117,3 +117,47 @@ test('Wan 3.0 accepts happywan-prime and rejects non-Wan3 models', () => {
     prompt: 'test',
   }), /happywan\*/)
 })
+
+test('HappyWan edit mode enforces reference_task_type=edit, ratio=adaptive, duration=-1, and 50-image / 45s limits', () => {
+  const req = adapter.buildGenerateRequest({ ...config, model: 'happywan-prime' }, {
+    id: 7,
+    model: 'happywan-prime',
+    referenceMode: 'edit',
+    prompt: '对 @视频1 进行角色替换，以 @图片1 作为首帧参考',
+    referenceImageUrls: JSON.stringify(['https://example.com/kf.jpg', 'https://example.com/char.png']),
+    referenceVideoUrls: JSON.stringify(['https://example.com/clip.mp4']),
+    duration: 12,
+    aspectRatio: '16:9',
+    resolution: '720p',
+    generateAudio: false,
+  })
+
+  assert.equal(req.body.model, 'happywan-prime')
+  assert.equal(req.body.input.prompt, '对 视频1 进行角色替换，以 图1 作为首帧参考')
+  assert.deepEqual(req.body.parameters, {
+    resolution: '720P',
+    ratio: 'adaptive',
+    duration: -1,
+    audio: false,
+    watermark: false,
+    reference_task_type: 'edit',
+  })
+
+  // edit 模式缺少 reference_video 时必须拒绝
+  assert.throws(() => adapter.buildGenerateRequest({ ...config, model: 'happywan' }, {
+    id: 8,
+    referenceMode: 'edit',
+    prompt: '替换角色',
+    referenceImageUrls: JSON.stringify(['https://example.com/char.png']),
+  }), /reference_video/)
+
+  // HappyWan 支持 45 秒时长与 21:9 比例
+  const longReq = adapter.buildGenerateRequest({ ...config, model: 'happywan' }, {
+    id: 9,
+    prompt: '长镜头',
+    duration: 45,
+    aspectRatio: '21:9',
+  })
+  assert.equal(longReq.body.parameters.duration, 45)
+  assert.equal(longReq.body.parameters.ratio, '21:9')
+})

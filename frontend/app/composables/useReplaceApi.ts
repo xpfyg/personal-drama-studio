@@ -1,0 +1,203 @@
+/**
+ * 替换工作室（Replace Studio）前端 API 客户端
+ */
+import { api } from './useApi'
+
+export type Orientation8 =
+  | 'front'
+  | 'front_left'
+  | 'left'
+  | 'back_left'
+  | 'back'
+  | 'back_right'
+  | 'right'
+  | 'front_right'
+
+export const ORIENTATION_OPTIONS: Array<{ value: Orientation8; label: string }> = [
+  { value: 'front', label: '正面' },
+  { value: 'front_left', label: '左正面（左前45°）' },
+  { value: 'left', label: '左侧面（左90°）' },
+  { value: 'back_left', label: '左背面（左后过肩）' },
+  { value: 'back', label: '正背面' },
+  { value: 'back_right', label: '右背面（右后过肩）' },
+  { value: 'right', label: '右侧面（右90°）' },
+  { value: 'front_right', label: '右正面（右前45°）' },
+]
+
+export const ORIENTATION_SHORT_LABELS: Record<string, string> = {
+  front: '正面',
+  front_left: '左前45°',
+  left: '左侧',
+  back_left: '左后过肩',
+  back: '背面',
+  back_right: '右后过肩',
+  right: '右侧',
+  front_right: '右前45°',
+}
+
+export function mediaUrl(rel?: string | null): string {
+  if (!rel) return ''
+  if (/^https?:\/\//i.test(rel) || rel.startsWith('data:') || rel.startsWith('/')) return rel
+  return `/${rel}`
+}
+
+export function formatSec(sec?: number | null): string {
+  const s = Math.max(0, Number(sec || 0))
+  const m = Math.floor(s / 60)
+  const r = s - m * 60
+  return `${String(m).padStart(2, '0')}:${r < 10 ? '0' : ''}${r.toFixed(1)}`
+}
+
+export const replaceAPI = {
+  list: () => api.get<{ items: any[] }>('/replace'),
+  create: (title: string, settings?: Record<string, any>) => api.post('/replace', { title, settings }),
+  get: (id: number, episodeId?: number | null) => api.get<{
+    project: any
+    episodes: any[]
+    active_episode: any
+    segments: any[]
+    characters: any[]
+    scenes: any[]
+    takes: any[]
+  }>(episodeId ? `/replace/${id}?episode_id=${episodeId}` : `/replace/${id}`),
+  createEpisode: (id: number, title?: string) => api.post<any>(`/replace/${id}/episodes`, title ? { title } : {}),
+  patchEpisode: (id: number, eid: number, payload: { title?: string }) => api.patch<any>(`/replace/${id}/episodes/${eid}`, payload),
+  deleteEpisode: (id: number, eid: number) => api.del(`/replace/${id}/episodes/${eid}`),
+  patch: (id: number, data: { title?: string; settings?: Record<string, any> }) => api.patch(`/replace/${id}`, data),
+  del: (id: number) => api.del(`/replace/${id}`),
+  libraryAssets: () => api.get<{
+    characters: any[]
+    scenes: any[]
+    happywan_configs: any[]
+    image_configs: any[]
+  }>('/replace/library/assets'),
+
+  /** 流式上传原片并回调上传进度（0-100） */
+  uploadSourceWithProgress: (
+    id: number,
+    file: File,
+    onProgress?: (pct: number) => void,
+    episodeId?: number | null,
+  ): Promise<any> => {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      const url = episodeId ? `/api/v1/replace/${id}/source?episode_id=${episodeId}` : `/api/v1/replace/${id}/source`
+      xhr.open('POST', url)
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)))
+        }
+      }
+      xhr.onload = () => {
+        try {
+          const json = JSON.parse(xhr.responseText || '{}')
+          if (xhr.status >= 200 && xhr.status < 300 && (!json.code || json.code < 400)) {
+            onProgress?.(100)
+            resolve(json.data ?? json)
+          } else {
+            reject(new Error(json.message || `上传失败 (${xhr.status})`))
+          }
+        } catch {
+          reject(new Error(`上传失败 (${xhr.status})`))
+        }
+      }
+      xhr.onerror = () => reject(new Error('网络错误，上传中断'))
+      const form = new FormData()
+      form.append('file', file, file.name)
+      xhr.send(form)
+    })
+  },
+
+  /** 上传目标角色/场景参考图 */
+  uploadImage: async (file: File): Promise<{ url: string; path: string }> => {
+    const form = new FormData()
+    form.append('file', file, file.name)
+    const resp = await fetch('/api/v1/upload/image', { method: 'POST', body: form })
+    const json = await resp.json()
+    if (!resp.ok || (json.code && json.code >= 400)) {
+      throw new Error(json.message || '图片上传失败')
+    }
+    return json.data ?? json
+  },
+
+  analyze: (
+    id: number,
+    payload: { max_segment_sec?: number; threshold?: number; segment_mode?: 'merged' | 'per_shot'; episode_id?: number | null } = {},
+  ) =>
+    api.post(`/replace/${id}/analyze`, payload),
+  updateSegments: (id: number, cutPoints: number[], episodeId?: number | null) =>
+    api.put<{ segments: any[] }>(`/replace/${id}/segments`, {
+      cut_points: cutPoints,
+      ...(episodeId ? { episode_id: episodeId } : {}),
+    }),
+  splitSegment: (id: number, sid: number, payload: { mode: 'sub_shots' | 'at_time'; time_sec?: number }) =>
+    api.post<{ split_count: number; new_segment_ids: number[]; segments: any[] }>(
+      `/replace/${id}/segments/${sid}/split`,
+      payload,
+    ),
+  detect: (id: number, segmentIds?: number[], episodeId?: number | null) =>
+    api.post(`/replace/${id}/detect`, {
+      ...(segmentIds ? { segment_ids: segmentIds } : {}),
+      ...(episodeId ? { episode_id: episodeId } : {}),
+    }),
+  cancelJob: (id: number) => api.post(`/replace/${id}/cancel-job`, {}),
+
+  createCharacter: (id: number, payload: Record<string, any>) => api.post(`/replace/${id}/characters`, payload),
+  patchCharacter: (id: number, cid: number, payload: Record<string, any>) => api.patch(`/replace/${id}/characters/${cid}`, payload),
+  deleteCharacter: (id: number, cid: number) => api.del(`/replace/${id}/characters/${cid}`),
+  mergeCharacters: (id: number, sourceId: number, targetId: number) =>
+    api.post(`/replace/${id}/characters/merge`, { source_id: sourceId, target_id: targetId }),
+  setCharacterTarget: (id: number, cid: number, payload: Record<string, any>) =>
+    api.post(`/replace/${id}/characters/${cid}/target`, payload),
+
+  createScene: (id: number, payload: Record<string, any>) => api.post(`/replace/${id}/scenes`, payload),
+  patchScene: (id: number, sid: number, payload: Record<string, any>) => api.patch(`/replace/${id}/scenes/${sid}`, payload),
+  deleteScene: (id: number, sid: number) => api.del(`/replace/${id}/scenes/${sid}`),
+  setSceneTarget: (id: number, sid: number, payload: Record<string, any>) =>
+    api.post(`/replace/${id}/scenes/${sid}/target`, payload),
+
+  patchSegment: (id: number, sid: number, payload: Record<string, any>) =>
+    api.patch(`/replace/${id}/segments/${sid}`, payload),
+  redetectSegment: (id: number, sid: number) =>
+    api.post<{ matchedCount: number; createdCount: number; segment: any; characters: any[] }>(
+      `/replace/${id}/segments/${sid}/redetect`,
+      {},
+    ),
+  drawSegmentCharacter: (
+    id: number,
+    sid: number,
+    payload: {
+      bbox: [number, number, number, number]
+      character_id?: number
+      new_name?: string
+      orientation?: string
+      original_appearance?: string
+      anchor_time_sec?: number
+    },
+  ) => api.post<{ segment: any; character: any }>(`/replace/${id}/segments/${sid}/draw-character`, payload),
+  promptPreview: (id: number, sid: number) =>
+    api.get<{ prompt: string; referenceVideoUrls: string[]; referenceImageUrls: string[] }>(
+      `/replace/${id}/segments/${sid}/prompt-preview`,
+    ),
+  getSegmentFrame: (id: number, sid: number, timeSec = 0) =>
+    api.get<{ frame_path: string; time_sec: number; segment_idx: number }>(
+      `/replace/${id}/segments/${sid}/frame?t=${encodeURIComponent(Number(timeSec || 0).toFixed(2))}`,
+    ),
+
+  generateKeyframes: (id: number, segmentIds: number[], configId?: number) =>
+    api.post(`/replace/${id}/keyframes`, { segment_ids: segmentIds, config_id: configId }),
+  estimate: (id: number, segmentIds: number[]) =>
+    api.post(`/replace/${id}/estimate`, { segment_ids: segmentIds }),
+  submitVideoTakes: (id: number, segmentIds: number[]) =>
+    api.post(`/replace/${id}/video-takes`, { segment_ids: segmentIds, confirm: true }),
+
+  adoptTake: (tid: number, force = false) => api.post(`/replace/takes/${tid}/adopt`, { force }),
+  unadoptTake: (tid: number) => api.del(`/replace/takes/${tid}/adopt`),
+  runTakeQa: (tid: number) => api.post(`/replace/takes/${tid}/qa`, {}),
+
+  exportProject: (id: number, includeZip = false, episodeId?: number | null) =>
+    api.post(`/replace/${id}/export`, {
+      include_zip: includeZip,
+      ...(episodeId ? { episode_id: episodeId } : {}),
+    }),
+}

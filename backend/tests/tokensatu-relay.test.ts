@@ -204,6 +204,50 @@ test('TokenSatu relay recognition and RMB pricing calculations work for text, im
     aspectRatio: '16:9',
   })
   assert.ok(videoCost && videoCost.billing_mode === 'video_token' && videoCost.cost_cny > 0)
+
+  const happywanCost = await calculateFiremuxVideoCost({
+    baseUrl: 'https://tokensatu.cn',
+    model: 'happywan',
+    duration: 10,
+    resolution: '720p',
+    aspectRatio: '9:16',
+  })
+  assert.ok(happywanCost && happywanCost.billing_mode === 'second' && happywanCost.cost_cny > 0)
+  assert.equal(happywanCost.exchange_rate, 6.8)
+
+  const happywanPrimeCost = await calculateFiremuxVideoCost({
+    baseUrl: 'https://tokensatu.cn',
+    model: 'happywan-prime',
+    duration: 10,
+    resolution: '720p',
+    aspectRatio: '9:16',
+  })
+  assert.ok(happywanPrimeCost && happywanPrimeCost.billing_mode === 'second' && happywanPrimeCost.cost_cny > happywanCost.cost_cny)
+})
+
+test('OpenAIVideoAdapter builds HappyWan omni-reference requests with 45s and 50-image limits', () => {
+  const adapter = new OpenAIVideoAdapter()
+  const cfg = tokensatuCfg('happywan')
+  const req = adapter.buildGenerateRequest(cfg, {
+    id: 12,
+    model: 'happywan',
+    prompt: '参考 @Video1，人物1参考 @Image1',
+    referenceImageUrls: JSON.stringify(['https://cdn.example.com/c1.png']),
+    referenceVideoUrls: JSON.stringify(['https://cdn.example.com/clay.mp4']),
+    duration: 45,
+    resolution: '720p',
+    aspectRatio: '9:16',
+    generateAudio: 1,
+  })
+  assert.equal(req.url, 'https://tokensatu.cn/v1/videos')
+  assert.equal(req.body.model, 'happywan')
+  assert.equal(req.body.duration, 45)
+  assert.equal(req.body.metadata.parameters.duration, 45)
+  assert.equal(req.body.metadata.input.prompt, '参考 视频1，人物1参考 图1')
+  assert.deepEqual(req.body.metadata.input.media, [
+    { type: 'reference_image', url: 'https://cdn.example.com/c1.png' },
+    { type: 'reference_video', url: 'https://cdn.example.com/clay.mp4' },
+  ])
 })
 
 test('OpenAIVideoAdapter routes Wan 3.0 to omni-reference metadata.input.media without body.images', () => {

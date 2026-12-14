@@ -3,7 +3,7 @@ import { and, asc, eq, inArray, isNull } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { success, created, now, badRequest } from '../utils/response.js'
 import { toSnakeCase } from '../utils/transform.js'
-import { logTaskPayload, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
+import { logTaskError, logTaskPayload, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
 import {
   deriveStoryboardStagingPlan,
   generateBlockingStoryboardSheet,
@@ -14,6 +14,12 @@ import {
   synthesizeDirectorStoryboardPrompt,
   type StagingPlanSpec,
 } from '../services/storyboard-pipeline.js'
+import {
+  clearStoryboardClayRender,
+  importStoryboardClayRender,
+  syncClaySceneToVideoPrompt,
+} from '../services/clay-render.js'
+import { dubStoryboardClayAudio, generateStoryboardPrelayAudio } from '../services/clay-audio.js'
 
 const app = new Hono()
 
@@ -138,6 +144,10 @@ async function getStoryboardPropIds(storyboardId: number) {
 }
 
 async function validateStoryboardBindings(episodeId: number, sceneId: number | null | undefined, characterIds: number[] | undefined, propIds?: number[] | undefined) {
+  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, episodeId))
+  const dramaId = ep?.dramaId ?? null
+  const ts = now()
+
   const sceneLinks = await db.select().from(schema.episodeScenes)
     .where(eq(schema.episodeScenes.episodeId, episodeId))
   const episodeSceneIds = new Set(sceneLinks.map(link => link.sceneId))
@@ -149,27 +159,130 @@ async function validateStoryboardBindings(episodeId: number, sceneId: number | n
   const episodePropIds = new Set(propLinks.map(link => link.propId))
 
   if (sceneId != null && !episodeSceneIds.has(sceneId)) {
-    throw new Error('scene_id 必须来自当前集已关联场景')
+    const [scene] = dramaId != null
+      ? await db.select().from(schema.scenes).where(and(eq(schema.scenes.id, sceneId), eq(schema.scenes.dramaId, dramaId), isNull(schema.scenes.deletedAt)))
+      : []
+    if (!scene) throw new Error('scene_id 必须来自当前剧目有效场景')
+    await db.insert(schema.episodeScenes).values({ episodeId, sceneId, createdAt: ts })
+    episodeSceneIds.add(sceneId)
   }
 
-  const invalidCharacterIds = (characterIds || []).filter(id => !episodeCharacterIds.has(id))
-  if (invalidCharacterIds.length) {
-    throw new Error('character_ids 必须来自当前集已关联角色')
+  for (const cid of characterIds || []) {
+    if (episodeCharacterIds.has(cid)) continue
+    const [ch] = dramaId != null
+      ? await db.select().from(schema.characters).where(and(eq(schema.characters.id, cid), eq(schema.characters.dramaId, dramaId), isNull(schema.characters.deletedAt)))
+      : []
+    if (!ch) throw new Error('character_ids 必须来自当前剧目有效角色')
+    await db.insert(schema.episodeCharacters).values({ episodeId, characterId: cid, createdAt: ts })
+    episodeCharacterIds.add(cid)
   }
 
-  const invalidPropIds = (propIds || []).filter(id => !episodePropIds.has(id))
-  if (invalidPropIds.length) {
-    throw new Error('prop_ids 必须来自当前集已关联道具')
+  for (const pid of propIds || []) {
+    if (episodePropIds.has(pid)) continue
+    const [prop] = dramaId != null
+      ? await db.select().from(schema.props).where(and(eq(schema.props.id, pid), eq(schema.props.dramaId, dramaId), isNull(schema.props.deletedAt)))
+      : []
+    if (!prop) throw new Error('prop_ids 必须来自当前剧目有效道具')
+    await db.insert(schema.episodeProps).values({ episodeId, propId: pid, createdAt: ts })
+    episodePropIds.add(pid)
   }
 }
+
+/** 将指定集下的未删分镜按期望顺序或现有 (storyboardNumber, id) 顺序连续重排为 1..N */
+async function compactEpisodeStoryboardNumbers(
+  episodeId: number,
+  orderedIds?: number[],
+): Promise<Array<{ id: number; storyboard_number: number; title: string | null }>> {
+  const rows = await db.select()
+    .from(schema.storyboards)
+    .where(and(eq(schema.storyboards.episodeId, episodeId), isNull(schema.storyboards.deletedAt)))
+    .orderBy(asc(schema.storyboards.storyboardNumber), asc(schema.storyboards.id))
+
+  if (!rows.length) return []
+
+  let finalOrder = rows
+  if (Array.isArray(orderedIds) && orderedIds.length > 0) {
+    const byId = new Map(rows.map(r => [r.id, r]))
+    const picked: typeof rows = []
+    const seen = new Set<number>()
+    for (const rawId of orderedIds) {
+      const id = Number(rawId)
+      if (!Number.isFinite(id) || seen.has(id)) continue
+      const row = byId.get(id)
+      if (!row) continue
+      seen.add(id)
+      picked.push(row)
+    }
+    for (const row of rows) {
+      if (!seen.has(row.id)) picked.push(row)
+    }
+    finalOrder = picked
+  }
+
+  const ts = now()
+  const out: Array<{ id: number; storyboard_number: number; title: string | null }> = []
+  for (let i = 0; i < finalOrder.length; i++) {
+    const targetNumber = i + 1
+    const row = finalOrder[i]
+    if (row.storyboardNumber !== targetNumber) {
+      await db.update(schema.storyboards)
+        .set({ storyboardNumber: targetNumber, updatedAt: ts })
+        .where(eq(schema.storyboards.id, row.id))
+    }
+    out.push({ id: row.id, storyboard_number: targetNumber, title: row.title ?? null })
+  }
+  return out
+}
+
+// POST /storyboards/reorder — 整集一键连续重排分镜编号为 1..N
+app.post('/reorder', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const episodeId = Number(body?.episode_id ?? body?.episodeId)
+  if (!Number.isFinite(episodeId) || episodeId <= 0) {
+    return badRequest(c, 'episode_id 必须为正整数')
+  }
+  const rawOrder = body?.ordered_storyboard_ids ?? body?.orderedStoryboardIds
+  const orderedIds = Array.isArray(rawOrder)
+    ? rawOrder.map((x: any) => Number(x)).filter((n: number) => Number.isFinite(n) && n > 0)
+    : undefined
+
+  logTaskStart('StoryboardAPI', 'reorder', { episodeId, orderedCount: orderedIds?.length || 0 })
+  const reordered = await compactEpisodeStoryboardNumbers(episodeId, orderedIds)
+  logTaskSuccess('StoryboardAPI', 'reorder', { episodeId, count: reordered.length })
+  return success(c, {
+    episode_id: episodeId,
+    count: reordered.length,
+    storyboards: reordered,
+  })
+})
 
 // POST /storyboards
 app.post('/', async (c) => {
   const body = await c.req.json()
   const ts = now()
+  const rawShotNum = body.storyboard_number ?? body.shot_number
+  let shotNumber = Number.isInteger(Number(rawShotNum)) && Number(rawShotNum) > 0
+    ? Number(rawShotNum)
+    : 0
+  if (!shotNumber) {
+    const existingRows = await db.select({ storyboardNumber: schema.storyboards.storyboardNumber })
+      .from(schema.storyboards)
+      .where(and(eq(schema.storyboards.episodeId, body.episode_id), isNull(schema.storyboards.deletedAt)))
+    const maxNum = existingRows.reduce((m, r) => Math.max(m, Number(r.storyboardNumber) || 0), 0)
+    shotNumber = maxNum + 1
+  }
+
+  let location = body.location ?? null
+  if (!location && body.scene_id) {
+    const [sceneRow] = await db.select({ location: schema.scenes.location })
+      .from(schema.scenes)
+      .where(eq(schema.scenes.id, Number(body.scene_id)))
+    if (sceneRow?.location) location = sceneRow.location
+  }
+
   logTaskStart('StoryboardAPI', 'create', {
     episodeId: body.episode_id,
-    shotNumber: body.storyboard_number || 1,
+    shotNumber,
     sceneId: body.scene_id,
     characterIds: body.character_ids,
   })
@@ -177,9 +290,22 @@ app.post('/', async (c) => {
   await validateStoryboardBindings(body.episode_id, body.scene_id, body.character_ids, body.prop_ids)
   const res = await db.insert(schema.storyboards).values({
     episodeId: body.episode_id,
-    storyboardNumber: body.storyboard_number || 1,
+    storyboardNumber: shotNumber,
     title: body.title,
     description: body.description,
+    shotType: body.shot_type ?? null,
+    angle: body.angle ?? null,
+    movement: body.movement ?? null,
+    location,
+    time: body.time ?? null,
+    atmosphere: body.atmosphere ?? null,
+    result: body.result ?? null,
+    videoPrompt: body.video_prompt ?? null,
+    imagePrompt: body.image_prompt ?? null,
+    blockingPrompt: body.blocking_prompt ?? null,
+    stagingJson: body.staging_json ?? null,
+    bgmPrompt: body.bgm_prompt ?? null,
+    soundEffect: body.sound_effect ?? null,
     sceneId: body.scene_id,
     duration: body.duration || 10,
     createdAt: ts,
@@ -216,6 +342,7 @@ app.put('/:id', async (c) => {
   logTaskPayload('StoryboardAPI', 'update body', body)
 
   const fieldMap: Record<string, string> = {
+    storyboard_number: 'storyboardNumber',
     title: 'title', description: 'description', shot_type: 'shotType',
     angle: 'angle', movement: 'movement', duration: 'duration',
     video_prompt: 'videoPrompt',
@@ -223,6 +350,8 @@ app.put('/:id', async (c) => {
     blocking_prompt: 'blockingPrompt',
     blocking_image: 'blockingImage',
     staging_json: 'stagingJson',
+    clay_video_url: 'clayVideoUrl',
+    clay_scene_json: 'claySceneJson',
     last_frame_image: 'lastFrameImage',
     scene_id: 'sceneId', location: 'location',
     time: 'time', atmosphere: 'atmosphere', result: 'result',
@@ -233,6 +362,15 @@ app.put('/:id', async (c) => {
   const updates: Record<string, any> = { updatedAt: now() }
   for (const [snakeKey, camelKey] of Object.entries(fieldMap)) {
     if (snakeKey in body) updates[camelKey] = body[snakeKey]
+  }
+  const rawShotNumUpdate = 'storyboard_number' in body ? body.storyboard_number : body.shot_number
+  if (rawShotNumUpdate !== undefined && rawShotNumUpdate !== null) {
+    const parsedNum = Math.round(Number(rawShotNumUpdate))
+    if (Number.isFinite(parsedNum) && parsedNum > 0) {
+      updates.storyboardNumber = parsedNum
+    } else {
+      delete updates.storyboardNumber
+    }
   }
 
   await validateStoryboardBindings(
@@ -487,14 +625,205 @@ app.post('/:id/sync-sequence-staging', async (c) => {
   })
 })
 
+// POST /storyboards/:id/clay-render/upload — 上传/导入外部制作好的 3D 白模预演（MP4 + 可选 .blend 与色标图例）
+app.post('/:id/clay-render/upload', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isFinite(id) || id <= 0) return badRequest(c, '无效的分镜 ID')
+  const contentType = String(c.req.header('content-type') || '').toLowerCase()
+  try {
+    if (contentType.includes('multipart/form-data')) {
+      const form = await c.req.parseBody()
+      const fileVal = form.file
+      if (!(fileVal instanceof File)) {
+        return badRequest(c, '请通过 file 字段上传白模视频（.mp4 / .mov / .webm）')
+      }
+      const videoBuffer = Buffer.from(await fileVal.arrayBuffer())
+      const blendVal = form.blend_file
+      const blendBuffer = blendVal instanceof File ? Buffer.from(await blendVal.arrayBuffer()) : undefined
+      let colorLegend: any = null
+      if (typeof form.color_legend === 'string' && form.color_legend.trim()) {
+        try { colorLegend = JSON.parse(form.color_legend) } catch { /* ignore */ }
+      }
+      const summary = typeof form.summary === 'string' ? form.summary.trim() : null
+      const autoSyncPrompt = form.auto_sync_prompt === 'true' || form.auto_sync_prompt === '1'
+      const updateDuration = form.update_duration !== 'false' && form.update_duration !== '0'
+      logTaskStart('StoryboardAPI', 'clay-upload', { storyboardId: id, mode: 'multipart', size: videoBuffer.length })
+      const result = await importStoryboardClayRender(id, {
+        videoBuffer,
+        videoFileName: fileVal.name,
+        blendBuffer,
+        summary,
+        colorLegend,
+        autoSyncPrompt,
+        updateDuration,
+      })
+      logTaskSuccess('StoryboardAPI', 'clay-upload', { storyboardId: id, clayVideoUrl: result.clay_video_url, blendUrl: result.blend_url })
+      return success(c, result)
+    }
+
+    const body = await c.req.json().catch(() => ({}))
+    const filePath = String(body?.file_path ?? body?.filePath ?? '').trim()
+    if (!filePath) return badRequest(c, '请提供 file_path（本地白模视频路径）或以 multipart/form-data 上传 file')
+    logTaskStart('StoryboardAPI', 'clay-upload', { storyboardId: id, mode: 'local-path', filePath })
+    const result = await importStoryboardClayRender(id, {
+      videoFilePath: filePath,
+      blendFilePath: body?.blend_path ?? body?.blendPath ?? null,
+      contactSheetFilePath: body?.contact_sheet_path ?? body?.contactSheetPath ?? null,
+      summary: typeof body?.summary === 'string' ? body.summary.trim() : null,
+      colorLegend: Array.isArray(body?.color_legend ?? body?.colorLegend) ? (body.color_legend ?? body.colorLegend) : null,
+      beats: Array.isArray(body?.beats) ? body.beats : null,
+      sceneJson: body?.scene_json ?? body?.sceneJson ?? null,
+      autoSyncPrompt: Boolean(body?.auto_sync_prompt ?? body?.autoSyncPrompt),
+      updateDuration: body?.update_duration !== false && body?.updateDuration !== false,
+    })
+    logTaskSuccess('StoryboardAPI', 'clay-upload', { storyboardId: id, clayVideoUrl: result.clay_video_url, blendUrl: result.blend_url })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '上传白模预演失败')
+  }
+})
+
+// POST /storyboards/:id/clay-render/sync-prompt — 将微调后的白模预演走位、分拍与运镜反写回原分镜 video_prompt
+app.post('/:id/clay-render/sync-prompt', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isFinite(id) || id <= 0) return badRequest(c, '无效的分镜 ID')
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    logTaskStart('StoryboardAPI', 'clay-sync-prompt', { storyboardId: id, rerender: Boolean(body?.rerender) })
+    const result = await syncClaySceneToVideoPrompt(id, {
+      instruction: typeof body?.instruction === 'string' ? body.instruction.trim() : null,
+      sceneJson: body?.scene_json ?? body?.sceneJson ?? null,
+      beats: Array.isArray(body?.beats) ? body.beats : null,
+      rerender: Boolean(body?.rerender),
+    })
+    logTaskSuccess('StoryboardAPI', 'clay-sync-prompt', {
+      storyboardId: id,
+      promptLen: result.video_prompt.length,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '白模预演反写视频提示词失败')
+  }
+})
+
+// POST /storyboards/:id/prelay-audio — 外部 Agent「SeedAudio 原声先行」接口（先生成母带 WAV + 字幕时间戳，再驱动本地 Blender 白模）
+app.post('/:id/prelay-audio', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isFinite(id) || id <= 0) return badRequest(c, '无效的分镜 ID')
+  const body = await c.req.json().catch(() => ({}))
+  const rawMode = String(body?.mode || '').trim()
+  const mode = rawMode === 'seedaudio' || rawMode === 'seed_audio'
+    ? 'seed_audio'
+    : rawMode === 'tts_foley'
+      ? 'tts_foley'
+      : 'auto'
+  const customPrompt = typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : undefined
+  const rawRefChars = body?.reference_characters ?? body?.referenceCharacters
+  const referenceCharacterNames = Array.isArray(rawRefChars)
+    ? rawRefChars.map((x: any) => String(x || '').trim()).filter(Boolean)
+    : undefined
+  const rawSpeechRate = body?.speech_rate ?? body?.speechRate
+  const speechRate = rawSpeechRate !== undefined && rawSpeechRate !== null && rawSpeechRate !== '' && Number.isFinite(Number(rawSpeechRate))
+    ? Number(rawSpeechRate)
+    : undefined
+  const includeBgm = Boolean(body?.include_bgm ?? body?.includeBgm)
+  const rawBgmStyle = body?.bgm_style ?? body?.bgmStyle
+  const bgmStyle = typeof rawBgmStyle === 'string' && rawBgmStyle.trim() ? rawBgmStyle.trim() : undefined
+  try {
+    const result = await generateStoryboardPrelayAudio(id, {
+      mode,
+      customPrompt,
+      referenceCharacterNames,
+      speechRate,
+      includeBgm,
+      bgmStyle,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    logTaskError('StoryboardAPI', 'prelay-audio', err)
+    return badRequest(c, err?.message || 'SeedAudio 原声预录失败')
+  }
+})
+
+// POST /storyboards/:id/clay-render/dub — 为单镜白模混入「角色对白 + 物理动作音效」（可选由 SeedAudio 同步生成原生 BGM）
+app.post('/:id/clay-render/dub', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isFinite(id) || id <= 0) return badRequest(c, '无效的分镜 ID')
+  const body = await c.req.json().catch(() => ({}))
+  const rawMode = String(body?.mode || '').trim()
+  const mode = rawMode === 'seedaudio' || rawMode === 'seed_audio'
+    ? 'seed_audio'
+    : rawMode === 'tts_foley'
+      ? 'tts_foley'
+      : 'auto'
+  const rawRefVideo = String(body?.ref_video ?? body?.refVideo ?? '').trim()
+  const refVideo = rawRefVideo === 'none' || rawRefVideo === 'always' ? rawRefVideo : 'auto'
+  const customPrompt = typeof body?.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : undefined
+  const rawRefChars = body?.reference_characters ?? body?.referenceCharacters
+  const referenceCharacterNames = Array.isArray(rawRefChars)
+    ? rawRefChars.map((x: any) => String(x || '').trim()).filter(Boolean)
+    : undefined
+  const rawSpeechRate = body?.speech_rate ?? body?.speechRate
+  const speechRate = rawSpeechRate !== undefined && rawSpeechRate !== null && rawSpeechRate !== '' && Number.isFinite(Number(rawSpeechRate))
+    ? Number(rawSpeechRate)
+    : undefined
+  const includeBgm = Boolean(body?.include_bgm ?? body?.includeBgm)
+  const rawBgmStyle = body?.bgm_style ?? body?.bgmStyle
+  const bgmStyle = typeof rawBgmStyle === 'string' && rawBgmStyle.trim() ? rawBgmStyle.trim() : undefined
+  try {
+    logTaskStart('StoryboardAPI', 'clay-dub', {
+      storyboardId: id,
+      mode,
+      refVideo,
+      speechRate,
+      includeBgm,
+      ...(includeBgm ? { bgmStyle: bgmStyle || 'auto' } : {}),
+      hasCustomPrompt: Boolean(customPrompt),
+      refCharCount: referenceCharacterNames?.length ?? 0,
+    })
+    const result = await dubStoryboardClayAudio(id, { mode, refVideo, customPrompt, referenceCharacterNames, speechRate, includeBgm, bgmStyle })
+    logTaskSuccess('StoryboardAPI', 'clay-dub', {
+      storyboardId: id,
+      engine: result.engine,
+      usedVideoRef: result.used_video_ref,
+      dialogueCount: result.dialogue_count,
+      sfxCount: result.sfx_count,
+      hasBgm: result.has_bgm,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    logTaskError('StoryboardAPI', 'clay-dub', err)
+    return badRequest(c, err?.message || '白模配音配声失败')
+  }
+})
+
+// DELETE /storyboards/:id/clay-render — 清除当前分镜绑定的白模预演参考素材
+app.delete('/:id/clay-render', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isFinite(id) || id <= 0) return badRequest(c, '无效的分镜 ID')
+  try {
+    const result = await clearStoryboardClayRender(id)
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '清除白模预演失败')
+  }
+})
+
 // DELETE /storyboards/:id
 app.delete('/:id', async (c) => {
   const id = Number(c.req.param('id'))
-  logTaskStart('StoryboardAPI', 'delete', { storyboardId: id })
+  const keepNumbers = c.req.query('keep_numbers') === 'true'
+  const [existing] = await db.select({ episodeId: schema.storyboards.episodeId })
+    .from(schema.storyboards)
+    .where(eq(schema.storyboards.id, id))
+  logTaskStart('StoryboardAPI', 'delete', { storyboardId: id, episodeId: existing?.episodeId })
   await db.delete(schema.storyboardCharacters).where(eq(schema.storyboardCharacters.storyboardId, id))
   await db.delete(schema.storyboardProps).where(eq(schema.storyboardProps.storyboardId, id))
   await db.delete(schema.storyboards).where(eq(schema.storyboards.id, id))
-  logTaskSuccess('StoryboardAPI', 'delete', { storyboardId: id })
+  if (existing?.episodeId && !keepNumbers) {
+    await compactEpisodeStoryboardNumbers(existing.episodeId)
+  }
+  logTaskSuccess('StoryboardAPI', 'delete', { storyboardId: id, episodeId: existing?.episodeId })
   return success(c)
 })
 

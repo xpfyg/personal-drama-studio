@@ -71,6 +71,7 @@ test('Tuotu Office relay has a dedicated brand panel separated from custom AI co
 
   assert.match(settings, /tuotu-brand-panel/)
   assert.match(settings, /拓途办公/)
+  assert.match(settings, /model:\s*\[\s*'happywan',\s*'happywan-prime'/)
   assert.match(settings, /customCfgs = computed\(\(\) => cfgs\.value\.filter\(c => !isTokensatuConfig\(c\)\)\)/)
   assert.match(settings, /customByType\(st\.type\)/)
   assert.match(modelSelect, /hasTuotuOptions/)

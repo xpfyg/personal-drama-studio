@@ -9,7 +9,7 @@
  */
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
-import { desc, eq } from 'drizzle-orm'
+import { desc, eq, inArray } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { badRequest, notFound, now, success } from '../utils/response.js'
 import {
@@ -122,6 +122,35 @@ app.delete('/sessions/:id', async (c) => {
   await db.delete(schema.assistantMessages).where(eq(schema.assistantMessages.sessionId, id))
   await db.delete(schema.assistantSessions).where(eq(schema.assistantSessions.id, id))
   return success(c, { deleted_id: id })
+})
+
+// DELETE /assistant/sessions?drama_id=...&keep_id=... — 批量清空历史会话
+app.delete('/sessions', async (c) => {
+  const dramaIdParam = c.req.query('drama_id')
+  const keepIdParam = c.req.query('keep_id')
+  const dramaId = dramaIdParam ? Number(dramaIdParam) : null
+  const keepId = keepIdParam ? Number(keepIdParam) : null
+
+  const rows = dramaId && Number.isFinite(dramaId) && dramaId > 0
+    ? await db.select({ id: schema.assistantSessions.id }).from(schema.assistantSessions).where(eq(schema.assistantSessions.dramaId, dramaId))
+    : await db.select({ id: schema.assistantSessions.id }).from(schema.assistantSessions)
+
+  const targetIds = rows
+    .map(r => r.id)
+    .filter(id => !(keepId && Number.isFinite(keepId) && id === keepId))
+
+  if (targetIds.length > 0) {
+    for (const id of targetIds) {
+      abortSessionRun(id)
+    }
+    await db.delete(schema.assistantMessages).where(inArray(schema.assistantMessages.sessionId, targetIds))
+    await db.delete(schema.assistantSessions).where(inArray(schema.assistantSessions.id, targetIds))
+  }
+
+  return success(c, {
+    deleted_count: targetIds.length,
+    deleted_ids: targetIds,
+  })
 })
 
 // POST /assistant/documents/upload — 上传并解析本地小说/剧本文档（.txt/.md/.docx/.pdf/.rtf/.html）

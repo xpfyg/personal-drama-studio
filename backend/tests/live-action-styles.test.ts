@@ -27,9 +27,9 @@ test('stylePresetSeeds places live-urban and live-western at top with cinema & s
 
   for (const seed of [stylePresetSeeds[0], stylePresetSeeds[1]]) {
     assert.match(seed.prompt, /ARRI Alexa/i)
-    assert.match(seed.prompt, /original non-celebrity/i)
-    assert.match(seed.prompt, /avoid 3D CGI render/i)
-    assert.match(seed.prompt, /avoid real celebrity lookalike/i)
+    assert.match(seed.prompt, /原创非明星/)
+    assert.match(seed.prompt, /严禁3D CG渲染感/)
+    assert.match(seed.prompt, /严禁撞脸真实明星/)
   }
 
   // Remaining 8 presets shifted to sortOrder 3..10
@@ -82,14 +82,15 @@ test('getDramaStyleInfo resolves seeded live-action presets from SQLite', async 
   assert.equal(urbanInfo.style, 'live-urban')
   assert.equal(urbanInfo.isLiveAction, true)
   assert.equal(urbanInfo.liveVariant, 'urban')
-  assert.match(urbanInfo.prompt, /East Asian television drama actor casting/i)
+  assert.match(urbanInfo.prompt, /东亚真人影视演员/)
   assert.equal(await getDramaStylePrompt(urbanDrama.id), urbanInfo.prompt)
 
   const westernInfo = await getDramaStyleInfo(westernDrama.id)
   assert.equal(westernInfo.style, 'live-western')
   assert.equal(westernInfo.isLiveAction, true)
   assert.equal(westernInfo.liveVariant, 'western')
-  assert.match(westernInfo.prompt, /ReelShort and DramaBox/i)
+  assert.match(westernInfo.prompt, /ReelShort 与 DramaBox/)
+  assert.match(westernInfo.prompt, /欧美真人演员/)
 
   const animeInfo = await getDramaStyleInfo(animeDrama.id)
   assert.equal(animeInfo.style, 'anime')

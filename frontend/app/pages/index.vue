@@ -12,6 +12,10 @@
           <button class="btn btn-icon btn-ghost tour-help-btn" :title="t('tour.helpTitle')" @click="startTour('index', INDEX_TOUR, t)">
             <CircleHelp :size="16" :stroke-width="1.8" />
           </button>
+          <button class="btn btn-secondary btn-lg" @click="navigateTo('/replace')">
+            <Sparkles :size="16" :stroke-width="1.9" />
+            {{ t('layout.nav.replace') }}
+          </button>
           <button class="btn btn-primary btn-lg" @click="openCreateDialog">
             <Plus :size="16" :stroke-width="2.2" />
             {{ t('index.create') }}

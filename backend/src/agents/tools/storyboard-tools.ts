@@ -15,6 +15,8 @@ import { captureStoryboardsSnapshot } from '../../services/snapshots.js'
 import { getStylingsByCharacterIds } from '../../services/character-stylings.js'
 import { diversifyUniformDurations, resolveEpisodeVideoCapability } from '../../services/video-model-capabilities.js'
 import { ensureSequenceConsistentStagingPlans, parseStagingJson, type StagingPlanSpec } from '../../services/storyboard-pipeline.js'
+import { assertChineseDirectorialText } from '../../services/prompt-language-guard.js'
+import { CLAY_CHARACTER_PALETTE, describeClayArchetypeZh, describeClayColorZh } from '../../services/clay-render.js'
 
 async function validateVideoPromptVoices(prompt: string | undefined, dramaId: number, characterIds: number[] = []) {
   if (!prompt?.includes('#')) return
@@ -191,30 +193,42 @@ const readStoryboardContext = createTool({
     const existingStoryboards = await db.select().from(schema.storyboards)
       .where(eq(schema.storyboards.episodeId, episodeId))
 
-    const visibleCharRows = chars
+    const activeDramaCharsSorted = chars
       .filter(c => !c.deletedAt)
+      .sort((a, b) => ((a.sortOrder ?? 0) - (b.sortOrder ?? 0)) || (a.id - b.id))
+    const clayColorByCharId = new Map<number, string>()
+    activeDramaCharsSorted.forEach((c, idx) => {
+      clayColorByCharId.set(c.id, CLAY_CHARACTER_PALETTE[idx % CLAY_CHARACTER_PALETTE.length])
+    })
+
+    const visibleCharRows = activeDramaCharsSorted
       .filter(c => !linkedCharacterIds.size || linkedCharacterIds.has(c.id))
     const stylingsMap = await getStylingsByCharacterIds(visibleCharRows.map(c => c.id))
 
     const characters = visibleCharRows
-      .map(c => ({
-        id: c.id,
-        name: c.name,
-        role: c.role || '',
-        description: c.description || '',
-        appearance: c.appearance || '',
-        styling: c.styling || '',
-        stylings: (stylingsMap.get(c.id) || []).map(s => ({
-          id: s.id,
-          name: s.name,
-          styling: s.styling || '',
-          image_url: s.imageUrl || '',
-        })),
-        image_url: c.imageUrl || '',
-        reference_images: c.referenceImages || '',
-        has_voice: Boolean(c.voiceAudioUrl?.trim()),
-        voice_reference: c.voiceAudioUrl?.trim() ? `#${c.name}` : null,
-      }))
+      .map(c => {
+        const clayHex = clayColorByCharId.get(c.id) || CLAY_CHARACTER_PALETTE[0]
+        return {
+          id: c.id,
+          name: c.name,
+          role: c.role || '',
+          description: c.description || '',
+          appearance: c.appearance || '',
+          styling: c.styling || '',
+          stylings: (stylingsMap.get(c.id) || []).map(s => ({
+            id: s.id,
+            name: s.name,
+            styling: s.styling || '',
+            image_url: s.imageUrl || '',
+          })),
+          image_url: c.imageUrl || '',
+          reference_images: c.referenceImages || '',
+          has_voice: Boolean(c.voiceAudioUrl?.trim()),
+          voice_reference: c.voiceAudioUrl?.trim() ? `#${c.name}` : null,
+          clay_color_hex: clayHex,
+          clay_color_zh: describeClayColorZh(clayHex),
+        }
+      })
 
     const scenes = scns
       .filter(s => !s.deletedAt)
@@ -271,6 +285,22 @@ const readStoryboardContext = createTool({
           last_frame_image: sb.lastFrameImage || '',
           composed_image: sb.composedImage || '',
           has_storyboard_image: Boolean(sb.composedImage?.trim()),
+          has_clay_video: Boolean(sb.clayVideoUrl?.trim()),
+          clay_video_url: sb.clayVideoUrl || '',
+          clay_actors: (() => {
+            if (!sb.claySceneJson) return []
+            try {
+              const parsed = JSON.parse(sb.claySceneJson)
+              if (!Array.isArray(parsed?.characters)) return []
+              return parsed.characters.map((c: any) => ({
+                name: String(c?.name || ''),
+                color_zh: describeClayColorZh(c?.color),
+                archetype_zh: describeClayArchetypeZh(c?.archetype),
+              }))
+            } catch {
+              return []
+            }
+          })(),
           video_prompt: sb.videoPrompt || '',
         }
       }))
@@ -291,6 +321,10 @@ const readStoryboardContext = createTool({
         max_duration_sec: videoCap.maxDurationSec,
         recommended_max_sec: videoCap.recommendedMaxSec,
         max_reference_images: videoCap.maxReferenceImages,
+        supports_long_take_merge: videoCap.supportsLongTakeMerge,
+        long_take_sweet_spot_sec: videoCap.longTakeSweetSpotSec || null,
+        clay_previs_sweet_spot_sec: videoCap.clayPrevisSweetSpotSec || null,
+        clay_previs_max_sec: videoCap.clayPrevisMaxSec || Math.min(30, videoCap.maxDurationSec),
       },
       episode: {
         id: ep.id,
@@ -388,9 +422,23 @@ const saveStoryboards = createTool({
       count: storyboards.length,
       shotNumbers: storyboards.map(sb => sb.shot_number).join(','),
     })
-    // Check all voice references before replace_existing can remove the previous storyboards.
+    // Check all voice references & Chinese directorial language guardrail before replace_existing can remove the previous storyboards.
+    const [dramaScenesForGuard, dramaCharsForGuard, dramaPropsForGuard] = await Promise.all([
+      db.select({ location: schema.scenes.location }).from(schema.scenes).where(and(eq(schema.scenes.dramaId, dramaId), isNull(schema.scenes.deletedAt))),
+      db.select({ name: schema.characters.name }).from(schema.characters).where(and(eq(schema.characters.dramaId, dramaId), isNull(schema.characters.deletedAt))),
+      db.select({ name: schema.props.name }).from(schema.props).where(and(eq(schema.props.dramaId, dramaId), isNull(schema.props.deletedAt))),
+    ])
+    const knownAssetNames = [
+      ...dramaScenesForGuard.map(s => s.location),
+      ...dramaCharsForGuard.map(c => c.name),
+      ...dramaPropsForGuard.map(p => p.name),
+    ]
     for (const sb of storyboards) {
       await validateVideoPromptVoices(sb.video_prompt, dramaId, sb.character_ids)
+      assertChineseDirectorialText(sb.description, `分镜 #${sb.shot_number} 的 description`, knownAssetNames)
+      assertChineseDirectorialText(sb.atmosphere, `分镜 #${sb.shot_number} 的 atmosphere`, knownAssetNames)
+      assertChineseDirectorialText(sb.video_prompt, `分镜 #${sb.shot_number} 的 video_prompt`, knownAssetNames)
+      assertChineseDirectorialText(sb.image_prompt, `分镜 #${sb.shot_number} 的 image_prompt`, knownAssetNames)
     }
     if (replace_existing === true) {
       await captureStoryboardsSnapshot(episodeId, 'AI 重拆整集分镜前自动备份')
@@ -417,8 +465,7 @@ const saveStoryboards = createTool({
       videoModel: getVideoModelFromRC(context?.requestContext),
       videoConfigId: getVideoConfigIdFromRC(context?.requestContext),
     })
-    const [dramaRow] = await db.select().from(schema.dramas).where(eq(schema.dramas.id, dramaId))
-    const isZh = String(dramaRow?.language || 'zh').startsWith('zh')
+    const isZh = true
     const calibratedStoryboards = diversifyUniformDurations(storyboards, videoCap)
 
     // 读取当前项目的场景/角色/道具字典与前序已落库分镜的站位锚点，保证分批保存时跨批 sequence_id 仍能锁死人群与坐标
@@ -559,6 +606,19 @@ const updateStoryboard = createTool({
       storyboardId: storyboard_id,
       fields: Object.keys(fields),
     })
+
+    if (fields.description || fields.atmosphere || fields.video_prompt || fields.image_prompt) {
+      const [gScenes, gChars, gProps] = await Promise.all([
+        db.select({ location: schema.scenes.location }).from(schema.scenes).where(and(eq(schema.scenes.dramaId, dramaId), isNull(schema.scenes.deletedAt))),
+        db.select({ name: schema.characters.name }).from(schema.characters).where(and(eq(schema.characters.dramaId, dramaId), isNull(schema.characters.deletedAt))),
+        db.select({ name: schema.props.name }).from(schema.props).where(and(eq(schema.props.dramaId, dramaId), isNull(schema.props.deletedAt))),
+      ])
+      const knownNames = [...gScenes.map(s => s.location), ...gChars.map(c => c.name), ...gProps.map(p => p.name)]
+      assertChineseDirectorialText(fields.description, `分镜 #${storyboard.storyboardNumber} 的 description`, knownNames)
+      assertChineseDirectorialText(fields.atmosphere, `分镜 #${storyboard.storyboardNumber} 的 atmosphere`, knownNames)
+      assertChineseDirectorialText(fields.video_prompt, `分镜 #${storyboard.storyboardNumber} 的 video_prompt`, knownNames)
+      assertChineseDirectorialText(fields.image_prompt, `分镜 #${storyboard.storyboardNumber} 的 image_prompt`, knownNames)
+    }
 
     const currentCharacterIds = 'character_ids' in fields
       ? fields.character_ids

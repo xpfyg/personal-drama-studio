@@ -178,6 +178,44 @@ export async function collectActiveMediaReferences(keepRecentTaskDays = 7): Prom
     }
   }
 
+  // 保护替换工作室活跃项目及各集引用的媒体文件
+  const rProjects = await db.select().from(schema.replaceProjects)
+  for (const p of rProjects) {
+    addRefWithCompanions(p.sourcePath, refs)
+    addRefWithCompanions(p.sourceAudioPath, refs)
+    addRefWithCompanions(p.posterPath, refs)
+    addRefWithCompanions(p.exportPath, refs)
+    addRefWithCompanions(p.exportZipPath, refs)
+  }
+  const rEpisodes = await db.select().from(schema.replaceEpisodes)
+  for (const ep of rEpisodes) {
+    addRefWithCompanions(ep.sourcePath, refs)
+    addRefWithCompanions(ep.sourceAudioPath, refs)
+    addRefWithCompanions(ep.posterPath, refs)
+    addRefWithCompanions(ep.exportPath, refs)
+    addRefWithCompanions(ep.exportZipPath, refs)
+  }
+  const rSegments = await db.select().from(schema.replaceSegments)
+  for (const s of rSegments) {
+    addRefWithCompanions(s.clipPath, refs)
+    addRefWithCompanions(s.keyframePath, refs)
+  }
+  const rChars = await db.select().from(schema.replaceCharacters)
+  for (const c of rChars) {
+    addRefWithCompanions(c.thumbPath, refs)
+    addRefWithCompanions(c.targetImagePath, refs)
+  }
+  const rScenes = await db.select().from(schema.replaceScenes)
+  for (const sc of rScenes) {
+    addRefWithCompanions(sc.thumbPath, refs)
+    addRefWithCompanions(sc.targetImagePath, refs)
+  }
+  const rTakes = await db.select().from(schema.replaceTakes)
+  for (const tk of rTakes) {
+    addRefWithCompanions(tk.rawPath, refs)
+    addRefWithCompanions(tk.normalizedPath, refs)
+  }
+
   return refs
 }
 

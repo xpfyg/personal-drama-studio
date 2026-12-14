@@ -78,6 +78,7 @@
   "layout": {
     "nav": {
       "projects": "项目",
+      "replace": "替换工作室",
       "settings": "设置"
     },
     "banner": {

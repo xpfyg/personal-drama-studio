@@ -25,15 +25,21 @@ import type {
 } from './types'
 import { joinProviderUrl } from './url'
 
-const DEFAULT_MODEL = 'seedance-2-5-260628'
+const DEFAULT_MODEL = 'happywan'
 const REF_LIMITS = { images: 9, videos: 3, audios: 3 } as const
 const WAN_REF_LIMITS = { images: 10, videos: 5, audios: 5, total: 20 } as const
+const HAPPYWAN_REF_LIMITS = { images: 50, videos: 10, audios: 10, total: 70 } as const
 const WAN_VALID_RATIOS = new Set(['adaptive', '16:9', '4:3', '1:1', '3:4', '9:16'])
+const HAPPYWAN_VALID_RATIOS = new Set(['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'])
 const WAN_PROMPT_MAX_CHARS = 20_000
 const WAN_MAX_SEED = 2_147_483_647
 
 function isSeedanceModel(model: string): boolean {
   return /^(?:doubao-)?seedance-2/i.test(model)
+}
+
+function isHappyWanModel(model: string): boolean {
+  return /^happywan(?:-[\w.]+)?$/i.test(model)
 }
 
 function isWan3Model(model: string): boolean {
@@ -226,9 +232,17 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
   }
 
   private buildWan3Request(config: AIConfig, model: string, record: VideoGenerationRecord): ProviderRequest {
+    const happyWan = isHappyWanModel(model)
+    const limits = happyWan ? HAPPYWAN_REF_LIMITS : WAN_REF_LIMITS
+    const label = happyWan ? 'HappyWan' : 'Wan 3.0'
+    const rawMode = String(record.referenceMode || '').trim().toLowerCase()
+    const isEditMode = happyWan && rawMode === 'edit'
+    const isExtendMode = happyWan && rawMode === 'extend'
+
     const wanPrompt = (record.prompt || '')
       .trim()
-      .replace(/@图片(\d+)/g, '图$1')
+      .replace(/@(?:图片|Image|图)(\d+)/gi, '图$1')
+      .replace(/(?:参考视频|@(?:Video|视频))(\d+)/gi, '视频$1')
       .replace(/音色参考音频(\d+)/g, '音频$1')
       .slice(0, WAN_PROMPT_MAX_CHARS)
 
@@ -245,13 +259,16 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
     const lastFrame = (record.lastFrameUrl || '').trim()
 
     const hasReferenceMedia = Boolean(refImages.length || refVideos.length || refAudios.length || file || link)
-    const useFrameMode = record.referenceMode !== 'reference' && Boolean(firstFrame) && !hasReferenceMedia
+    const useFrameMode = !isEditMode && !isExtendMode && rawMode !== 'reference' && Boolean(firstFrame) && !hasReferenceMedia
 
-    if (refImages.length > WAN_REF_LIMITS.images || refVideos.length > WAN_REF_LIMITS.videos || refAudios.length > WAN_REF_LIMITS.audios) {
-      throw new Error(`Wan 3.0 参考素材超限：图片≤${WAN_REF_LIMITS.images}、视频≤${WAN_REF_LIMITS.videos}、音频≤${WAN_REF_LIMITS.audios}`)
+    if (refImages.length > limits.images || refVideos.length > limits.videos || refAudios.length > limits.audios) {
+      throw new Error(`${label} 参考素材超限：图片≤${limits.images}、视频≤${limits.videos}、音频≤${limits.audios}`)
     }
     if (file && link) {
-      throw new Error('Wan 3.0 file 与 link 不能同时传入')
+      throw new Error(`${label} file 与 link 不能同时传入`)
+    }
+    if ((isEditMode || isExtendMode) && refVideos.length === 0) {
+      throw new Error(`HappyWan ${rawMode} 模式必须至少传入 1 段 reference_video`)
     }
 
     const media: Array<{ type: string; url: string }> = []
@@ -266,19 +283,25 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
       if (link) media.push({ type: 'link', url: link })
     }
 
-    if (media.length > WAN_REF_LIMITS.total) {
-      throw new Error(`Wan 3.0 input.media 最多 ${WAN_REF_LIMITS.total} 项`)
+    if (media.length > limits.total) {
+      throw new Error(`${label} input.media 最多 ${limits.total} 项`)
     }
     if (!wanPrompt && media.length === 0) {
-      throw new Error('Wan 3.0 全能参考模式需要至少一个参考素材或 prompt')
+      throw new Error(`${label} 全能参考模式需要至少一个参考素材或 prompt`)
     }
 
     const rawRes = String(record.resolution || '').trim().toLowerCase()
     const resolution = rawRes === '480p' ? '480P' : (rawRes === '1080p' || rawRes === '2k') ? '1080P' : '720P'
     const rawRatio = String(record.aspectRatio || '').trim()
-    const ratio = WAN_VALID_RATIOS.has(rawRatio) ? rawRatio : 'adaptive'
+    const validRatios = happyWan ? HAPPYWAN_VALID_RATIOS : WAN_VALID_RATIOS
+    const ratio = (isEditMode || isExtendMode)
+      ? 'adaptive'
+      : (validRatios.has(rawRatio) ? rawRatio : 'adaptive')
     const rawDur = record.duration === null || record.duration === undefined ? 5 : Number(record.duration)
-    const duration = rawDur === -1 ? -1 : Math.min(30, Math.max(2, Math.round(Number.isFinite(rawDur) ? rawDur : 5)))
+    const maxDur = happyWan ? 45 : 30
+    const duration = isEditMode
+      ? -1
+      : (rawDur === -1 ? -1 : Math.min(maxDur, Math.max(2, Math.round(Number.isFinite(rawDur) ? rawDur : 5))))
     const audio = record.generateAudio !== 0 && record.generateAudio !== false
     const promptExtend = record.promptExtend === null || record.promptExtend === undefined
       ? true
@@ -290,8 +313,16 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
       ratio,
       duration,
       audio,
-      prompt_extend: promptExtend,
       watermark,
+    }
+    if (happyWan) {
+      if (isEditMode || isExtendMode) {
+        parameters.reference_task_type = rawMode
+      } else if (rawMode === 'reference' && (refImages.length || refVideos.length || refAudios.length)) {
+        parameters.reference_task_type = 'reference'
+      }
+    } else {
+      parameters.prompt_extend = promptExtend
     }
     if (record.seed !== null && record.seed !== undefined) {
       const seed = Number(record.seed)

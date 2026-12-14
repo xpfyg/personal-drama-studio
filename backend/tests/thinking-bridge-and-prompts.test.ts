@@ -239,15 +239,14 @@ test('assembled agent instructions across zh/en/ja/ko have zero legacy 3s or sin
     assert.match(sbInstructions, /180°/, `storyboard_breaker (${lang}) should include 180° axis continuity`)
     assert.match(pgInstructions, /\[0s-/, `prompt_generator (${lang}) should specify dynamic [0s-...] timecodes`)
 
-    // Dramaturgy upgrades present in script_rewriter
-    if (lang === 'zh') {
-      assert.match(srInstructions, /OC 魅力/)
-      assert.match(srInstructions, /晚进早出/)
-      assert.match(srInstructions, /潜台词/)
-    } else if (lang === 'en') {
-      assert.match(srInstructions, /OC Charm Switches/)
-      assert.match(srInstructions, /Enter Late, Leave Early/)
-      assert.match(srInstructions, /Subtext/)
+    // Dramaturgy upgrades present in script_rewriter across ALL languages (unified Chinese base + target-market dual-track directive)
+    assert.match(srInstructions, /OC 魅力/)
+    assert.match(srInstructions, /晚进早出/)
+    assert.match(srInstructions, /潜台词/)
+    if (lang !== 'zh') {
+      assert.match(srInstructions, /目标市场本土化与双轨语言规范/)
+      assert.match(sbInstructions, /目标市场本土化与双轨语言规范/)
+      assert.match(pgInstructions, /目标市场本土化与双轨语言规范/)
     }
   }
 })

@@ -17,6 +17,7 @@ import { logTaskProgress, logTaskSuccess } from '../../utils/task-logger.js'
 import { getStylingsByCharacterIds } from '../../services/character-stylings.js'
 import { getDramaStyleInfo } from '../../services/style-preset.js'
 import { getDramaId, getEpisodeId } from '../context.js'
+import { assertChineseDirectorialText } from '../../services/prompt-language-guard.js'
 
 // ─── 关联辅助 ────────────────────────────────────────────────
 async function linkCharToEpisode(episodeId: number, characterId: number) {
@@ -258,6 +259,13 @@ const saveDedupCharacters = createTool({
     const ids = requireIds(context)
     if ('error' in ids) return ids
     const { episodeId, dramaId } = ids
+    for (const char of characters) {
+      assertChineseDirectorialText(char.appearance, `角色「${char.name}」的 appearance`, [char.name])
+      assertChineseDirectorialText(char.styling, `角色「${char.name}」的 styling`, [char.name])
+      for (const st of char.stylings || []) {
+        assertChineseDirectorialText(st.styling, `角色「${char.name}」造型卡「${st.name}」的 styling`, [char.name, st.name])
+      }
+    }
     const ts = now()
     const results = { created: 0, merged: 0, stylings_created: 0, stylings_updated: 0 }
     logTaskProgress('ExtractTool', 'save-characters-begin', {
@@ -347,6 +355,10 @@ const saveDedupScenes = createTool({
     const ids = requireIds(context)
     if ('error' in ids) return ids
     const { episodeId, dramaId } = ids
+    for (const scene of scenes) {
+      assertChineseDirectorialText(scene.prompt, `场景「${scene.location}」的 prompt`, [scene.location])
+      assertChineseDirectorialText(scene.lighting, `场景「${scene.location}」的 lighting`, [scene.location])
+    }
     const ts = now()
     const results = { created: 0, reused: 0 }
     logTaskProgress('ExtractTool', 'save-scenes-begin', {
@@ -450,6 +462,9 @@ const saveDedupProps = createTool({
     const ids = requireIds(context)
     if ('error' in ids) return ids
     const { episodeId, dramaId } = ids
+    for (const prop of props) {
+      assertChineseDirectorialText(prop.description, `道具「${prop.name}」的 description`, [prop.name])
+    }
     const ts = now()
     const results = { created: 0, merged: 0 }
     logTaskProgress('ExtractTool', 'save-props-begin', {

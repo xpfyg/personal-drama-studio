@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { and, eq, isNull } from 'drizzle-orm'
+import { and, asc, eq, isNull } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { success, notFound, badRequest, now } from '../utils/response.js'
 import { toSnakeCaseArray, toSnakeCase } from '../utils/transform.js'
@@ -21,6 +21,11 @@ import {
 } from '../services/video-chain.js'
 import { captureScriptSnapshot, captureStoryboardsSnapshot, listEpisodeSnapshots, restoreEpisodeSnapshot, type SnapshotType } from '../services/snapshots.js'
 import { getStylingsByCharacterIds, serializeCharactersWithStylings } from '../services/character-stylings.js'
+import {
+  buildDramaClayColorRegistry,
+  mergeEpisodeClayAnimatic,
+} from '../services/clay-render.js'
+import { dubEpisodeClayAudio, generateEpisodePrelayAudio } from '../services/clay-audio.js'
 
 const app = new Hono()
 
@@ -188,7 +193,7 @@ app.post('/:id/generate-storyboard-images', async (c) => {
 
   const sbs = await db.select().from(schema.storyboards)
     .where(eq(schema.storyboards.episodeId, id))
-    .orderBy(schema.storyboards.storyboardNumber)
+    .orderBy(asc(schema.storyboards.storyboardNumber), asc(schema.storyboards.id))
 
   const requestedIds: number[] | null = Array.isArray(body.storyboard_ids) && body.storyboard_ids.length
     ? body.storyboard_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
@@ -298,6 +303,88 @@ app.post('/:id/video-chain-cancel', async (c) => {
   return success(c, cancelEpisodeVideoChain(id))
 })
 
+// POST /episodes/:id/prelay-audio — 外部 Agent 整集「SeedAudio 原声先行」批量预录（返回每镜 WAV + 字幕时间戳，供本地 Blender 驱动白模）
+app.post('/:id/prelay-audio', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, id))
+  if (!ep) return notFound(c, '剧集不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const rawMode = String(body?.mode || '').trim()
+  const mode = rawMode === 'seedaudio' || rawMode === 'seed_audio'
+    ? 'seed_audio'
+    : rawMode === 'tts_foley'
+      ? 'tts_foley'
+      : 'auto'
+  const rawSpeechRate = body?.speech_rate ?? body?.speechRate
+  const speechRate = rawSpeechRate !== undefined && rawSpeechRate !== null && rawSpeechRate !== '' && Number.isFinite(Number(rawSpeechRate))
+    ? Number(rawSpeechRate)
+    : undefined
+  const includeBgm = Boolean(body?.include_bgm ?? body?.includeBgm)
+  const rawBgmStyle = body?.bgm_style ?? body?.bgmStyle
+  const bgmStyle = typeof rawBgmStyle === 'string' && rawBgmStyle.trim() ? rawBgmStyle.trim() : undefined
+  const rawSbIds = body?.storyboard_ids ?? body?.storyboardIds
+  const storyboardIds = Array.isArray(rawSbIds)
+    ? rawSbIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : undefined
+  try {
+    const res = await generateEpisodePrelayAudio(id, { storyboardIds, mode, speechRate, includeBgm, bgmStyle })
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '整集 SeedAudio 原声预录失败')
+  }
+})
+
+// POST /episodes/:id/dub-clay — 为整集白模逐镜配「角色对白 + 物理动作音效」（可选由 SeedAudio 同步生成原生 BGM）
+app.post('/:id/dub-clay', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, id))
+  if (!ep) return notFound(c, '剧集不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const rawMode = String(body?.mode || '').trim()
+  const mode = rawMode === 'seedaudio' || rawMode === 'seed_audio'
+    ? 'seed_audio'
+    : rawMode === 'tts_foley'
+      ? 'tts_foley'
+      : 'auto'
+  const rawRefVideo = String(body?.ref_video ?? body?.refVideo ?? '').trim()
+  const refVideo = rawRefVideo === 'none' || rawRefVideo === 'always' ? rawRefVideo : 'auto'
+  const rawSpeechRate = body?.speech_rate ?? body?.speechRate
+  const speechRate = rawSpeechRate !== undefined && rawSpeechRate !== null && rawSpeechRate !== '' && Number.isFinite(Number(rawSpeechRate))
+    ? Number(rawSpeechRate)
+    : undefined
+  const includeBgm = Boolean(body?.include_bgm ?? body?.includeBgm)
+  const rawBgmStyle = body?.bgm_style ?? body?.bgmStyle
+  const bgmStyle = typeof rawBgmStyle === 'string' && rawBgmStyle.trim() ? rawBgmStyle.trim() : undefined
+  const rawSbIds = body?.storyboard_ids ?? body?.storyboardIds
+  const storyboardIds = Array.isArray(rawSbIds)
+    ? rawSbIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : undefined
+  try {
+    const res = await dubEpisodeClayAudio(id, { storyboardIds, mode, refVideo, speechRate, includeBgm, bgmStyle })
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '整集白模配声失败')
+  }
+})
+
+// POST /episodes/:id/merge-clay-animatic — 将整集已生成的 3D 白模预演拼接为单条整集白模粗剪片 MP4（可选仅在预览轨叠加侧链闪避 BGM）
+app.post('/:id/merge-clay-animatic', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, id))
+  if (!ep) return notFound(c, '剧集不存在')
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const res = await mergeEpisodeClayAnimatic(id, {
+      withBgm: Boolean(body?.with_bgm ?? body?.withBgm),
+      bgmId: body?.bgm_id != null ? Number(body.bgm_id) : (body?.bgmId != null ? Number(body.bgmId) : null),
+      bgmVolume: body?.bgm_volume != null ? Number(body.bgm_volume) : (body?.bgmVolume != null ? Number(body.bgmVolume) : undefined),
+    })
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '整集白模粗剪合并失败')
+  }
+})
+
 // GET /episodes/:id/storyboard-rewrite-status — 查询当前正在自动执行 VLM 看图重写视频提示词的分镜 ID
 app.get('/:id/storyboard-rewrite-status', async (c) => {
   const id = Number(c.req.param('id'))
@@ -312,7 +399,7 @@ app.get('/:episode_id/storyboards', async (c) => {
   const episodeId = Number(c.req.param('episode_id'))
   const rows = await db.select().from(schema.storyboards)
     .where(eq(schema.storyboards.episodeId, episodeId))
-    .orderBy(schema.storyboards.storyboardNumber)
+    .orderBy(asc(schema.storyboards.storyboardNumber), asc(schema.storyboards.id))
 
   const links = await db.select().from(schema.storyboardCharacters)
   const charIdsByStoryboard = new Map<number, number[]>()
@@ -335,6 +422,12 @@ app.get('/:episode_id/storyboards', async (c) => {
     arr.push(link.propId)
     propIdsByStoryboard.set(link.storyboardId, arr)
   }
+
+  const [epRow] = await db.select({ dramaId: schema.episodes.dramaId }).from(schema.episodes).where(eq(schema.episodes.id, episodeId))
+  const dramaCharsForColor = epRow
+    ? (await db.select().from(schema.characters).where(and(eq(schema.characters.dramaId, epRow.dramaId), isNull(schema.characters.deletedAt))))
+    : []
+  const { charColorById } = buildDramaClayColorRegistry(dramaCharsForColor)
 
   const episodeCharLinks = await db.select().from(schema.episodeCharacters)
     .where(eq(schema.episodeCharacters.episodeId, episodeId))
@@ -374,6 +467,7 @@ app.get('/:episode_id/storyboards', async (c) => {
           selected_styling_id: activeStyling ? activeStyling.id : null,
           selected_styling_name: activeStyling ? activeStyling.name : null,
           effective_image_url: activeStyling ? (activeStyling.imageUrl || '') : (ch.imageUrl || ''),
+          clay_color: charColorById.get(ch.id) || null,
         }
       })
     const boundProps = allProps
@@ -401,6 +495,7 @@ app.get('/:episode_id/storyboards', async (c) => {
       prev_tail_gate: seqMeta?.prev_tail_gate || { allowed: false, reason: 'first_shot' },
       sequence_info: seqMeta?.sequence_info || null,
       is_complex_blocking: isComplexBlocking,
+      has_clay_video: Boolean(row.clayVideoUrl?.trim()),
     }
   }))
 })
@@ -490,8 +585,10 @@ app.get('/:id/pipeline-status', async (c) => {
   const sbs = await db.select().from(schema.storyboards).where(eq(schema.storyboards.episodeId, episodeId))
   const merges = await db.select().from(schema.videoMerges).where(eq(schema.videoMerges.episodeId, episodeId))
 
-  const sbsWithImage = sbs.filter(s => s.composedImage)
-  const sbsWithVideo = sbs.filter(s => s.videoUrl)
+  const activeSbs = sbs.filter(s => !s.deletedAt)
+  const sbsWithImage = activeSbs.filter(s => s.composedImage)
+  const sbsWithClay = activeSbs.filter(s => s.clayVideoUrl)
+  const sbsWithVideo = activeSbs.filter(s => s.videoUrl)
   const latestMerge = merges[merges.length - 1]
 
   function stepStatus(done: boolean, partial?: boolean) {
@@ -506,9 +603,10 @@ app.get('/:id/pipeline-status', async (c) => {
       script_rewrite: { status: ep.scriptContent ? 'done' : (ep.content ? 'ready' : 'pending') },
       extract_characters: { status: stepStatus(chars.length > 0), count: chars.length },
       extract_scenes: { status: stepStatus(scenes.length > 0), count: scenes.length },
-      extract_storyboards: { status: stepStatus(sbs.length > 0), count: sbs.length },
-      generate_images: { status: stepStatus(sbsWithImage.length === sbs.length && sbs.length > 0, sbsWithImage.length > 0), completed: sbsWithImage.length, total: sbs.length },
-      generate_videos: { status: stepStatus(sbsWithVideo.length === sbs.length && sbs.length > 0, sbsWithVideo.length > 0), completed: sbsWithVideo.length, total: sbs.length },
+      extract_storyboards: { status: stepStatus(activeSbs.length > 0), count: activeSbs.length },
+      generate_clay_previs: { status: stepStatus(sbsWithClay.length === activeSbs.length && activeSbs.length > 0, sbsWithClay.length > 0), completed: sbsWithClay.length, total: activeSbs.length },
+      generate_images: { status: stepStatus(sbsWithImage.length === activeSbs.length && activeSbs.length > 0, sbsWithImage.length > 0), completed: sbsWithImage.length, total: activeSbs.length },
+      generate_videos: { status: stepStatus(sbsWithVideo.length === activeSbs.length && activeSbs.length > 0, sbsWithVideo.length > 0), completed: sbsWithVideo.length, total: activeSbs.length },
       merge_episode: { status: latestMerge?.status === 'completed' ? 'done' : (latestMerge ? latestMerge.status : 'pending'), merged_url: latestMerge?.mergedUrl },
     },
   })

@@ -320,11 +320,13 @@ async function synthesizeWithConfig(
 ): Promise<{ buffer: Buffer; ext: 'mp3' | 'wav'; modelUsed: string }> {
   const provider = cfg.provider.toLowerCase()
   if (provider === 'volcengine') {
-    const arkPrompt = `[00:00-00:05] Pure dry human voice recording, studio clean vocal, strictly no background music, no sound effects, no echo. Speaker persona (${voicePrompt}): "${sampleText}"`
+    const hasCjk = /[\u4e00-\u9fff]/.test(`${voicePrompt} ${sampleText}`)
+    const arkPrompt = hasCjk
+      ? `录音棚近讲纯净人声干声，严格无背景音乐、无环境音效、无混响。说话人（${voicePrompt}）清晰自然地说道：[0.2s:4.6s]“${sampleText}”`
+      : `Studio close-mic pure dry human vocal recording, strictly no background music, no sound effects, no reverb. Speaker (${voicePrompt}) says clearly and naturally: [0.2s:4.6s]"${sampleText}"`
     const res = await runVolcengineArkAudioTask(cfg, {
       prompt: arkPrompt,
       preferStem: 'dialogue',
-      durationSec: 5,
       outputFormat: 'mp3',
     })
     return { buffer: res.buffer, ext: res.ext, modelUsed: res.model }
@@ -441,4 +443,62 @@ export async function designAndBindCharacterVoice(
     voice_prompt: voicePrompt,
     sample_text: sampleText,
   }
+}
+
+/**
+ * 为白模预演配声等场景合成单句角色台词（不做 2.0s 最短时长报错或 4.6s 音色卡截断），
+ * 自动沿用角色人设声线并走多 TTS 配置容灾。
+ */
+export async function synthesizeDialogueLineViaActiveTts(params: {
+  speakerName: string
+  character?: typeof schema.characters.$inferSelect | null
+  emotionHint?: string
+  text: string
+  configId?: number
+}): Promise<{ buffer: Buffer; ext: 'mp3' | 'wav'; provider: string; model: string }> {
+  const cleanText = String(params.text || '').trim()
+  if (!cleanText) throw new Error('台词文本为空，无法合成语音')
+
+  const candidateConfigs = await listActiveTtsConfigs(params.configId)
+  if (!candidateConfigs.length) {
+    throw new Error('未配置启用的音色设计（TTS）服务，请先在「设置 → AI 服务 → 音色设计」中添加并启用模型')
+  }
+
+  const basePersona = params.character
+    ? buildDefaultVoicePrompt(params.character)
+    : `${params.speakerName}，自然清晰、富有影视戏剧表现力的中文对话人声，录音棚近讲纯净干声，无背景音乐与混响。`
+  const emotion = String(params.emotionHint || '').trim()
+  const voicePrompt = emotion
+    ? `${basePersona} 当句表演要求：${emotion}。严格只朗读给出的台词原文，不增字不改字。`
+    : `${basePersona} 严格只朗读给出的台词原文，不增字不改字。`
+
+  let lastError: any = null
+  for (let i = 0; i < candidateConfigs.length; i++) {
+    const cfg = candidateConfigs[i]
+    try {
+      const res = await synthesizeWithConfig(cfg, voicePrompt, cleanText)
+      return {
+        buffer: res.buffer,
+        ext: res.ext,
+        provider: cfg.provider.toLowerCase(),
+        model: res.modelUsed,
+      }
+    } catch (err: any) {
+      lastError = err
+      const isFailoverEligible =
+        err instanceof VolcengineModelNotOpenError ||
+        /(ModelNotOpen|404|503|502|No available channel)/i.test(String(err?.message || ''))
+      if (isFailoverEligible && i < candidateConfigs.length - 1) {
+        logTaskWarn('ClayAudioTTS', 'provider-failover', {
+          speaker: params.speakerName,
+          failedProvider: cfg.provider,
+          nextProvider: candidateConfigs[i + 1].provider,
+          error: err?.message,
+        })
+        continue
+      }
+      throw err
+    }
+  }
+  throw lastError || new Error(`角色「${params.speakerName}」台词合成失败`)
 }

@@ -20,6 +20,7 @@ import crypto from 'crypto'
 import { execFileSync } from 'child_process'
 import { fileURLToPath } from 'url'
 import { cosPut } from './cos-upload.mjs'
+import { syncReleaseSkills } from './sync-release-skills.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DESKTOP = path.resolve(__dirname, '..')
@@ -101,7 +102,11 @@ const buildFeed = async (baseUrl) => {
 // GitHub 版(沿用 make-update-feed 的 base-url 约定)
 const ghFeed = await buildFeed(`https://github.com/${GITHUB_REPO}/releases/download/${tag}`)
 fs.writeFileSync(path.join(RELEASE, 'latest.json'), JSON.stringify(ghFeed, null, 2))
-if (!skipGh) execFileSync('gh', ['release', 'upload', tag, '--repo', GITHUB_REPO, path.join(RELEASE, 'latest.json'), '--clobber'], { stdio: 'inherit' })
+if (!skipGh) {
+  execFileSync('gh', ['release', 'upload', tag, '--repo', GITHUB_REPO, path.join(RELEASE, 'latest.json'), '--clobber'], { stdio: 'inherit' })
+  // 同步最新 .agents/skills 到公开分发仓库 main 分支（供外部 Agent 一键更新与 npx skills 使用）
+  syncReleaseSkills({ repo: GITHUB_REPO, tag })
+}
 
 if (enableCos) {
   // COS 版(桶内固定路径 latest.json,可选国内源入口)

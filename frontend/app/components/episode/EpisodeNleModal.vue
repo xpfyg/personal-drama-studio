@@ -273,11 +273,12 @@
         <main class="jy-center">
           <div ref="monitorStageWrapEl" class="jy-monitor-wrap">
             <div class="jy-monitor-canvas" :style="{ aspectRatio: monitorCssRatio }">
-              <!-- 双缓冲无缝视频层 -->
+              <!-- 双缓冲无缝视频层（实时响应镜像/关键帧缩放平移/透明度/动态微特效/调色） -->
               <video
                 ref="videoAEl"
                 class="jy-video-layer"
                 :class="{ visible: activeSlot === 'A' }"
+                :style="activeSlot === 'A' ? activeVideoVisualStyle : undefined"
                 playsinline
                 preload="auto"
                 @ended="onActiveVideoEnded('A')"
@@ -286,13 +287,16 @@
                 ref="videoBEl"
                 class="jy-video-layer"
                 :class="{ visible: activeSlot === 'B' }"
+                :style="activeSlot === 'B' ? activeVideoVisualStyle : undefined"
                 playsinline
                 preload="auto"
                 @ended="onActiveVideoEnded('B')"
               />
 
-              <!-- 实时淡黑过渡层（匹配 FFmpeg fade_black） -->
+              <!-- 实时淡黑 / 闪白 / 悬疑暗角叠加层（匹配 FFmpeg 转场与特效） -->
               <div class="jy-fade-layer" :style="{ opacity: fadeBlackOpacity }" />
+              <div v-if="flashWhiteOpacity > 0.01" class="jy-flash-layer" :style="{ opacity: flashWhiteOpacity }" />
+              <div v-if="vignetteOpacity > 0.01" class="jy-vignette-layer" :style="{ opacity: vignetteOpacity }" />
 
               <!-- 1:1 实时动态字幕叠加层（支持画面上双击直接改台词） -->
               <div
@@ -332,6 +336,9 @@
                 <span v-if="activeClipInfo" class="jy-hud-pill mono">
                   #{{ String(activeClipInfo.clip.storyboardNumber).padStart(2, '0') }}
                   · {{ activeClipInfo.clip.speed }}x
+                  <template v-if="activeClipInfo.clip.reverse"> · 倒放</template>
+                  <template v-if="activeClipInfo.clip.mirror"> · 镜像</template>
+                  <template v-if="activeClipInfo.isFrozenTail"> · 定格</template>
                 </span>
                 <span v-if="isLiveDucking" class="jy-hud-pill is-duck">
                   {{ isZh ? 'BGM 闪避中' : 'Ducking' }}
@@ -439,13 +446,44 @@
 
             <div class="jy-field">
               <div class="jy-field-row">
-                <span>{{ isZh ? '播放倍速' : 'Speed' }}</span>
+                <span>{{ isZh ? '播放倍速与方向' : 'Speed & Direction' }}</span>
                 <span class="mono">{{ selectedVideo.speed.toFixed(2) }}x</span>
               </div>
               <input type="range" min="0.5" max="2.0" step="0.05" :value="selectedVideo.speed" @input="updateSelectedVideoField('speed', Number(($event.target as HTMLInputElement).value))" />
               <div class="jy-preset-chips">
                 <button v-for="sp in [0.75, 1.0, 1.15, 1.25, 1.5]" :key="sp" type="button" :class="['jy-chip', Math.abs(selectedVideo.speed - sp) < 0.01 && 'on']" @click="updateSelectedVideoField('speed', sp)">
                   {{ sp }}x
+                </button>
+              </div>
+              <div class="jy-grid-2" style="margin-top:6px">
+                <button
+                  type="button"
+                  :class="['jy-btn jy-btn-xs', selectedVideo.reverse && 'is-active']"
+                  :title="isZh ? '将本镜视频与原声倒放' : 'Reverse video & audio'"
+                  @click="toggleSelectedVideoBool('reverse')"
+                >
+                  ⇄ {{ isZh ? '视频倒放' : 'Reverse' }}
+                </button>
+                <button
+                  type="button"
+                  :class="['jy-btn jy-btn-xs', selectedVideo.mirror && 'is-active']"
+                  :title="isZh ? '水平镜像翻转画面（专治左右跳轴）' : 'Horizontal mirror flip'"
+                  @click="toggleSelectedVideoBool('mirror')"
+                >
+                  ⇋ {{ isZh ? '水平镜像' : 'Mirror' }}
+                </button>
+              </div>
+            </div>
+
+            <div class="jy-field">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '片尾定格延长 (Freeze)' : 'Freeze Tail' }}</span>
+                <span class="mono">+{{ (selectedVideo.freezeTailSec || 0).toFixed(1) }}s</span>
+              </div>
+              <input type="range" min="0" max="5.0" step="0.1" :value="selectedVideo.freezeTailSec || 0" @input="updateSelectedVideoField('freezeTailSec', Number(($event.target as HTMLInputElement).value))" />
+              <div class="jy-preset-chips">
+                <button v-for="fz in [0, 0.8, 1.5, 2.5]" :key="fz" type="button" :class="['jy-chip', Math.abs((selectedVideo.freezeTailSec || 0) - fz) < 0.05 && 'on']" @click="updateSelectedVideoField('freezeTailSec', fz)">
+                  {{ fz === 0 ? (isZh ? '关闭' : 'Off') : `+${fz}s` }}
                 </button>
               </div>
             </div>
@@ -456,14 +494,158 @@
                 <span class="mono">{{ Math.round((selectedVideo.volume ?? 1) * 100) }}%</span>
               </div>
               <input type="range" min="0" max="1.5" step="0.05" :value="selectedVideo.volume ?? 1" @input="updateSelectedVideoField('volume', Number(($event.target as HTMLInputElement).value))" />
+              <div class="jy-grid-2" style="margin-top:4px">
+                <label class="jy-num-field">
+                  <span>{{ isZh ? 'J-Cut 提前(s)' : 'J-Cut(s)' }}</span>
+                  <input type="number" step="0.05" min="0" max="1.5" :value="selectedVideo.audioLeadInSec || 0" @change="updateSelectedVideoField('audioLeadInSec', Number(($event.target as HTMLInputElement).value))" />
+                </label>
+                <label class="jy-num-field">
+                  <span>{{ isZh ? 'L-Cut 延后(s)' : 'L-Cut(s)' }}</span>
+                  <input type="number" step="0.05" min="0" max="2.0" :value="selectedVideo.audioTailOutSec || 0" @change="updateSelectedVideoField('audioTailOutSec', Number(($event.target as HTMLInputElement).value))" />
+                </label>
+              </div>
             </div>
 
             <div class="jy-field">
-              <span>{{ isZh ? '入场转场' : 'Transition In' }}</span>
+              <div class="jy-field-row">
+                <span>{{ isZh ? '入场转场 (11 种)' : 'Transition In' }}</span>
+                <span v-if="selectedVideo.transitionIn !== 'cut'" class="mono">{{ (selectedVideo.transitionSec || 0.28).toFixed(2) }}s</span>
+              </div>
               <select class="jy-input" :value="selectedVideo.transitionIn" @change="updateSelectedVideoTransition(($event.target as HTMLSelectElement).value)">
                 <option value="cut">{{ isZh ? '硬切 (Hard Cut)' : 'Hard Cut' }}</option>
-                <option value="fade_black">{{ isZh ? '淡黑呼吸 (0.25s)' : 'Fade Black (0.25s)' }}</option>
+                <option value="fade_black">{{ isZh ? '淡黑呼吸 (Fade Black)' : 'Fade Black' }}</option>
+                <option value="flash_white">{{ isZh ? '闪白冲击 (Flash White)' : 'Flash White' }}</option>
+                <option value="blur_in">{{ isZh ? '模糊渐清 (Blur In)' : 'Blur In' }}</option>
+                <option value="zoom_in">{{ isZh ? '推镜冲入 (Zoom In)' : 'Zoom In' }}</option>
+                <option value="dissolve">{{ isZh ? '交叉叠化 (Cross Dissolve)' : 'Cross Dissolve' }}</option>
+                <option value="wipe_left">{{ isZh ? '向左擦除 (Wipe Left)' : 'Wipe Left' }}</option>
+                <option value="wipe_right">{{ isZh ? '向右擦除 (Wipe Right)' : 'Wipe Right' }}</option>
+                <option value="slide_left">{{ isZh ? '左侧滑入 (Slide Left)' : 'Slide Left' }}</option>
+                <option value="slide_right">{{ isZh ? '右侧滑入 (Slide Right)' : 'Slide Right' }}</option>
+                <option value="circle_open">{{ isZh ? '圆形展开 (Circle Open)' : 'Circle Open' }}</option>
               </select>
+              <input
+                v-if="selectedVideo.transitionIn !== 'cut'"
+                type="range"
+                min="0.1"
+                max="0.6"
+                step="0.05"
+                :value="selectedVideo.transitionSec || 0.28"
+                @input="updateSelectedVideoField('transitionSec', Number(($event.target as HTMLInputElement).value))"
+              />
+            </div>
+
+            <div class="jy-field">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '画面动态微特效' : 'Video Effect' }}</span>
+                <span v-if="selectedVideo.videoEffect && selectedVideo.videoEffect !== 'none'" class="mono">{{ (selectedVideo.effectIntensity ?? 1).toFixed(1) }}</span>
+              </div>
+              <select class="jy-input" :value="selectedVideo.videoEffect || 'none'" @change="updateSelectedVideoEffect(($event.target as HTMLSelectElement).value)">
+                <option value="none">{{ isZh ? '无特效' : 'None' }}</option>
+                <option value="shake">{{ isZh ? '撞击震动 (Shake)' : 'Shake' }}</option>
+                <option value="pulse_zoom">{{ isZh ? '心跳脉冲 (Pulse Zoom)' : 'Pulse Zoom' }}</option>
+                <option value="slow_push">{{ isZh ? '缓慢推近 (Slow Push)' : 'Slow Push' }}</option>
+                <option value="vignette_dark">{{ isZh ? '悬疑暗角 (Vignette)' : 'Dark Vignette' }}</option>
+              </select>
+              <input
+                v-if="selectedVideo.videoEffect && selectedVideo.videoEffect !== 'none'"
+                type="range"
+                min="0.2"
+                max="1.5"
+                step="0.1"
+                :value="selectedVideo.effectIntensity ?? 1"
+                @input="updateSelectedVideoField('effectIntensity', Number(($event.target as HTMLInputElement).value))"
+              />
+            </div>
+
+            <!-- 关键帧运镜动画 -->
+            <div class="jy-field jy-kf-box">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '关键帧运镜 (Keyframes)' : 'Keyframes' }}</span>
+                <button type="button" class="jy-btn jy-btn-xs is-kf-add" @click="addOrUpdateKeyframeAtPlayhead">
+                  ◆ {{ isZh ? '指针打帧' : '+ Keyframe' }}
+                </button>
+              </div>
+              <div class="jy-preset-chips">
+                <button type="button" class="jy-chip" @click="applyKeyframePreset('push_in')">{{ isZh ? '特写推近' : 'Push In' }}</button>
+                <button type="button" class="jy-chip" @click="applyKeyframePreset('pull_out')">{{ isZh ? '悬念拉远' : 'Pull Out' }}</button>
+                <button type="button" class="jy-chip" @click="applyKeyframePreset('pan_lr')">{{ isZh ? '横摇扫视' : 'Pan L→R' }}</button>
+                <button type="button" class="jy-chip" @click="applyKeyframePreset('snap_zoom')">{{ isZh ? '急推震惊' : 'Snap Zoom' }}</button>
+                <button type="button" class="jy-chip" @click="applyKeyframePreset('fade_in')">{{ isZh ? '渐显入场' : 'Fade In' }}</button>
+                <button v-if="selectedVideo.keyframes?.length" type="button" class="jy-chip is-danger" @click="clearClipKeyframes">{{ isZh ? '清空' : 'Clear' }}</button>
+              </div>
+
+              <div v-if="selectedVideo.keyframes?.length" class="jy-kf-list">
+                <button
+                  v-for="(kf, ki) in selectedVideo.keyframes"
+                  :key="ki"
+                  type="button"
+                  :class="['jy-kf-pill mono', selectedKfIndex === ki && 'on']"
+                  @click="selectKeyframeAt(ki)"
+                >
+                  ◆ {{ (kf.offset * (selectedVideo.timelineEndSec - selectedVideo.timelineStartSec)).toFixed(1) }}s
+                  <span>{{ kf.scale.toFixed(2) }}x</span>
+                </button>
+              </div>
+
+              <div v-if="activeSelectedKeyframe" class="jy-kf-editor">
+                <div class="jy-field-row">
+                  <span class="jy-dim">{{ isZh ? `编辑第 ${selectedKfIndex + 1} 关键帧` : `KF #${selectedKfIndex + 1}` }}</span>
+                  <button type="button" class="jy-chip is-danger" @click="removeKeyframeAt(selectedKfIndex)">{{ isZh ? '删此帧' : 'Del' }}</button>
+                </div>
+                <div class="jy-kf-slider">
+                  <span>{{ isZh ? '缩放' : 'Scale' }}</span>
+                  <input type="range" min="1.0" max="2.4" step="0.02" :value="activeSelectedKeyframe.scale" @input="updateSelectedKeyframe('scale', Number(($event.target as HTMLInputElement).value))" />
+                  <span class="mono">{{ activeSelectedKeyframe.scale.toFixed(2) }}x</span>
+                </div>
+                <div class="jy-kf-slider">
+                  <span>{{ isZh ? '水平 X' : 'Pan X' }}</span>
+                  <input type="range" min="-50" max="50" step="1" :value="activeSelectedKeyframe.x" @input="updateSelectedKeyframe('x', Number(($event.target as HTMLInputElement).value))" />
+                  <span class="mono">{{ Math.round(activeSelectedKeyframe.x) }}%</span>
+                </div>
+                <div class="jy-kf-slider">
+                  <span>{{ isZh ? '垂直 Y' : 'Pan Y' }}</span>
+                  <input type="range" min="-50" max="50" step="1" :value="activeSelectedKeyframe.y" @input="updateSelectedKeyframe('y', Number(($event.target as HTMLInputElement).value))" />
+                  <span class="mono">{{ Math.round(activeSelectedKeyframe.y) }}%</span>
+                </div>
+                <div class="jy-kf-slider">
+                  <span>{{ isZh ? '不透明' : 'Alpha' }}</span>
+                  <input type="range" min="0" max="1" step="0.05" :value="activeSelectedKeyframe.opacity ?? 1" @input="updateSelectedKeyframe('opacity', Number(($event.target as HTMLInputElement).value))" />
+                  <span class="mono">{{ Math.round((activeSelectedKeyframe.opacity ?? 1) * 100) }}%</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 单镜调色与 AIGC 去频闪 -->
+            <div class="jy-field">
+              <div class="jy-field-row">
+                <span>{{ isZh ? '画面调色与质感' : 'Color & Polish' }}</span>
+                <button type="button" class="jy-chip" @click="resetSelectedVideoColor">{{ isZh ? '重置' : 'Reset' }}</button>
+              </div>
+              <div class="jy-kf-slider">
+                <span>{{ isZh ? '亮度' : 'Bright' }}</span>
+                <input type="range" min="-0.3" max="0.3" step="0.02" :value="selectedVideo.brightness ?? 0" @input="updateSelectedVideoField('brightness', Number(($event.target as HTMLInputElement).value))" />
+                <span class="mono">{{ ((selectedVideo.brightness ?? 0) * 100).toFixed(0) }}</span>
+              </div>
+              <div class="jy-kf-slider">
+                <span>{{ isZh ? '对比' : 'Contr' }}</span>
+                <input type="range" min="0.6" max="1.5" step="0.02" :value="selectedVideo.contrast ?? 1" @input="updateSelectedVideoField('contrast', Number(($event.target as HTMLInputElement).value))" />
+                <span class="mono">{{ (selectedVideo.contrast ?? 1).toFixed(2) }}</span>
+              </div>
+              <div class="jy-kf-slider">
+                <span>{{ isZh ? '饱和' : 'Sat' }}</span>
+                <input type="range" min="0" max="1.8" step="0.05" :value="selectedVideo.saturation ?? 1" @input="updateSelectedVideoField('saturation', Number(($event.target as HTMLInputElement).value))" />
+                <span class="mono">{{ (selectedVideo.saturation ?? 1).toFixed(2) }}</span>
+              </div>
+              <div class="jy-kf-slider">
+                <span>{{ isZh ? '色温' : 'Temp' }}</span>
+                <input type="range" min="3500" max="9500" step="100" :value="selectedVideo.temperature ?? 6500" @input="updateSelectedVideoField('temperature', Number(($event.target as HTMLInputElement).value))" />
+                <span class="mono">{{ Math.round(selectedVideo.temperature ?? 6500) }}K</span>
+              </div>
+              <label class="jy-check" style="margin-top:4px">
+                <input type="checkbox" :checked="Boolean(selectedVideo.deflicker)" @change="toggleSelectedVideoBool('deflicker')" />
+                <span>{{ isZh ? 'AIGC 帧间去频闪稳光 (Deflicker)' : 'Deflicker' }}</span>
+              </label>
             </div>
 
             <div class="jy-field">
@@ -614,10 +796,25 @@
                   <input type="checkbox" v-model="timeline.ducking.enabled" @change="markDirty" />
                   <span>{{ isZh ? '开启人声侧链闪避 (Ducking)' : 'Enable Voice Ducking' }}</span>
                 </label>
+                <label class="jy-check">
+                  <input type="checkbox" :checked="timeline.loudnorm !== false" @change="timeline.loudnorm = ($event.target as HTMLInputElement).checked; markDirty()" />
+                  <span>{{ isZh ? '成片响度标准化 (-16 LUFS 防忽大忽小)' : 'Loudness Normalize (-16 LUFS)' }}</span>
+                </label>
+              </div>
+              <div class="jy-field">
+                <div class="jy-field-row">
+                  <span>{{ isZh ? '全局清晰度微锐化 (Unsharp)' : 'Global Sharpen' }}</span>
+                  <span class="mono">{{ (timeline.sharpen || 0).toFixed(1) }}</span>
+                </div>
+                <div class="jy-preset-chips">
+                  <button v-for="sh in [{ v: 0, l: '关闭' }, { v: 0.5, l: '适中' }, { v: 0.9, l: '清晰' }]" :key="sh.v" type="button" :class="['jy-chip', Math.abs((timeline.sharpen || 0) - sh.v) < 0.05 && 'on']" @click="timeline.sharpen = sh.v; markDirty()">
+                    {{ sh.l }}
+                  </button>
+                </div>
                 <p class="jy-dim jy-hint-sm">
                   {{ isZh
-                    ? '点击下方时间轴任意视频、字幕或配乐块即可精调属性；支持直接拖拽红针预览画面、拖片段边缘裁切、按 B 在指针处分割抠废帧。'
-                    : 'Click any track item to inspect. Drag the red playhead to scrub, drag clip edges to trim, press B to split.' }}
+                    ? '点击下方时间轴任意视频、字幕或配乐块即可精调属性；支持拖拽红针预监、拖边缘裁切、按 B 分割、指针一键打关键帧、视频倒放、水平镜像救跳轴与 11 种转场。'
+                    : 'Click any track item to inspect. Drag playhead to scrub, drag edges to trim, press B to split, add keyframes, reverse or mirror.' }}
                 </p>
               </div>
             </template>
@@ -710,8 +907,22 @@
                     <strong>#{{ String(clip.storyboardNumber).padStart(2, '0') }}</strong>
                     <span class="mono">{{ (clip.timelineEndSec - clip.timelineStartSec).toFixed(1) }}s</span>
                     <span v-if="clip.speed !== 1" class="jy-tag-mini">{{ clip.speed }}x</span>
-                    <span v-if="clip.transitionIn === 'fade_black'" class="jy-tag-mini">◐</span>
+                    <span v-if="clip.reverse" class="jy-tag-mini is-warn">⇄</span>
+                    <span v-if="clip.mirror" class="jy-tag-mini">⇋</span>
+                    <span v-if="clip.freezeTailSec > 0.05" class="jy-tag-mini">❄</span>
+                    <span v-if="clip.transitionIn && clip.transitionIn !== 'cut'" class="jy-tag-mini">◐</span>
+                    <span v-if="clip.keyframes?.length" class="jy-tag-mini is-kf">◆{{ clip.keyframes.length }}</span>
                   </div>
+                  <!-- 关键帧菱形节点标记 -->
+                  <button
+                    v-for="(kf, ki) in (clip.keyframes || [])"
+                    :key="`kf-${clip.id}-${ki}`"
+                    type="button"
+                    class="jy-v1-kf-dot"
+                    :style="{ left: `${Math.max(4, Math.min(96, kf.offset * 100))}%` }"
+                    :title="`关键帧 #${ki + 1} (${kf.scale.toFixed(2)}x)`"
+                    @pointerdown.stop="jumpToClipKeyframe(clip, ki)"
+                  />
                   <!-- 左右拖拽裁切把手 -->
                   <div
                     class="jy-trim-handle is-left"
@@ -893,6 +1104,7 @@ const canRedo = computed(() => redoStack.value.length > 0)
 // 选中状态
 const selectedKind = ref<'video' | 'subtitle' | 'bgm' | 'sfx' | null>(null)
 const selectedId = ref<string | null>(null)
+const selectedKfIndex = ref<number>(0)
 
 // 播放与时间轴状态
 const playheadSec = ref(0)
@@ -956,6 +1168,12 @@ const rulerTicks = computed(() => {
 const selectedVideo = computed(() =>
   selectedKind.value === 'video' ? (timeline.value?.videoClips || []).find((c: any) => c.id === selectedId.value) : null,
 )
+const activeSelectedKeyframe = computed(() => {
+  const kfs = selectedVideo.value?.keyframes
+  if (!Array.isArray(kfs) || !kfs.length) return null
+  const idx = Math.max(0, Math.min(kfs.length - 1, selectedKfIndex.value))
+  return kfs[idx] || null
+})
 const selectedSubtitle = computed(() =>
   selectedKind.value === 'subtitle' ? (timeline.value?.subtitles || []).find((s: any) => s.id === selectedId.value) : null,
 )
@@ -994,12 +1212,41 @@ const activeSfxClip = computed(() => {
 
 const isLiveDucking = computed(() => Boolean(timeline.value?.ducking?.enabled && activeBgmClip.value && activeSubtitle.value))
 
+function interpolateClipKeyframes(keyframes: any[] | undefined, progress: number) {
+  if (!Array.isArray(keyframes) || !keyframes.length) {
+    return { scale: 1, x: 0, y: 0, opacity: 1 }
+  }
+  const p = Math.max(0, Math.min(1, progress))
+  const sorted = [...keyframes].sort((a, b) => (a.offset || 0) - (b.offset || 0))
+  if (p <= sorted[0].offset) {
+    return { scale: sorted[0].scale ?? 1, x: sorted[0].x ?? 0, y: sorted[0].y ?? 0, opacity: sorted[0].opacity ?? 1 }
+  }
+  const last = sorted[sorted.length - 1]
+  if (p >= last.offset) {
+    return { scale: last.scale ?? 1, x: last.x ?? 0, y: last.y ?? 0, opacity: last.opacity ?? 1 }
+  }
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i]
+    const b = sorted[i + 1]
+    if (p >= a.offset && p <= b.offset) {
+      const t = (p - a.offset) / Math.max(0.0001, b.offset - a.offset)
+      return {
+        scale: (a.scale ?? 1) + ((b.scale ?? 1) - (a.scale ?? 1)) * t,
+        x: (a.x ?? 0) + ((b.x ?? 0) - (a.x ?? 0)) * t,
+        y: (a.y ?? 0) + ((b.y ?? 0) - (a.y ?? 0)) * t,
+        opacity: (a.opacity ?? 1) + ((b.opacity ?? 1) - (a.opacity ?? 1)) * t,
+      }
+    }
+  }
+  return { scale: 1, x: 0, y: 0, opacity: 1 }
+}
+
 const fadeBlackOpacity = computed(() => {
   const info = activeClipInfo.value
   if (!info || !timeline.value) return 0
   const { clip, index } = info
   const localT = playheadSec.value - clip.timelineStartSec
-  const clipDur = clip.timelineEndSec - clip.timelineStartSec
+  const clipDur = Math.max(0.1, clip.timelineEndSec - clip.timelineStartSec)
   if (clip.transitionIn === 'fade_black' && clip.transitionSec > 0.05 && localT < clip.transitionSec) {
     return Math.max(0, Math.min(1, 1 - localT / clip.transitionSec))
   }
@@ -1009,19 +1256,110 @@ const fadeBlackOpacity = computed(() => {
   return 0
 })
 
-function getClipInfoAt(t: number): { clip: any; index: number; sourceTime: number } | null {
+const flashWhiteOpacity = computed(() => {
+  const info = activeClipInfo.value
+  if (!info) return 0
+  const { clip } = info
+  const localT = playheadSec.value - clip.timelineStartSec
+  if (clip.transitionIn === 'flash_white' && clip.transitionSec > 0.05 && localT < clip.transitionSec) {
+    return Math.max(0, Math.min(1, 1 - localT / clip.transitionSec))
+  }
+  return 0
+})
+
+const vignetteOpacity = computed(() => {
+  const clip = activeClipInfo.value?.clip
+  if (!clip || clip.videoEffect !== 'vignette_dark') return 0
+  return Math.max(0.2, Math.min(1, 0.55 * (clip.effectIntensity ?? 1)))
+})
+
+const activeVideoVisualStyle = computed(() => {
+  const info = activeClipInfo.value
+  if (!info) return {}
+  const { clip } = info
+  const clipDur = Math.max(0.1, clip.timelineEndSec - clip.timelineStartSec)
+  const localT = Math.max(0, Math.min(clipDur, playheadSec.value - clip.timelineStartSec))
+  const progress = localT / clipDur
+
+  const kf = interpolateClipKeyframes(clip.keyframes, progress)
+  let scale = kf.scale
+  let txPct = kf.scale > 1.001 ? ((kf.scale - 1) / (2 * kf.scale)) * kf.x * 2 : 0
+  let tyPct = kf.scale > 1.001 ? ((kf.scale - 1) / (2 * kf.scale)) * kf.y * 2 : 0
+  let opacity = kf.opacity
+
+  // 实时预览入场缩放/模糊/微特效
+  const intensity = clip.effectIntensity ?? 1
+  if (!clip.keyframes?.length) {
+    if (clip.transitionIn === 'zoom_in' && clip.transitionSec > 0.05 && localT < clip.transitionSec) {
+      scale *= 1.18 - 0.18 * (localT / clip.transitionSec)
+    }
+    if (clip.videoEffect === 'slow_push') {
+      scale *= 1 + 0.08 * intensity * progress
+    } else if (clip.videoEffect === 'pulse_zoom') {
+      scale *= 1 + 0.045 * intensity * Math.abs(Math.sin(localT * 5.4))
+    }
+  }
+  if (clip.videoEffect === 'shake') {
+    scale *= 1.05
+    txPct += 1.4 * intensity * Math.sin(localT * 36)
+    tyPct += 1.4 * intensity * Math.cos(localT * 29)
+  }
+
+  const transforms: string[] = []
+  if (clip.mirror) transforms.push('scaleX(-1)')
+  if (Math.abs(scale - 1) > 0.002 || Math.abs(txPct) > 0.05 || Math.abs(tyPct) > 0.05) {
+    transforms.push(`scale(${scale.toFixed(4)}) translate(${txPct.toFixed(2)}%, ${tyPct.toFixed(2)}%)`)
+  }
+
+  const filters: string[] = []
+  const bright = clip.brightness ?? 0
+  const cont = clip.contrast ?? 1
+  const sat = clip.saturation ?? 1
+  if (Math.abs(bright) >= 0.005) filters.push(`brightness(${(1 + bright).toFixed(2)})`)
+  if (Math.abs(cont - 1) >= 0.005) filters.push(`contrast(${cont.toFixed(2)})`)
+  if (Math.abs(sat - 1) >= 0.005) filters.push(`saturate(${sat.toFixed(2)})`)
+  const tempK = clip.temperature ?? 6500
+  if (tempK < 6400) {
+    const warm = Math.min(0.45, ((6500 - tempK) / 3000) * 0.45)
+    filters.push(`sepia(${warm.toFixed(2)})`)
+  } else if (tempK > 6600) {
+    const coolDeg = Math.min(24, ((tempK - 6500) / 3000) * 24)
+    filters.push(`hue-rotate(${coolDeg.toFixed(1)}deg)`)
+  }
+  if (clip.transitionIn === 'blur_in' && clip.transitionSec > 0.05 && localT < clip.transitionSec) {
+    const blurPx = (1 - localT / clip.transitionSec) * 8
+    filters.push(`blur(${blurPx.toFixed(1)}px)`)
+  }
+  if (clip.transitionIn === 'dissolve' && clip.transitionSec > 0.05 && localT < clip.transitionSec) {
+    opacity *= Math.max(0.15, localT / clip.transitionSec)
+  }
+
+  return {
+    ...(transforms.length ? { transform: transforms.join(' ') } : {}),
+    ...(filters.length ? { filter: filters.join(' ') } : {}),
+    ...(opacity < 0.995 ? { opacity: opacity.toFixed(3) } : {}),
+  }
+})
+
+function getClipInfoAt(t: number): { clip: any; index: number; sourceTime: number; isFrozenTail: boolean } | null {
   const clips = timeline.value?.videoClips || []
   if (!clips.length) return null
   for (let i = 0; i < clips.length; i++) {
     const c = clips[i]
     if (t >= c.timelineStartSec - 0.001 && (t < c.timelineEndSec || i === clips.length - 1)) {
       const clampedLocal = Math.max(0, Math.min(c.timelineEndSec - c.timelineStartSec, t - c.timelineStartSec))
-      const sourceTime = Math.min(c.outSec, c.inSec + clampedLocal * (c.speed || 1))
-      return { clip: c, index: i, sourceTime }
+      const speed = c.speed || 1
+      const playDur = Math.max(0.1, (c.outSec - c.inSec) / speed)
+      const isFrozenTail = clampedLocal > playDur + 0.005
+      const playLocal = Math.min(clampedLocal, playDur)
+      const sourceTime = c.reverse
+        ? Math.max(c.inSec, c.outSec - playLocal * speed)
+        : Math.min(c.outSec, c.inSec + playLocal * speed)
+      return { clip: c, index: i, sourceTime, isFrozenTail }
     }
   }
   const last = clips[clips.length - 1]
-  return { clip: last, index: clips.length - 1, sourceTime: last.outSec }
+  return { clip: last, index: clips.length - 1, sourceTime: last.reverse ? last.inSec : last.outSec, isFrozenTail: false }
 }
 
 function formatTimecode(sec: number, withMs = false): string {
@@ -1083,7 +1421,9 @@ function recomputeLocalClock() {
     c.inSec = Math.round(Math.max(0, Math.min(Number(c.inSec) || 0, srcDur - 0.3)) * 1000) / 1000
     c.outSec = Math.round(Math.max(c.inSec + 0.3, Math.min(Number(c.outSec) || srcDur, srcDur)) * 1000) / 1000
     c.speed = Math.round(Math.max(0.5, Math.min(2.0, Number(c.speed) || 1)) * 1000) / 1000
-    const effDur = (c.outSec - c.inSec) / c.speed
+    const freezeTail = Math.round(Math.max(0, Math.min(5.0, Number(c.freezeTailSec) || 0)) * 1000) / 1000
+    c.freezeTailSec = freezeTail > 0 ? freezeTail : undefined
+    const effDur = (c.outSec - c.inSec) / c.speed + freezeTail
     c.timelineStartSec = Math.round(cursor * 1000) / 1000
     c.timelineEndSec = Math.round((cursor + effDur) * 1000) / 1000
     cursor = c.timelineEndSec
@@ -1223,8 +1563,10 @@ function syncMonitorFrame(targetMasterSec: number, forcePlay = false) {
     if (Math.abs(activeEl.currentTime - sourceTime) > 0.06) {
       try { activeEl.currentTime = sourceTime } catch {}
     }
-    if (forcePlay || isPlaying.value) {
+    if ((forcePlay || isPlaying.value) && !clip.reverse && !info.isFrozenTail) {
       void activeEl.play().catch(() => {})
+    } else if (!activeEl.paused) {
+      activeEl.pause()
     }
   }
 
@@ -1315,13 +1657,21 @@ function startPlayback() {
     } else if (curInfo) {
       const el = getActiveVideoEl()
       if (el && el.readyState >= 2) {
-        if (el.paused) void el.play().catch(() => {})
-        // 若视频播放时钟偏移过大则温和校准
-        if (Math.abs(el.currentTime - curInfo.sourceTime) > 0.25) {
-          try { el.currentTime = curInfo.sourceTime } catch {}
+        if (curInfo.clip.reverse || curInfo.isFrozenTail) {
+          if (!el.paused) el.pause()
+          if (Math.abs(el.currentTime - curInfo.sourceTime) > 0.03) {
+            try { el.currentTime = curInfo.sourceTime } catch {}
+          }
+        } else {
+          if (el.paused) void el.play().catch(() => {})
+          // 若视频播放时钟偏移过大则温和校准
+          if (Math.abs(el.currentTime - curInfo.sourceTime) > 0.25) {
+            try { el.currentTime = curInfo.sourceTime } catch {}
+          }
         }
       }
       syncBgmAudio(true)
+      syncSfxAudio(true)
     }
 
     rafId = requestAnimationFrame(step)
@@ -1604,13 +1954,14 @@ function splitAtPlayhead() {
   }
   pushHistory()
   const splitPt = Math.round(sourceTime * 1000) / 1000
-  const partA = { ...clip, id: `${clip.id}-a-${Date.now().toString(36).slice(-3)}`, outSec: splitPt }
+  const partA = { ...clip, id: `${clip.id}-a-${Date.now().toString(36).slice(-3)}`, outSec: splitPt, freezeTailSec: undefined, keyframes: undefined }
   const partB = {
     ...clip,
     id: `${clip.id}-b-${Date.now().toString(36).slice(-3)}`,
     inSec: splitPt,
     transitionIn: 'cut',
     transitionSec: 0,
+    keyframes: undefined,
   }
   timeline.value.videoClips.splice(index, 1, partA, partB)
   recomputeLocalClock()
@@ -1658,19 +2009,161 @@ function moveSelectedClip(dir: -1 | 1) {
   seekTo(item.timelineStartSec + 0.02)
 }
 
-function updateSelectedVideoField(field: 'inSec' | 'outSec' | 'speed' | 'volume', val: number) {
+function updateSelectedVideoField(
+  field: 'inSec' | 'outSec' | 'speed' | 'volume' | 'freezeTailSec' | 'audioLeadInSec' | 'audioTailOutSec' | 'transitionSec' | 'effectIntensity' | 'brightness' | 'contrast' | 'saturation' | 'temperature',
+  val: number,
+) {
   if (!selectedVideo.value || !Number.isFinite(val)) return
   pushHistory()
   selectedVideo.value[field] = val
-  recomputeLocalClock()
+  if (field === 'inSec' || field === 'outSec' || field === 'speed' || field === 'freezeTailSec') {
+    recomputeLocalClock()
+  } else {
+    dirty.value = true
+  }
+  syncMonitorFrame(playheadSec.value)
+}
+
+function toggleSelectedVideoBool(field: 'reverse' | 'mirror' | 'deflicker') {
+  if (!selectedVideo.value) return
+  pushHistory()
+  selectedVideo.value[field] = !selectedVideo.value[field]
+  dirty.value = true
   syncMonitorFrame(playheadSec.value)
 }
 
 function updateSelectedVideoTransition(val: string) {
   if (!selectedVideo.value) return
   pushHistory()
-  selectedVideo.value.transitionIn = val === 'fade_black' ? 'fade_black' : 'cut'
-  selectedVideo.value.transitionSec = val === 'fade_black' ? 0.25 : 0
+  selectedVideo.value.transitionIn = val || 'cut'
+  selectedVideo.value.transitionSec = val === 'cut' ? 0 : (selectedVideo.value.transitionSec || 0.28)
+  dirty.value = true
+}
+
+function updateSelectedVideoEffect(val: string) {
+  if (!selectedVideo.value) return
+  pushHistory()
+  selectedVideo.value.videoEffect = val || 'none'
+  if (val !== 'none' && !selectedVideo.value.effectIntensity) {
+    selectedVideo.value.effectIntensity = 1.0
+  }
+  dirty.value = true
+}
+
+function resetSelectedVideoColor() {
+  if (!selectedVideo.value) return
+  pushHistory()
+  selectedVideo.value.brightness = 0
+  selectedVideo.value.contrast = 1
+  selectedVideo.value.saturation = 1
+  selectedVideo.value.temperature = 6500
+  selectedVideo.value.deflicker = false
+  dirty.value = true
+}
+
+function addOrUpdateKeyframeAtPlayhead() {
+  const clip = selectedVideo.value
+  if (!clip) return
+  const clipDur = Math.max(0.1, clip.timelineEndSec - clip.timelineStartSec)
+  const offset = Math.round(Math.max(0, Math.min(1, (playheadSec.value - clip.timelineStartSec) / clipDur)) * 1000) / 1000
+  const interp = interpolateClipKeyframes(clip.keyframes, offset)
+  pushHistory()
+  const list = Array.isArray(clip.keyframes) ? [...clip.keyframes] : []
+  const existingIdx = list.findIndex((k: any) => Math.abs((k.offset || 0) - offset) < 0.025)
+  const kf = {
+    offset,
+    scale: Math.round(interp.scale * 100) / 100,
+    x: Math.round(interp.x),
+    y: Math.round(interp.y),
+    opacity: Math.round(interp.opacity * 100) / 100,
+  }
+  if (existingIdx >= 0) {
+    list[existingIdx] = kf
+    selectedKfIndex.value = existingIdx
+  } else {
+    list.push(kf)
+    list.sort((a: any, b: any) => a.offset - b.offset)
+    selectedKfIndex.value = list.indexOf(kf)
+  }
+  clip.keyframes = list
+  dirty.value = true
+  toast.success(isZh.value ? `已在 ${(offset * clipDur).toFixed(1)}s 打上关键帧` : 'Keyframe added')
+}
+
+function applyKeyframePreset(preset: 'push_in' | 'pull_out' | 'pan_lr' | 'snap_zoom' | 'fade_in') {
+  const clip = selectedVideo.value
+  if (!clip) return
+  pushHistory()
+  const presets: Record<string, Array<{ offset: number; scale: number; x: number; y: number; opacity: number }>> = {
+    push_in: [
+      { offset: 0, scale: 1.0, x: 0, y: 0, opacity: 1 },
+      { offset: 1, scale: 1.28, x: 0, y: 0, opacity: 1 },
+    ],
+    pull_out: [
+      { offset: 0, scale: 1.28, x: 0, y: 0, opacity: 1 },
+      { offset: 1, scale: 1.0, x: 0, y: 0, opacity: 1 },
+    ],
+    pan_lr: [
+      { offset: 0, scale: 1.18, x: 35, y: 0, opacity: 1 },
+      { offset: 1, scale: 1.18, x: -35, y: 0, opacity: 1 },
+    ],
+    snap_zoom: [
+      { offset: 0, scale: 1.0, x: 0, y: 0, opacity: 1 },
+      { offset: 0.35, scale: 1.36, x: 0, y: 0, opacity: 1 },
+      { offset: 1, scale: 1.4, x: 0, y: 0, opacity: 1 },
+    ],
+    fade_in: [
+      { offset: 0, scale: 1.08, x: 0, y: 0, opacity: 0 },
+      { offset: 0.25, scale: 1.0, x: 0, y: 0, opacity: 1 },
+      { offset: 1, scale: 1.0, x: 0, y: 0, opacity: 1 },
+    ],
+  }
+  clip.keyframes = presets[preset]
+  selectedKfIndex.value = 0
+  dirty.value = true
+}
+
+function clearClipKeyframes() {
+  if (!selectedVideo.value) return
+  pushHistory()
+  selectedVideo.value.keyframes = undefined
+  selectedKfIndex.value = 0
+  dirty.value = true
+}
+
+function selectKeyframeAt(index: number) {
+  const clip = selectedVideo.value
+  if (!clip || !Array.isArray(clip.keyframes) || !clip.keyframes[index]) return
+  selectedKfIndex.value = index
+  const clipDur = Math.max(0.1, clip.timelineEndSec - clip.timelineStartSec)
+  seekTo(clip.timelineStartSec + clip.keyframes[index].offset * clipDur)
+}
+
+function jumpToClipKeyframe(clip: any, index: number) {
+  selectedKind.value = 'video'
+  selectedId.value = clip.id
+  selectedKfIndex.value = index
+  const kf = clip.keyframes?.[index]
+  if (kf) {
+    const clipDur = Math.max(0.1, clip.timelineEndSec - clip.timelineStartSec)
+    seekTo(clip.timelineStartSec + kf.offset * clipDur)
+  }
+}
+
+function removeKeyframeAt(index: number) {
+  const clip = selectedVideo.value
+  if (!clip || !Array.isArray(clip.keyframes)) return
+  pushHistory()
+  clip.keyframes.splice(index, 1)
+  if (!clip.keyframes.length) clip.keyframes = undefined
+  selectedKfIndex.value = Math.max(0, Math.min((clip.keyframes?.length || 1) - 1, index - 1))
+  dirty.value = true
+}
+
+function updateSelectedKeyframe(field: 'scale' | 'x' | 'y' | 'opacity', val: number) {
+  const kf = activeSelectedKeyframe.value
+  if (!kf || !Number.isFinite(val)) return
+  kf[field] = val
   dirty.value = true
 }
 
@@ -2657,4 +3150,92 @@ onBeforeUnmount(() => {
 .jy-hint-sm { font-size: 11px; line-height: 1.5; margin: 4px 0 0; }
 .jy-empty-hint { font-size: 11.5px; text-align: center; padding: 16px 0; }
 .jy-hidden { display: none; }
+
+/* 新增：闪白/暗角叠加层、关键帧编辑区与时间轴菱形节点 */
+.jy-flash-layer {
+  position: absolute;
+  inset: 0;
+  background: #ffffff;
+  pointer-events: none;
+  z-index: 4;
+}
+.jy-vignette-layer {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at center, transparent 42%, rgba(0, 0, 0, 0.85) 100%);
+  pointer-events: none;
+  z-index: 3;
+}
+.jy-kf-box {
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+.jy-btn.is-kf-add {
+  background: rgba(250, 204, 21, 0.14);
+  border-color: rgba(250, 204, 21, 0.4);
+  color: #fde047;
+}
+.jy-kf-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.jy-kf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  border: 1px solid rgba(250, 204, 21, 0.3);
+  background: rgba(250, 204, 21, 0.08);
+  color: #fef08a;
+  cursor: pointer;
+}
+.jy-kf-pill.on {
+  background: #eab308;
+  border-color: #eab308;
+  color: #0f172a;
+  font-weight: 700;
+}
+.jy-kf-editor {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.jy-kf-slider {
+  display: grid;
+  grid-template-columns: 44px 1fr 40px;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: #cbd5e1;
+}
+.jy-chip.is-danger {
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+}
+.jy-tag-mini.is-warn { color: #fbbf24; }
+.jy-tag-mini.is-kf { color: #fde047; }
+.jy-v1-kf-dot {
+  position: absolute;
+  bottom: 4px;
+  width: 8px;
+  height: 8px;
+  transform: translateX(-50%) rotate(45deg);
+  background: #facc15;
+  border: 1px solid #0f172a;
+  padding: 0;
+  cursor: pointer;
+  z-index: 6;
+}
+.jy-v1-kf-dot:hover {
+  transform: translateX(-50%) rotate(45deg) scale(1.3);
+}
 </style>

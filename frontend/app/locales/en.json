@@ -78,6 +78,7 @@
   "layout": {
     "nav": {
       "projects": "Projects",
+      "replace": "Replace Studio",
       "settings": "Settings"
     },
     "banner": {

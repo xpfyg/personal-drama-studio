@@ -129,3 +129,25 @@ export function applyBannedWords(text: string, list = getBannedWords()) {
   const remaining = list.filter(({ word, replace }) => !replace && out.includes(word)).map(w => w.word)
   return { text: out, replaced, remaining }
 }
+
+// ===== 工作台内置悬浮助手开关（默认关闭，打开则悬浮） =====
+const FLOATING_ASSISTANT_KEY = 'floating_assistant_enabled'
+export const DEFAULT_FLOATING_ASSISTANT_ENABLED = false
+
+export function getFloatingAssistantEnabled(): boolean {
+  const row = db.select().from(schema.appSettings)
+    .where(eq(schema.appSettings.key, FLOATING_ASSISTANT_KEY))
+    .get()
+  if (!row) return DEFAULT_FLOATING_ASSISTANT_ENABLED
+  return row.value === 'true' || row.value === '1'
+}
+
+export function setFloatingAssistantEnabled(enabled: boolean): boolean {
+  const next = Boolean(enabled)
+  const value = next ? 'true' : 'false'
+  db.insert(schema.appSettings)
+    .values({ key: FLOATING_ASSISTANT_KEY, value, updatedAt: now() })
+    .onConflictDoUpdate({ target: schema.appSettings.key, set: { value, updatedAt: now() } })
+    .run()
+  return next
+}

@@ -6,7 +6,8 @@ import { generateImage, generateVideo, recoverVideoTask } from '../services/gene
 import { safeTaskError } from '../services/video-download.js'
 import { getActiveConfig, getConfigById } from '../services/ai.js'
 import { getDramaStylePrompt } from '../services/style-preset.js'
-import { resolveStoryboardVoiceReferences } from '../services/character-voice-references.js'
+import { resolveStoryboardVoicesWithAudioClayFallback } from '../services/character-voice-references.js'
+import { applyAudioClayVideoGuard } from '../services/clay-audio.js'
 import {
   buildAnchoredStoryboardSheetPrompt,
   collectStoryboardAssetContext,
@@ -111,9 +112,19 @@ function validateVideoRequest(body: any, provider?: string, model?: string): str
   const file = Boolean(body.file_url)
   const link = Boolean(body.link_url)
 
-  const isWan3 = (provider || '').toLowerCase() === 'aliyun'
-    || /^(?:wan3\.0-video|happywan)/i.test(String(model || body?.model || '').trim())
-  if (isWan3) {
+  const modelStr = String(model || body?.model || '').trim()
+  const isHappyWan = /^happywan(?:-[\w.]+)?$/i.test(modelStr)
+  const isWan3 = isHappyWan || (provider || '').toLowerCase() === 'aliyun' || /^wan3\.0-video/i.test(modelStr)
+  if (isHappyWan) {
+    if (imgs > 50 || vids > 10 || auds > 10) return 'HappyWan 参考素材超限：图片≤50、视频≤10、音频≤10'
+    if (last && !first) return 'HappyWan 尾帧必须与首帧同时传入'
+    if (file && link) return 'HappyWan file 与 link 不能同时传入'
+    if ((first || last) && (imgs + vids + auds > 0 || file || link)) {
+      return 'HappyWan 的 first_frame/last_frame 不能与 reference_image/reference_video/reference_audio/file/link 混用'
+    }
+    const total = imgs + vids + auds + Number(first) + Number(last) + Number(file) + Number(link)
+    if (total > 70) return 'HappyWan input.media 最多 70 项'
+  } else if (isWan3) {
     if (imgs > 10 || vids > 5 || auds > 5) return 'Wan 3.0 参考素材超限：图片≤10、视频≤5、音频≤5'
     if (last && !first) return 'Wan 3.0 尾帧必须与首帧同时传入'
     if (file && link) return 'Wan 3.0 file 与 link 不能同时传入'
@@ -181,8 +192,12 @@ app.post('/', async (c) => {
     }
 
     if (type === 'video' && videoBody) {
-      // 当调用方显式开启 chain_prev_tail=true 时，自动提取上一镜尾帧并将衔接上下文写入本镜 prompt & 参考图
-      if (body.storyboard_id && body.chain_prev_tail === true) {
+      const hasBoundRefVideo = Array.isArray(videoBody.reference_video_urls) && videoBody.reference_video_urls.length > 0
+      if (hasBoundRefVideo && videoBody.prompt) {
+        videoBody.prompt = stripPrevTailContinuityLine(String(videoBody.prompt || ''))
+      }
+      // 当调用方显式开启 chain_prev_tail=true 且未绑定 3D 白模视频时，自动提取上一镜尾帧并将衔接上下文写入本镜 prompt & 参考图
+      if (body.storyboard_id && body.chain_prev_tail === true && !hasBoundRefVideo) {
         try {
           const synced = await syncNextShotPromptWithPrevTail(Number(body.storyboard_id), {
             visionModel: body.vision_model || undefined,
@@ -198,11 +213,11 @@ app.post('/', async (c) => {
             if (tailIdx > 0 && synced.updated) {
               const promptBase = String(videoBody.prompt || '').trim()
               const firstLine = synced.video_prompt.split('\n')[0] || ''
-              const resolvedFirstLine = firstLine.replace(/@(?!图片\d+)(?:上一镜尾帧|PrevTail)/g, `@图片${tailIdx}上一镜尾帧`)
+              const resolvedFirstLine = firstLine.replace(/@(?!图片\d+)(?:上一镜尾帧|PrevTail)/g, `@图片${tailIdx}（上一镜尾帧）`)
               if (firstLine && !promptBase.includes('【前镜衔接】') && !/\[Prev-Shot Continuity\]/i.test(promptBase)) {
                 videoBody.prompt = `${resolvedFirstLine}\n${promptBase}`.trim()
               } else {
-                videoBody.prompt = promptBase.replace(/@(?!图片\d+)(?:上一镜尾帧|PrevTail)/g, `@图片${tailIdx}上一镜尾帧`)
+                videoBody.prompt = promptBase.replace(/@(?!图片\d+)(?:上一镜尾帧|PrevTail)/g, `@图片${tailIdx}（上一镜尾帧）`)
               }
             }
           } else if (synced.gate_blocked) {
@@ -210,8 +225,9 @@ app.post('/', async (c) => {
           }
         } catch { /* non-blocking continuity sync */ }
       }
-      // 若分镜已保存结构化场次/站位锁（staging_json），单镜直出视频时同样注入【场次环境与站位硬锁】
-      if (body.storyboard_id && String(videoBody.prompt || '').trim()) {
+      // 若分镜已保存结构化场次/站位锁（staging_json）且未绑定 3D 白模视频，单镜直出视频时注入【场次环境与站位硬锁】；
+      // 绑定了 3D 白模视频（reference_video_urls）时由白模视频本身承担动态 3D 走位与切镜，不注入静态 2D 站位锁避免冲突
+      if (body.storyboard_id && String(videoBody.prompt || '').trim() && !hasBoundRefVideo) {
         try {
           const sbCtx = await collectStoryboardAssetContext(Number(body.storyboard_id))
           if (sbCtx.hasExplicitStaging) {
@@ -242,9 +258,23 @@ app.post('/', async (c) => {
       const effectiveModel = videoBody.model || effectiveConfig?.model
       const validationError = validateVideoRequest(videoBody, effectiveConfig?.provider, effectiveModel)
       if (validationError) return badRequest(c, validationError)
-      const voices = await resolveStoryboardVoiceReferences(String(videoBody.prompt || ''), Number(body.storyboard_id) || undefined, videoBody.reference_audio_urls)
+      const audioClayGuard = await applyAudioClayVideoGuard(
+        String(videoBody.prompt || ''),
+        Array.isArray(videoBody.reference_video_urls) ? videoBody.reference_video_urls : [],
+      )
+      videoBody.prompt = audioClayGuard.prompt
+      const maxAudioCount = /happywan|wan3/i.test(String(effectiveModel || '')) ? 6 : 3
+      const voices = await resolveStoryboardVoicesWithAudioClayFallback(
+        String(videoBody.prompt || ''),
+        Number(body.storyboard_id) || undefined,
+        videoBody.reference_audio_urls,
+        { hasAudioClay: audioClayGuard.hasAudioClay, maxAudioCount },
+      )
       videoBody.prompt = voices.prompt
       videoBody.reference_audio_urls = voices.audioUrls
+      if (audioClayGuard.hasAudioClay && videoBody.generate_audio === undefined) {
+        videoBody.generate_audio = true
+      }
       if (voices.hasVoiceReferences && videoBody.generate_audio === false) return badRequest(c, '引用角色音色时需要开启视频声音')
       const referenceError = validateVideoRequest(videoBody, effectiveConfig?.provider, effectiveModel)
       if (referenceError) return badRequest(c, referenceError)

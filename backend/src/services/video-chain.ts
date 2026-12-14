@@ -16,7 +16,8 @@ import { db, schema } from '../db/index.js'
 import { DATA_ROOT } from '../utils/paths.js'
 import { logTaskError, logTaskProgress, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
 import { getDramaStylePrompt } from './style-preset.js'
-import { resolveStoryboardVoiceReferences } from './character-voice-references.js'
+import { resolveStoryboardVoicesWithAudioClayFallback } from './character-voice-references.js'
+import { applyAudioClayVideoGuard } from './clay-audio.js'
 import { resolveEpisodeVideoCapability } from './video-model-capabilities.js'
 import {
   collectStoryboardAssetContext,
@@ -118,6 +119,7 @@ export async function assembleStoryboardVideoPayload(
   storyboardNumber: number
   prompt: string
   referenceImageUrls: string[]
+  referenceVideoUrls: string[]
   referenceAudioUrls: string[]
   duration: number
   aspectRatio: string
@@ -158,7 +160,13 @@ export async function assembleStoryboardVideoPayload(
   if (ctx.storyboard.blockingImage) {
     pushRef(ctx.storyboard.blockingImage, ['站位骨架', 'Blocking'])
   }
-  const prevTailAllowed = chainPrevTail && ctx.prevTailGate.allowed
+  const referenceVideoUrls: string[] = []
+  const clayVideoUrl = String(ctx.storyboard.clayVideoUrl || '').trim()
+  if (clayVideoUrl) {
+    referenceVideoUrls.push(clayVideoUrl)
+  }
+
+  const prevTailAllowed = chainPrevTail && !clayVideoUrl && ctx.prevTailGate.allowed
   const prevTailFrameUrl = prevTailAllowed ? ctx.prevTailFrameUrl : null
   if (prevTailFrameUrl) {
     pushRef(prevTailFrameUrl, ['上一镜尾帧', 'PrevTail'])
@@ -171,10 +179,11 @@ export async function assembleStoryboardVideoPayload(
   if (!prevTailFrameUrl) {
     prompt = stripPrevTailContinuityLine(prompt)
   }
-  if (ctx.hasExplicitStaging && prompt) {
+  // 当绑定了 3D 白模参考视频（referenceVideoUrls）时，由白模视频本身锁定动态 3D 走位与切镜，不注入静态 2D 站位锁避免冲突
+  if (ctx.hasExplicitStaging && prompt && referenceVideoUrls.length === 0) {
     const stagingDirective = compileStagingLockDirective(ctx.stagingPlan, {
       sceneName: ctx.scene?.location,
-      isZh: ctx.language.startsWith('zh'),
+      isZh: true,
       boundCharacterIds: ctx.refs.filter(r => r.kind === 'character').map(r => r.id),
     })
     if (stagingDirective) {
@@ -185,10 +194,25 @@ export async function assembleStoryboardVideoPayload(
   for (const name of names) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const re = new RegExp(`@(?!图片\\d+)${escaped}`, 'g')
-    prompt = prompt.replace(re, `@图片${refIndexMap[name]}${name}`)
+    prompt = prompt.replace(re, `@图片${refIndexMap[name]}（${name}）`)
+  }
+  prompt = prompt.replace(/@(?:Image|图)(\d+)/gi, '@图片$1')
+  let hasAudioClay = false
+  if (referenceVideoUrls.length > 0) {
+    prompt = prompt.replace(/(?:参考\s*)?(?:@(?:白模预演|白模参考|视频1)|@(?:ClayRender|Video1)\b)/gi, '参考视频1')
+    if (prompt && !/参考视频\s*1|视频\s*1|Video\s*1|白模/i.test(prompt)) {
+      prompt = `${prompt}\n参考视频1这个白模视频的主体动作、运动轨迹、运镜、切镜、空间关系等时序信息。`
+    }
+    const guard = await applyAudioClayVideoGuard(prompt, referenceVideoUrls)
+    prompt = guard.prompt
+    hasAudioClay = guard.hasAudioClay
   }
 
-  const voices = await resolveStoryboardVoiceReferences(prompt, storyboardId, [])
+  const maxAudioCount = /happywan|wan3/i.test(String(opts.model || videoCap.model || '')) ? 6 : 3
+  const voices = await resolveStoryboardVoicesWithAudioClayFallback(prompt, storyboardId, [], {
+    hasAudioClay,
+    maxAudioCount,
+  })
   prompt = voices.prompt
 
   if (opts.includeStylePrefix !== false && prompt) {
@@ -205,6 +229,7 @@ export async function assembleStoryboardVideoPayload(
     storyboardNumber: ctx.storyboard.storyboardNumber,
     prompt,
     referenceImageUrls,
+    referenceVideoUrls,
     referenceAudioUrls: voices.audioUrls,
     duration: Number(ctx.storyboard.duration) || 5,
     aspectRatio: ctx.aspectRatio || '9:16',
@@ -542,6 +567,7 @@ export async function startEpisodeVideoChain(
         model: payload.model,
         referenceMode: 'reference',
         referenceImageUrls: payload.referenceImageUrls,
+        referenceVideoUrls: payload.referenceVideoUrls.length ? payload.referenceVideoUrls : undefined,
         referenceAudioUrls: payload.referenceAudioUrls,
         generateAudio: true,
         duration: payload.duration,

@@ -42,7 +42,7 @@ export const AGENT_SKILL_MAP: Record<string, string[]> = {
   storyboard_breaker: ['storyboard-breaker'],
   prompt_generator: ['prompt-generator'],
   video_editor: ['video-editor'],
-  studio_director: ['studio-director'],
+  studio_director: ['studio-director', 'video-editor'],
 }
 
 export function normalizeSkillId(raw: string): string {

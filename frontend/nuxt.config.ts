@@ -22,6 +22,11 @@ export default defineNuxtConfig({
           path: '/drama/:id/episode/:episodeNumber',
           file: fileURLToPath(new URL('./app/views/drama/episode.vue', import.meta.url)),
         },
+        {
+          name: 'replace-studio',
+          path: '/replace/:id',
+          file: fileURLToPath(new URL('./app/views/replace/studio.vue', import.meta.url)),
+        },
       )
     },
   },

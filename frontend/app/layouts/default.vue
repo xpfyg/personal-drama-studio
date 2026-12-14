@@ -21,6 +21,14 @@
           <span>{{ t('layout.nav.projects') }}</span>
         </NuxtLink>
         <NuxtLink
+          to="/replace"
+          class="nav-link"
+          :class="{ active: route.path.startsWith('/replace') }"
+        >
+          <Sparkles :size="15" :stroke-width="1.9" />
+          <span>{{ t('layout.nav.replace') }}</span>
+        </NuxtLink>
+        <NuxtLink
           to="/settings"
           class="nav-link"
           :class="{ active: route.path === '/settings' }"
@@ -52,7 +60,7 @@
 </template>
 
 <script setup>
-import { Clapperboard, LayoutGrid, Settings, TriangleAlert } from 'lucide-vue-next'
+import { Clapperboard, LayoutGrid, Settings, Sparkles, TriangleAlert } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import AppUpdateButton from '~/components/AppUpdateButton.vue'
 import { aiConfigAPI } from '~/composables/useApi'

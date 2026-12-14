@@ -17,6 +17,8 @@ export interface SubtitleCue {
   startSec: number
   endSec: number
   speaker?: string
+  /** dialogue（主台词轨，底部）或 narration（旁白/防重叠上浮轨） */
+  track?: 'dialogue' | 'narration'
   text: string
 }
 
@@ -283,6 +285,11 @@ export function formatAss(
     styleLine = `Style: Default,${fontName},${fontSize},&H00FFFFFF,&H0000D4FF,&H000D0D0D,&H70000000,1,0,0,0,100,100,0.5,0,1,3.4,1.5,2,36,36,${marginV},1`
   }
 
+  // 旁白 / 防重叠第二轨（自动抬高一行半，避免与角色台词重叠打架）
+  const narrFontSize = Math.max(18, Math.round(fontSize * 0.9))
+  const narrMarginV = marginV + Math.round(fontSize * 1.55)
+  const narrationStyleLine = `Style: Narration,${fontName},${narrFontSize},&H00E8F6FF,&H00FFFFFF,&H00121212,&H68000000,1,1,0,0,100,100,0.4,0,1,2.8,1.2,2,36,36,${narrMarginV},1`
+
   const header = [
     '[Script Info]',
     `Title: ${options.title || 'Tuotu Drama Studio Subtitles'}`,
@@ -295,16 +302,25 @@ export function formatAss(
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
     styleLine,
+    narrationStyleLine,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
   ]
 
+  let lastDefaultEndSec = -1
   const events = cues.map(c => {
     const cleanText = c.text.replace(/\r?\n/g, '\\N').replace(/[{}]/g, '')
     const speaker = (c.speaker || '').replace(/,/g, ' ')
+    const isNarrationOrOverlap = c.track === 'narration' || (c.startSec < lastDefaultEndSec - 0.05)
+    const styleName = isNarrationOrOverlap ? 'Narration' : 'Default'
+    const layer = isNarrationOrOverlap ? 1 : 0
+    if (!isNarrationOrOverlap) {
+      lastDefaultEndSec = Math.max(lastDefaultEndSec, c.endSec)
+    }
+
     let formattedBody = `{\\fad(60,50)}${cleanText}`
-    if (preset === 'drama_karaoke') {
+    if (preset === 'drama_karaoke' && styleName === 'Default') {
       const totalCs = Math.max(10, Math.round((c.endSec - c.startSec) * 100))
       if (isPredominantlyLatin(cleanText)) {
         // 英文/西语按词级高亮（逐词扫光），符合 ReelShort / CapCut 海外短剧观感
@@ -324,7 +340,7 @@ export function formatAss(
         formattedBody = `{\\fad(70,50)}${karaoke}`
       }
     }
-    return `Dialogue: 0,${formatAssTimestamp(c.startSec)},${formatAssTimestamp(c.endSec)},Default,${speaker},0,0,0,,${formattedBody}`
+    return `Dialogue: ${layer},${formatAssTimestamp(c.startSec)},${formatAssTimestamp(c.endSec)},${styleName},${speaker},0,0,0,,${formattedBody}`
   })
 
   return [...header, ...events, ''].join('\n')

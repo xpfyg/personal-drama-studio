@@ -41,7 +41,7 @@
         >
           <div class="video-task-preview">
             <video
-              v-if="row.previewUrl && (row.kind === 'video' || row.kind === 'merge')"
+              v-if="row.previewUrl && (row.kind === 'video' || row.kind === 'clay' || row.kind === 'merge')"
               :src="previewSrc(row.previewUrl)"
               :poster="posterOf(previewSrc(row.previewUrl)) || undefined"
               controls
@@ -96,7 +96,7 @@
               <div v-if="errorInfo(row).hint" class="video-task-error-hint">
                 {{ errorInfo(row).hint }}
               </div>
-              <div v-if="row.kind === 'video' || row.kind === 'image'" class="video-task-error-actions">
+              <div v-if="row.kind === 'video' || row.kind === 'image' || row.kind === 'clay'" class="video-task-error-actions">
                 <button v-if="row.recoverable" class="btn btn-sm btn-primary" @click.stop="$emit('recover', row.id, row.storyboardId)">{{ t('episode.recovery.restore') }}</button>
                 <button class="btn btn-sm" @click.stop="$emit('diagnostics', row.id)">{{ t('episode.recovery.diagnostics') }}</button>
               </div>
@@ -151,6 +151,7 @@ function statusLabel(status: string) {
 }
 
 function kindLabel(kind: string) {
+  if (kind === 'clay') return locale.value.startsWith('zh') ? '白模' : 'Clay'
   return kind === 'image'
     ? t('common.serviceType.image')
     : kind === 'video'
@@ -162,8 +163,24 @@ function stageLabel(stage?: string) {
   if (!stage) return ''
   const zh = locale.value.startsWith('zh')
   const map: Record<string, string> = zh
-    ? { queued: '排队阶段', submitting: '提交阶段', polling: '上游生成阶段', transferring: '下载落盘阶段' }
-    : { queued: 'Queued', submitting: 'Submitting', polling: 'Upstream Polling', transferring: 'Downloading' }
+    ? {
+        queued: '排队阶段',
+        submitting: '提交阶段',
+        polling: '上游生成阶段',
+        transferring: '下载落盘阶段',
+        planning_scene: '规划 3D 场景',
+        rendering_blender: 'Blender 渲染阶段',
+        vision_qa: '视觉质检校准',
+      }
+    : {
+        queued: 'Queued',
+        submitting: 'Submitting',
+        polling: 'Upstream Polling',
+        transferring: 'Downloading',
+        planning_scene: '3D Scene Planning',
+        rendering_blender: 'Blender Rendering',
+        vision_qa: 'Vision QA',
+      }
   return map[stage] || stage
 }
 

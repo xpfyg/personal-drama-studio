@@ -62,6 +62,27 @@ export const episodeAPI = {
   generateVideos: (id: number, payload: { mode?: 'sequential' | 'concurrent'; chain_prev_tail?: boolean; storyboard_ids?: number[]; model?: string; config_id?: number; vision_model?: string; vision_config_id?: number; force_new?: boolean } = {}) => api.post(`/episodes/${id}/generate-videos`, payload),
   videoChainStatus: (id: number) => api.get<any>(`/episodes/${id}/video-chain-status`),
   cancelVideoChain: (id: number) => api.post<any>(`/episodes/${id}/video-chain-cancel`),
+  dubClay: (id: number, payload: { storyboard_ids?: number[]; mode?: 'auto' | 'seed_audio' | 'seedaudio' | 'tts_foley'; ref_video?: 'auto' | 'none' | 'always'; speech_rate?: number; include_bgm?: boolean; bgm_style?: string } = {}) => api.post<{
+    episode_id: number
+    dubbed_count: number
+    succeeded?: number
+    total?: number
+    failed?: number
+    has_bgm: boolean
+    bgm_style?: string
+    items?: any[]
+    errors?: Array<{ storyboard_id: number; storyboard_number: number; error: string }>
+  }>(`/episodes/${id}/dub-clay`, payload),
+  mergeClayAnimatic: (id: number, payload: { with_bgm?: boolean; bgm_id?: number; bgm_volume?: number } = {}) => api.post<{
+    episode_id: number
+    animatic_video_url: string
+    shot_count: number
+    total_duration_sec: number
+    has_audio?: boolean
+    has_bgm?: boolean
+    bgm_track_id?: number | null
+    bgm_name?: string | null
+  }>(`/episodes/${id}/merge-clay-animatic`, payload),
   snapshots: (id: number, type?: 'script' | 'storyboards') => api.get<any[]>(`/episodes/${id}/snapshots${type ? `?type=${type}` : ''}`),
   createSnapshot: (id: number, type: 'script' | 'storyboards', label?: string) => api.post(`/episodes/${id}/snapshots`, { type, label }),
   restoreSnapshot: (id: number, snapshotId: number) => api.post(`/episodes/${id}/snapshots/${snapshotId}/restore`),
@@ -78,6 +99,37 @@ export const storyboardAPI = {
   generateBlockingImage: (id: number, payload: { model?: string; config_id?: number; staging_plan?: any; blocking_prompt?: string; include_prev_tail?: boolean; auto_generate_storyboard?: boolean; auto_rewrite_prompt?: boolean; vision_model?: string; vision_config_id?: number } = {}) => api.post(`/storyboards/${id}/generate-blocking-image`, payload),
   syncPrevTail: (id: number, payload: { vision_model?: string; vision_config_id?: number; use_vision?: boolean } = {}) => api.post(`/storyboards/${id}/sync-prev-tail`, payload),
   rewriteVideoPrompt: (id: number, payload: { vision_model?: string; vision_config_id?: number; video_model?: string; video_config_id?: number } = {}) => api.post(`/storyboards/${id}/rewrite-video-prompt`, payload),
+  syncClayToVideoPrompt: (id: number, payload: { instruction?: string; scene_json?: any; beats?: any[]; rerender?: boolean } = {}) => api.post<{
+    storyboard_id: number
+    before_prompt: string
+    video_prompt: string
+    clay_video_url: string | null
+    clay_scene: any
+  }>(`/storyboards/${id}/clay-render/sync-prompt`, payload),
+  uploadClayRender: (id: number, file: File) => uploadReq<{
+    storyboard_id: number
+    clay_video_url: string
+    poster_url: string | null
+    contact_sheet_url: string | null
+    blend_url: string | null
+    duration_sec: number
+    clay_scene: any
+    color_legend: Array<{ name: string; color: string; archetype?: string }>
+  }>(`/storyboards/${id}/clay-render/upload`, file),
+  dubClayRender: (id: number, payload: { mode?: 'auto' | 'seed_audio' | 'seedaudio' | 'tts_foley'; ref_video?: 'auto' | 'none' | 'always'; speech_rate?: number; include_bgm?: boolean; bgm_style?: string; prompt?: string } = {}) => api.post<{
+    storyboard_id: number
+    storyboard_number: number
+    clay_video_url: string
+    engine: string
+    used_video_ref?: boolean
+    dialogue_count: number
+    sfx_count: number
+    duration_sec: number
+    has_bgm: boolean
+    bgm_style?: string
+    warning?: string | null
+  }>(`/storyboards/${id}/clay-render/dub`, payload),
+  clearClayRender: (id: number) => api.del(`/storyboards/${id}/clay-render`),
 }
 
 export const characterAPI = {
@@ -279,6 +331,16 @@ export const skillsAPI = {
     api.get<{ skill_id: string; reference_path: string; content: string; truncated: boolean }>(
       `/skills/reference?id=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`,
     ),
+  externalStatus: (opts?: { checkRemote?: boolean; refresh?: boolean; repo?: string }) => {
+    const qs = new URLSearchParams()
+    if (opts?.checkRemote) qs.set('check_remote', '1')
+    if (opts?.refresh) qs.set('refresh', '1')
+    if (opts?.repo) qs.set('repo', opts.repo)
+    const q = qs.toString()
+    return api.get<any>(`/skills/external/status${q ? `?${q}` : ''}`)
+  },
+  installExternal: (data?: { source?: 'bundled' | 'github'; agents?: string[]; skills?: string[]; force?: boolean; repo?: string }) =>
+    api.post<any>('/skills/external/install', data || {}),
 }
 
 export const stylePresetAPI = {
@@ -308,6 +370,8 @@ export const settingsAPI = {
   setContentLanguage: (language: string) => api.put('/settings/content-language', { language }),
   bannedWords: () => api.get<{ words: { word: string; replace: string }[] }>('/settings/banned-words'),
   setBannedWords: (words: { word: string; replace?: string }[]) => api.put('/settings/banned-words', { words }),
+  floatingAssistant: () => api.get<{ enabled: boolean }>('/settings/floating-assistant'),
+  setFloatingAssistant: (enabled: boolean) => api.put<{ enabled: boolean }>('/settings/floating-assistant', { enabled }),
 }
 
 // 服务器/Docker 部署的版本检查与更新（桌面版走 useDesktopBridge，不用此 API）
@@ -331,6 +395,13 @@ export const assistantAPI = {
     api.patch<any>(`/assistant/sessions/${id}`, data),
   deleteSession: (id: number) =>
     api.del<{ deleted_id: number }>(`/assistant/sessions/${id}`),
+  clearSessions: (params?: { drama_id?: number | null; keep_id?: number | null }) => {
+    const q = new URLSearchParams()
+    if (params?.drama_id && Number(params.drama_id) > 0) q.set('drama_id', String(params.drama_id))
+    if (params?.keep_id && Number(params.keep_id) > 0) q.set('keep_id', String(params.keep_id))
+    const qs = q.toString()
+    return api.del<{ deleted_count: number; deleted_ids: number[] }>(`/assistant/sessions${qs ? `?${qs}` : ''}`)
+  },
   sendMessage: (id: number, payload: {
     content: string
     mode?: string

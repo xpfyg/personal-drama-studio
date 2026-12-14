@@ -5,7 +5,7 @@ const instructions: Record<string, string> = {
   zh: `## 视频提示词中的角色音色引用
 - read_storyboard_context 的角色提供 has_voice 与 voice_reference；已有分镜提供 available_voice_references。只有 has_voice 为 true 的角色才有可用音色。
 - 为某个分镜生成或重写 video_prompt 时，只使用该分镜 available_voice_references 中的音色；首次拆分时，只使用本段 character_ids 对应角色的 voice_reference。
-- 先从 description 的台词确定说话角色。画面动作使用 @角色名；有台词且有可用音色时，在对应对白的说话人位置直接使用 #角色名，紧接语气、发声动作与台词。例如：[0s-2.4s] @林小雨抬头，#林小雨轻声说：「早上好。」
+- 先从 description 的台词确定说话角色。画面动作使用 @角色名；有台词且有可用音色时，在对应对白的说话人位置直接使用 #角色名，紧接语气、发声动作与台词。例如：[0s-2.4s] @林小雨抬头，#林小雨轻声说：「早上好。」（海外剧示例：[0s-2.4s] @Alex 缓缓抬头，#Alex 低声说："Good morning."）
 - 音色引用必须与对白写在同一个时间段内，不新增独立的「音色：」信息头。每次对白都明确标出自己的 #说话人；多人对话逐句对应，不能把所有音色集中列在开头。
 - 直接复制 voice_reference 的完整值（如 #林小雨），禁止改名、缩写、翻译或追加“音色”后缀。@角色名引用形象，#角色名引用音色，两者分别放在画面动作与发声位置。
 - 没有上传音色的角色、未绑定角色、已移除音色和不说话的角色，不添加 # 引用。旁白只有明确对应某个已绑定、已有音色的角色时才可引用，不借用其他角色的音色。
@@ -40,7 +40,8 @@ const instructions: Record<string, string> = {
 - 저장 전 화자/이미지/음색 연결을 확인한다. video_prompt에는 원래 #이름 토큰을 저장한다. 오디오 URL, Base64, 공급자 오디오 번호는 쓰지 않는다. 번호 변환은 영상 생성 단계에서 수행한다.`,
 }
 
-export function getVoiceReferenceInstructions(agentType: string, language?: string | null): string {
+export function getVoiceReferenceInstructions(agentType: string, _language?: string | null): string {
   if (agentType !== 'prompt_generator' && agentType !== 'storyboard_breaker') return ''
-  return instructions[language || 'zh'] || instructions.zh
+  // 全语种统一使用简体中文导演/音色规范（台词原句保持目标市场语言）
+  return instructions.zh
 }

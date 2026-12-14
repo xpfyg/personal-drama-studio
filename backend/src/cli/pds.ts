@@ -7,10 +7,57 @@ import 'dotenv/config'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  pdsManageAsset,
+  pdsManageBgmExtra,
+  pdsManageProject,
+  pdsManageSfx,
+  pdsManageStoryboard,
+  pdsManageStudio,
+  pdsManageVoices,
+} from '../services/pds-studio-ops.js'
+import { readRuntimeManifest } from '../utils/runtime-manifest.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PROJECT_ROOT = path.resolve(__dirname, '../../..')
 const DEFAULT_BASE_URL = (process.env.PDS_BASE_URL || `http://localhost:${process.env.PORT || 5679}`).replace(/\/+$/, '')
+let resolvedDataDir = process.env.HUOBAO_DATA_DIR?.trim() || path.join(PROJECT_ROOT, 'data')
+
+async function resolveCliConnection(flags: Record<string, string | boolean>): Promise<{ baseUrl: string; dataDir: string }> {
+  const explicitUrl = flagStr(flags, 'base-url') || process.env.PDS_BASE_URL?.trim()
+  if (explicitUrl) {
+    return {
+      baseUrl: explicitUrl.replace(/\/+$/, ''),
+      dataDir: process.env.HUOBAO_DATA_DIR?.trim() || path.join(PROJECT_ROOT, 'data'),
+    }
+  }
+  if (process.env.PORT?.trim()) {
+    return {
+      baseUrl: `http://localhost:${process.env.PORT.trim()}`,
+      dataDir: process.env.HUOBAO_DATA_DIR?.trim() || path.join(PROJECT_ROOT, 'data'),
+    }
+  }
+  const manifest = readRuntimeManifest()
+  if (manifest?.baseUrl) {
+    try {
+      const resp = await fetch(`${manifest.baseUrl}/api/v1/health`, {
+        signal: AbortSignal.timeout(1500),
+      })
+      if (resp.ok) {
+        return {
+          baseUrl: manifest.baseUrl,
+          dataDir: process.env.HUOBAO_DATA_DIR?.trim() || manifest.dataDir || path.join(PROJECT_ROOT, 'data'),
+        }
+      }
+    } catch {
+      // runtime.json 指向的旧实例已关闭，回退默认端口
+    }
+  }
+  return {
+    baseUrl: DEFAULT_BASE_URL,
+    dataDir: process.env.HUOBAO_DATA_DIR?.trim() || path.join(PROJECT_ROOT, 'data'),
+  }
+}
 
 interface ParsedArgs {
   positionals: string[]
@@ -263,6 +310,76 @@ async function handleDoctor(client: StudioClient) {
     }
   }
 
+  const hasExplicitSeedModel = (c: any) => Array.isArray(c?.model) && c.model.some((m: any) => /seed-audio/i.test(String(m || '')))
+  const seedCfg = configs
+    .filter(c => c.provider === 'volcengine' && (c.service_type === 'tts' || c.service_type === 'music') && Boolean(c.is_active))
+    .sort((a, b) => {
+      const prioDiff = (b.priority || 0) - (a.priority || 0)
+      if (prioDiff !== 0) return prioDiff
+      return Number(hasExplicitSeedModel(b)) - Number(hasExplicitSeedModel(a))
+    })[0]
+
+  let seedAudio15: Record<string, any> = { configured: false, available: false }
+  if (seedCfg) {
+    const seedModels: string[] = Array.isArray(seedCfg.model) ? seedCfg.model.map((m: any) => String(m || '')).filter(Boolean) : []
+    const seedModel = seedModels.find(m => /seed-audio/i.test(m)) || seedModels[0] || 'doubao-seed-audio-1-5-261128'
+    const reused = probes[seedCfg.service_type]
+    if (reused && reused.config_id === seedCfg.id && reused.model === seedModel) {
+      seedAudio15 = {
+        configured: true,
+        available: Boolean(reused.ok),
+        config_id: seedCfg.id,
+        config_name: seedCfg.name,
+        service_type: seedCfg.service_type,
+        provider: seedCfg.provider,
+        model: seedModel,
+        ok: Boolean(reused.ok),
+        code: reused.code,
+        status: reused.status,
+        message: reused.message,
+      }
+    } else {
+      try {
+        const testRes = await client.request<any>('POST', '/ai-configs/test', {
+          id: seedCfg.id,
+          service_type: seedCfg.service_type,
+          provider: seedCfg.provider,
+          base_url: seedCfg.base_url,
+          model: seedModel,
+          verify_model: true,
+        }, 20_000)
+        const ok = Boolean(testRes?.ok || (testRes?.status === 400 && testRes?.reachable))
+        seedAudio15 = {
+          configured: true,
+          available: ok,
+          config_id: seedCfg.id,
+          config_name: seedCfg.name,
+          service_type: seedCfg.service_type,
+          provider: seedCfg.provider,
+          model: seedModel,
+          ok,
+          code: testRes?.code,
+          status: testRes?.status,
+          message: testRes?.message,
+          ...(testRes?.activation_url ? { activation_url: testRes.activation_url } : {}),
+        }
+      } catch (err: any) {
+        seedAudio15 = {
+          configured: true,
+          available: false,
+          config_id: seedCfg.id,
+          config_name: seedCfg.name,
+          service_type: seedCfg.service_type,
+          provider: seedCfg.provider,
+          model: seedModel,
+          ok: false,
+          message: err?.message,
+          ...(err?.activationUrl ? { activation_url: err.activationUrl } : {}),
+        }
+      }
+    }
+  }
+
   return {
     status: health?.status || 'ok',
     base_url: client.baseUrl,
@@ -270,6 +387,8 @@ async function handleDoctor(client: StudioClient) {
     sfx_library_count: sfxTracks.length,
     voice_library_count: voiceTracks.length,
     legacy_builtin_bgm_count: bgmTracks.filter((b: any) => b.source === 'builtin').length,
+    recommended_workflow: seedAudio15.available ? 'prelay_clay_previs' : 'clay_previs',
+    seed_audio_1_5: seedAudio15,
     services: probes,
   }
 }
@@ -710,7 +829,10 @@ async function handleShotsGenerate(
       for (const name of assetNames) {
         const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
         const re = new RegExp(`@(?!图片\\d+)${escaped}`, 'g')
-        resolvedPrompt = resolvedPrompt.replace(re, `@图片${refIndexByName[name]}${name}`)
+        resolvedPrompt = resolvedPrompt.replace(re, `@图片${refIndexByName[name]}（${name}）`)
+      }
+      if (sb.clay_video_url) {
+        resolvedPrompt = resolvedPrompt.replace(/(?:参考\s*)?(?:@(?:白模预演|白模参考|视频1)|@(?:ClayRender|Video1)\b)/gi, '参考视频1')
       }
 
       const res = await client.request<any>('POST', '/tasks', {
@@ -907,7 +1029,7 @@ async function handleEditRender(client: StudioClient, episodeId: number, wait: b
     if (!merge) continue
     if (merge.status === 'completed') {
       const absOut = merge.merged_url
-        ? path.join(PROJECT_ROOT, 'data', String(merge.merged_url).replace(/^\/+/, ''))
+        ? path.join(resolvedDataDir, String(merge.merged_url).replace(/^\/+/, ''))
         : null
       return { merge_id: mergeId, status: 'completed', merged_url: merge.merged_url, abs_path: absOut, duration: merge.duration }
     }
@@ -1054,6 +1176,15 @@ async function handlePipelineRun(client: StudioClient, episodeId: number, flags:
   }
 }
 
+function flagJson(flags: Record<string, string | boolean>, key: string): any {
+  const raw = flagStr(flags, key)
+  if (!raw) return undefined
+  const text = raw.startsWith('@')
+    ? fs.readFileSync(path.resolve(raw.slice(1)), 'utf8')
+    : raw
+  return JSON.parse(text)
+}
+
 function printHelp() {
   console.log(`Tuotu Drama Studio CLI (pds)
 
@@ -1068,7 +1199,7 @@ function printHelp() {
   config set-default --type <t> --model <id> [--config <configId>]
                                                动态切换（或追加置顶）该类型的全局首选默认模型
   drama list | get <id> | create --title <t> [--style <s>] [--desc <d>]
-  episode list --drama <id> | status <id> | create --drama <id> --title <t> [--script-file <path>]
+  episode list --drama <id> | status <id> | create --drama <id> --title <t> [--script-file <path>] | merge-clay --episode <id>
   script rewrite --episode <id> [--instruction "..."]
   assets extract --episode <id> [--targets characters,scenes,props] [--wait]
   assets generate --episode <id> [--only-missing] [--retry-max 3] [--wait]
@@ -1081,6 +1212,10 @@ function printHelp() {
   storyboards rewrite-prompts --episode <id> [--shots 1,3] [--vision-model <m>]
                                                由多模态视觉模型同时读取多格故事板图+资产参考图，重写高密度 video_prompt
   storyboards update <storyboardId> [--image-prompt "..."] [--video-prompt "..."] [--duration 5]
+  storyboards prelay-audio [<storyboardId>] [--episode <epId> [--shot <shotNum>]] [--speech-rate 1.3] [--with-bgm --bgm-style auto|warm|tense|melancholy|kinetic|<自定义>] [--ref-chars "角色A,角色B"] [--prompt-file <txt>] [--out-dir <dir>]
+                                               外部 Agent 原声先行：调用 SeedAudio 1.5 先生成母带 WAV + 字幕时间戳，再驱动本地 Blender 白模
+  storyboards upload-clay [<storyboardId>] --file <mp4Path> [--episode <epId> --shot <shotNum>] [--blend <blendPath>] [--sheet <pngPath>] [--legend '<json>'] [--summary "..."] [--sync-prompt] [--keep-duration]
+                                               上传本地外部制作好的 3D 白模预演（MP4 + 可选 .blend 工程）并绑定到指定分镜
   shots generate-storyboards --episode <id> [--shots 1,3] [--no-prev-tail] [--with-blocking] [--rewrite-prompt] [--force] [--wait]
                                                按需生成图1 电影多格叙事故事板（默认自动参考上一镜尾帧+全量绑定多参，不自动覆写视频词）
   shots generate-blocking --episode <id> [--shots 2,5] [--no-prev-tail] [--auto-storyboard] [--wait]
@@ -1100,15 +1235,33 @@ function printHelp() {
   bgm generate --mood <mood> --prompt "..." [--title "..."] [--duration 35]
   sfx list [--category <cat>] | sync-curated [--force] | import --file <path> [--category <cat>] [--tags "..."] | delete <id>
                                                管理短剧常用音效库（36 首免费真实拟音 + 智能打标）
-  edit analyze --episode <id>                  智能时间线分析
+  edit get --episode <id> [--reanalyze]        读取当前集已保存的完整剪辑台时间线（含 BGM/SFX/字幕/探针信号/曲库）
+  edit analyze --episode <id>                  智能时间线分析（重新生成初剪时间线）
+  edit apply --episode <id> [--file <patch.json>] [--bgm-json '...'] [--sfx-json '...'] [--clips-json '...'] [--sequence-json '...'] [--subtitle-preset <p>] [--burn-subtitles true|false] [--ducking true|false]
+                                               全量编辑内部剪辑台（改 BGM/SFX/抽空/J-L-Cut/转场/特效/拆镜重排/字幕）
+  edit switch-take --episode <id> --storyboard <sbId> --task <taskId>
+                                               将指定分镜切换到历史视频 Take
   edit patch-clip --episode <id> --shot <num> [--trim-in 0.2] [--trim-out 4.1] [--speed 1.05]
-  edit render --episode <id> [--wait]          渲染精剪成片 MP4
+  edit render --episode <id> [--wait]          按已保存时间线渲染精剪成片 MP4
+  voice unbind --character <id> | update <voiceId> [--title ...] [--tags ...] | delete <voiceId>
+  bgm update <id> [--title ...] [--mood ...] [--tags ...] [--bpm 110]
+  sfx update <id> [--title ...] [--category ...] [--tags ...]
+  storyboards create --episode <id> --data '{...}' | delete <sbId> | sync-prev-tail <sbId> | sync-staging <sbId> | delete-clay <sbId>
+  asset <list|create|update|delete|generate-prompt|generate-image> --type character|scene|prop|styling [--id <id>] [--character <charId>] [--styling <stylingId>] [--drama <dId>] [--episode <epId>] [--data '{...}']
+                                               全权管理角色/场景/道具及角色多造型变体卡（Stylings）
+  project <update_drama|delete_drama|update_episode|delete_episode|list_snapshots|create_snapshot|restore_snapshot|export_subtitles|export_jianying_draft> [...]
+                                               剧目/剧集编辑删除、快照回滚、字幕与剪映草稿包导出
+  studio <action> [--id <id>] [--agent-type <t>] [--lang <l>] [--data '{...}']
+                                               工作台全权限管理（style_presets/settings/prompts/skills/ai_configs/storage/relay/tasks）
   skills list [--only-enabled] [--scope library|agent]
                                                查看所有技能（含开启/关闭状态、触发词与参考文档数）
   skills enable <id> | disable <id>            开启或关闭指定技能（关闭后 Agent 与 VLM 均不可见/不可用）
   skills import --file <absZipPath> [--disable]
                                                一键导入 .zip 技能包到全局扩展技能库（默认开启）
   skills read <id> [--ref <relPath>]           按需读取指定技能的 SKILL.md 正文或 references/ 参考子文档
+  skills external-status                       查看外部 Agent（Claude Code/Codex/Cursor/Antigravity 等）安装状态
+  skills install-external [--source bundled|github] [--agents a,b]
+                                               一键安装或更新工作台 .agents/skills 与全局 pds CLI 到外部 Agent
   pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]
 `)
 }
@@ -1116,7 +1269,10 @@ function printHelp() {
 async function main() {
   const { positionals, flags } = parseCliArgs(process.argv.slice(2))
   const asJson = flagBool(flags, 'json')
-  const baseUrl = flagStr(flags, 'base-url') || DEFAULT_BASE_URL
+  const conn = await resolveCliConnection(flags)
+  const baseUrl = conn.baseUrl
+  resolvedDataDir = conn.dataDir
+  process.env.PDS_BASE_URL = baseUrl
   const client = new StudioClient(baseUrl)
 
   const [cmd, sub, arg3] = positionals
@@ -1191,6 +1347,17 @@ async function main() {
         await client.request('PUT', `/episodes/${created.id}`, { content: scriptContent, script_content: scriptContent })
       }
       output = created
+    } else if (sub === 'merge-clay') {
+      const epId = Number(arg3 || flagNum(flags, 'episode') || flagNum(flags, 'id'))
+      if (!Number.isSafeInteger(epId) || epId <= 0) throw new Error('请指定剧集 ID，例如 ./pds episode merge-clay --episode 26')
+      const withBgm = flagBool(flags, 'with-bgm')
+      const bgmId = flagNum(flags, 'bgm-id')
+      const bgmVolume = flagNum(flags, 'bgm-volume')
+      output = await client.request('POST', `/episodes/${epId}/merge-clay-animatic`, {
+        ...(withBgm ? { with_bgm: true } : {}),
+        ...(bgmId !== undefined ? { bgm_id: bgmId } : {}),
+        ...(bgmVolume !== undefined ? { bgm_volume: bgmVolume } : {}),
+      }, 180_000)
     } else {
       throw new Error(`未知 episode 子命令: ${sub}`)
     }
@@ -1246,8 +1413,21 @@ async function main() {
       } else {
         output = await handleVoiceBind(client, flags)
       }
+    } else if (sub === 'unbind') {
+      output = await pdsManageVoices({ action: 'unbind', characterId: flagNum(flags, 'character') || Number(arg3) })
+    } else if (sub === 'update') {
+      output = await pdsManageVoices({
+        action: 'update',
+        voiceId: Number(arg3 || flagNum(flags, 'id')),
+        title: flagStr(flags, 'title'),
+        gender: flagStr(flags, 'gender'),
+        language: flagStr(flags, 'language'),
+        tags: flagStr(flags, 'tags'),
+      })
+    } else if (sub === 'delete') {
+      output = await pdsManageVoices({ action: 'delete', voiceId: Number(arg3 || flagNum(flags, 'id')) })
     } else {
-      throw new Error(`未知 voice 子命令: ${sub}（支持 list | library | sync-curated | design | bind）`)
+      throw new Error(`未知 voice 子命令: ${sub}（支持 list | library | sync-curated | design | bind | unbind | update | delete）`)
     }
   } else if (cmd === 'storyboards') {
     if (sub === 'list') {
@@ -1297,6 +1477,206 @@ async function main() {
       } else {
         output = start
       }
+    } else if (sub === 'create') {
+      output = await pdsManageStoryboard({
+        action: 'create',
+        episodeId: flagNum(flags, 'episode') || Number(arg3) || undefined,
+        fields: flagJson(flags, 'data'),
+      })
+    } else if (sub === 'delete') {
+      output = await pdsManageStoryboard({ action: 'delete', storyboardId: Number(arg3 || flagNum(flags, 'id')) })
+    } else if (sub === 'sync-prev-tail') {
+      output = await pdsManageStoryboard({ action: 'sync_prev_tail', storyboardId: Number(arg3 || flagNum(flags, 'id')) })
+    } else if (sub === 'sync-staging') {
+      output = await pdsManageStoryboard({
+        action: 'sync_sequence_staging',
+        storyboardId: Number(arg3 || flagNum(flags, 'id')),
+        fields: flagJson(flags, 'data'),
+      })
+    } else if (sub === 'prelay-audio') {
+      const mode = flagStr(flags, 'mode') || 'seed_audio'
+      let sbId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'storyboard'))
+      const epId = flagNum(flags, 'episode')
+      const shotNum = flagNum(flags, 'shot')
+      if ((!Number.isSafeInteger(sbId) || sbId <= 0) && epId && shotNum) {
+        const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+        const matched = (sbs || []).find((s: any) => Number(s.storyboard_number) === shotNum)
+        if (!matched) throw new Error(`第 ${epId} 集未找到镜号 #${shotNum}`)
+        sbId = Number(matched.id)
+      }
+      const promptFile = flagStr(flags, 'prompt-file')
+      const customPrompt = promptFile
+        ? fs.readFileSync(path.resolve(promptFile), 'utf8').trim()
+        : flagStr(flags, 'prompt')
+      const refCharsRaw = flagStr(flags, 'ref-chars')
+      const referenceCharacters = refCharsRaw
+        ? refCharsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+        : undefined
+      const speechRate = flagNum(flags, 'speech-rate')
+      const includeBgm = flagBool(flags, 'with-bgm') && !flagBool(flags, 'no-bgm')
+      const bgmStyle = flagStr(flags, 'bgm-style')
+      const outDirRaw = flagStr(flags, 'out-dir')
+
+      const writeItemArtifacts = (dir: string, item: any) => {
+        fs.mkdirSync(dir, { recursive: true })
+        const tag = `shot_${String(item.storyboard_number || item.storyboard_id || 1).padStart(2, '0')}`
+        const wavDest = path.join(dir, `${tag}.wav`)
+        if (item.abs_audio_path && fs.existsSync(item.abs_audio_path)) {
+          fs.copyFileSync(item.abs_audio_path, wavDest)
+        }
+        if (item.subtitles_srt) {
+          fs.writeFileSync(path.join(dir, `${tag}_subtitles.srt`), item.subtitles_srt, 'utf8')
+        }
+        if (item.subtitles_jsonl) {
+          fs.writeFileSync(path.join(dir, `${tag}_subtitles.jsonl`), item.subtitles_jsonl, 'utf8')
+        }
+        const timingPath = path.join(dir, `${tag}_timing.json`)
+        fs.writeFileSync(timingPath, JSON.stringify({
+          storyboard_id: item.storyboard_id,
+          storyboard_number: item.storyboard_number,
+          title: item.title,
+          engine: item.engine,
+          duration_sec: item.duration_sec,
+          first_speech_sec: item.first_speech_sec,
+          last_speech_sec: item.last_speech_sec,
+          speech_rate: item.speech_rate,
+          has_bgm: item.has_bgm,
+          bgm_style: item.bgm_style ?? null,
+          reference_characters: item.reference_characters,
+          wav_path: wavDest,
+          utterances: item.utterances,
+          seed_audio_prompt: item.seed_audio_prompt,
+        }, null, 2), 'utf8')
+        return { wav_path: wavDest, timing_path: timingPath }
+      }
+
+      if (Number.isSafeInteger(sbId) && sbId > 0) {
+        const res = await client.request<any>('POST', `/storyboards/${sbId}/prelay-audio`, {
+          mode,
+          ...(includeBgm ? { include_bgm: true } : {}),
+          ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
+          ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+          ...(customPrompt ? { prompt: customPrompt } : {}),
+          ...(referenceCharacters?.length ? { reference_characters: referenceCharacters } : {}),
+        }, 300_000)
+        if (outDirRaw) {
+          const saved = writeItemArtifacts(path.resolve(outDirRaw), res)
+          output = { ...res, saved_files: saved }
+        } else {
+          output = res
+        }
+      } else if (epId && Number.isSafeInteger(epId)) {
+        const res = await client.request<any>('POST', `/episodes/${epId}/prelay-audio`, {
+          mode,
+          ...(includeBgm ? { include_bgm: true } : {}),
+          ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
+          ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+        }, 600_000)
+        if (outDirRaw && Array.isArray(res?.items)) {
+          const outDir = path.resolve(outDirRaw)
+          const savedItems = res.items.map((it: any) => ({
+            storyboard_id: it.storyboard_id,
+            storyboard_number: it.storyboard_number,
+            duration_sec: it.duration_sec,
+            ...writeItemArtifacts(outDir, it),
+          }))
+          fs.writeFileSync(path.join(outDir, 'prelay_manifest.json'), JSON.stringify({
+            episode_id: epId,
+            total_duration_sec: res.total_duration_sec,
+            speech_rate: res.speech_rate,
+            has_bgm: res.has_bgm,
+            bgm_style: res.bgm_style ?? null,
+            items: savedItems,
+          }, null, 2), 'utf8')
+          output = { ...res, out_dir: outDir, saved_items: savedItems }
+        } else {
+          output = res
+        }
+      } else {
+        throw new Error('请指定分镜 ID（--id <sbId>）或剧集 ID（--episode <epId> [--shot <n>]）')
+      }
+    } else if (sub === 'upload-clay' || sub === 'import-clay') {
+      let sbId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'storyboard'))
+      if (!Number.isSafeInteger(sbId) || sbId <= 0) {
+        const epId = flagNum(flags, 'episode')
+        const shotNum = flagNum(flags, 'shot')
+        if (epId && shotNum) {
+          const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+          const matched = (sbs || []).find((s: any) => Number(s.storyboard_number) === shotNum)
+          if (!matched) throw new Error(`第 ${epId} 集未找到镜号 #${shotNum}`)
+          sbId = Number(matched.id)
+        }
+      }
+      if (!Number.isSafeInteger(sbId) || sbId <= 0) {
+        throw new Error('请指定分镜 ID 或 --episode <epId> --shot <shotNum>')
+      }
+      const filePath = flagStr(flags, 'file')
+      if (!filePath) throw new Error('请通过 --file <mp4Path> 指定要上传的白模视频文件')
+      const absVideo = path.resolve(filePath)
+      if (!fs.existsSync(absVideo)) throw new Error(`白模视频文件不存在: ${absVideo}`)
+      const blendRaw = flagStr(flags, 'blend')
+      const sheetRaw = flagStr(flags, 'sheet')
+      output = await client.request<any>('POST', `/storyboards/${sbId}/clay-render/upload`, {
+        file_path: absVideo,
+        ...(blendRaw ? { blend_path: path.resolve(blendRaw) } : {}),
+        ...(sheetRaw ? { contact_sheet_path: path.resolve(sheetRaw) } : {}),
+        ...(flagStr(flags, 'summary') ? { summary: flagStr(flags, 'summary') } : {}),
+        ...(flagStr(flags, 'legend') ? { color_legend: flagJson(flags, 'legend') } : {}),
+        ...(flagStr(flags, 'beats') ? { beats: flagJson(flags, 'beats') } : {}),
+        ...(flagStr(flags, 'scene-json') ? { scene_json: flagJson(flags, 'scene-json') } : {}),
+        auto_sync_prompt: flagBool(flags, 'sync-prompt'),
+        update_duration: !flagBool(flags, 'keep-duration'),
+      }, 120_000)
+    } else if (sub === 'dub-clay') {
+      const mode = flagStr(flags, 'mode') || 'auto'
+      const refVideo = flagBool(flags, 'with-video')
+        ? 'always'
+        : flagBool(flags, 'no-video')
+          ? 'none'
+          : (flagStr(flags, 'ref-video') || 'auto')
+      let sbId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'storyboard'))
+      const epId = flagNum(flags, 'episode')
+      const shotNum = flagNum(flags, 'shot')
+      if ((!Number.isSafeInteger(sbId) || sbId <= 0) && epId && shotNum) {
+        const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+        const matched = (sbs || []).find((s: any) => Number(s.storyboard_number) === shotNum)
+        if (!matched) throw new Error(`第 ${epId} 集未找到镜号 #${shotNum}`)
+        sbId = Number(matched.id)
+      }
+      const promptFile = flagStr(flags, 'prompt-file')
+      const customPrompt = promptFile
+        ? fs.readFileSync(path.resolve(promptFile), 'utf8').trim()
+        : flagStr(flags, 'prompt')
+      const refCharsRaw = flagStr(flags, 'ref-chars')
+      const referenceCharacters = refCharsRaw
+        ? refCharsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+        : undefined
+      const speechRate = flagNum(flags, 'speech-rate')
+      const includeBgm = flagBool(flags, 'with-bgm') && !flagBool(flags, 'no-bgm')
+      const bgmStyle = flagStr(flags, 'bgm-style')
+      if (Number.isSafeInteger(sbId) && sbId > 0) {
+        output = await client.request('POST', `/storyboards/${sbId}/clay-render/dub`, {
+          mode,
+          ref_video: refVideo,
+          ...(includeBgm ? { include_bgm: true } : {}),
+          ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
+          ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+          ...(customPrompt ? { prompt: customPrompt } : {}),
+          ...(referenceCharacters?.length ? { reference_characters: referenceCharacters } : {}),
+        }, 240_000)
+      } else if (epId && Number.isSafeInteger(epId)) {
+        output = await client.request('POST', `/episodes/${epId}/dub-clay`, {
+          mode,
+          ref_video: refVideo,
+          ...(includeBgm ? { include_bgm: true } : {}),
+          ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
+          ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+        }, 600_000)
+      } else {
+        throw new Error('请指定分镜 ID（--id <sbId>）或剧集 ID（--episode <epId> [--shot <n>]）')
+      }
+    } else if (sub === 'delete-clay') {
+      output = await pdsManageStoryboard({ action: 'delete_clay_render', storyboardId: Number(arg3 || flagNum(flags, 'id')) })
     } else if (sub === 'update') {
       const sbId = Number(arg3 || flagNum(flags, 'id'))
       const payload: Record<string, any> = {}
@@ -1411,6 +1791,15 @@ async function main() {
           bpm,
         }, 60_000)
       }
+    } else if (sub === 'update') {
+      output = await pdsManageBgmExtra({
+        action: 'update',
+        bgmId: Number(arg3 || flagNum(flags, 'id')),
+        title: flagStr(flags, 'title'),
+        mood: flagStr(flags, 'mood'),
+        tags: flagStr(flags, 'tags'),
+        bpm: flagNum(flags, 'bpm'),
+      })
     } else if (sub === 'delete') {
       const id = Number(arg3 || flagStr(flags, 'id'))
       if (!Number.isSafeInteger(id) || id <= 0) throw new Error('请指定要删除的配乐 ID，例如 ./pds bgm delete 5')
@@ -1445,27 +1834,441 @@ async function main() {
         category: flagStr(flags, 'category'),
         tags: flagStr(flags, 'tags'),
       }, 60_000)
+    } else if (sub === 'create') {
+      output = await pdsManageStoryboard({
+        action: 'create',
+        episodeId: flagNum(flags, 'episode') || Number(arg3) || undefined,
+        fields: flagJson(flags, 'data'),
+      })
+    } else if (sub === 'delete') {
+      output = await pdsManageStoryboard({ action: 'delete', storyboardId: Number(arg3 || flagNum(flags, 'id')) })
+    } else if (sub === 'sync-prev-tail') {
+      output = await pdsManageStoryboard({ action: 'sync_prev_tail', storyboardId: Number(arg3 || flagNum(flags, 'id')) })
+    } else if (sub === 'sync-staging') {
+      output = await pdsManageStoryboard({
+        action: 'sync_sequence_staging',
+        storyboardId: Number(arg3 || flagNum(flags, 'id')),
+        fields: flagJson(flags, 'data'),
+      })
+    } else if (sub === 'prelay-audio') {
+      const mode = flagStr(flags, 'mode') || 'seed_audio'
+      let sbId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'storyboard'))
+      const epId = flagNum(flags, 'episode')
+      const shotNum = flagNum(flags, 'shot')
+      if ((!Number.isSafeInteger(sbId) || sbId <= 0) && epId && shotNum) {
+        const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+        const matched = (sbs || []).find((s: any) => Number(s.storyboard_number) === shotNum)
+        if (!matched) throw new Error(`第 ${epId} 集未找到镜号 #${shotNum}`)
+        sbId = Number(matched.id)
+      }
+      const promptFile = flagStr(flags, 'prompt-file')
+      const customPrompt = promptFile
+        ? fs.readFileSync(path.resolve(promptFile), 'utf8').trim()
+        : flagStr(flags, 'prompt')
+      const refCharsRaw = flagStr(flags, 'ref-chars')
+      const referenceCharacters = refCharsRaw
+        ? refCharsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+        : undefined
+      const speechRate = flagNum(flags, 'speech-rate')
+      const includeBgm = flagBool(flags, 'with-bgm') && !flagBool(flags, 'no-bgm')
+      const bgmStyle = flagStr(flags, 'bgm-style')
+      const outDirRaw = flagStr(flags, 'out-dir')
+
+      const writeItemArtifacts = (dir: string, item: any) => {
+        fs.mkdirSync(dir, { recursive: true })
+        const tag = `shot_${String(item.storyboard_number || item.storyboard_id || 1).padStart(2, '0')}`
+        const wavDest = path.join(dir, `${tag}.wav`)
+        if (item.abs_audio_path && fs.existsSync(item.abs_audio_path)) {
+          fs.copyFileSync(item.abs_audio_path, wavDest)
+        }
+        if (item.subtitles_srt) {
+          fs.writeFileSync(path.join(dir, `${tag}_subtitles.srt`), item.subtitles_srt, 'utf8')
+        }
+        if (item.subtitles_jsonl) {
+          fs.writeFileSync(path.join(dir, `${tag}_subtitles.jsonl`), item.subtitles_jsonl, 'utf8')
+        }
+        const timingPath = path.join(dir, `${tag}_timing.json`)
+        fs.writeFileSync(timingPath, JSON.stringify({
+          storyboard_id: item.storyboard_id,
+          storyboard_number: item.storyboard_number,
+          title: item.title,
+          engine: item.engine,
+          duration_sec: item.duration_sec,
+          first_speech_sec: item.first_speech_sec,
+          last_speech_sec: item.last_speech_sec,
+          speech_rate: item.speech_rate,
+          has_bgm: item.has_bgm,
+          bgm_style: item.bgm_style ?? null,
+          reference_characters: item.reference_characters,
+          wav_path: wavDest,
+          utterances: item.utterances,
+          seed_audio_prompt: item.seed_audio_prompt,
+        }, null, 2), 'utf8')
+        return { wav_path: wavDest, timing_path: timingPath }
+      }
+
+      if (Number.isSafeInteger(sbId) && sbId > 0) {
+        const res = await client.request<any>('POST', `/storyboards/${sbId}/prelay-audio`, {
+          mode,
+          ...(includeBgm ? { include_bgm: true } : {}),
+          ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
+          ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+          ...(customPrompt ? { prompt: customPrompt } : {}),
+          ...(referenceCharacters?.length ? { reference_characters: referenceCharacters } : {}),
+        }, 300_000)
+        if (outDirRaw) {
+          const saved = writeItemArtifacts(path.resolve(outDirRaw), res)
+          output = { ...res, saved_files: saved }
+        } else {
+          output = res
+        }
+      } else if (epId && Number.isSafeInteger(epId)) {
+        const res = await client.request<any>('POST', `/episodes/${epId}/prelay-audio`, {
+          mode,
+          ...(includeBgm ? { include_bgm: true } : {}),
+          ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
+          ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+        }, 600_000)
+        if (outDirRaw && Array.isArray(res?.items)) {
+          const outDir = path.resolve(outDirRaw)
+          const savedItems = res.items.map((it: any) => ({
+            storyboard_id: it.storyboard_id,
+            storyboard_number: it.storyboard_number,
+            duration_sec: it.duration_sec,
+            ...writeItemArtifacts(outDir, it),
+          }))
+          fs.writeFileSync(path.join(outDir, 'prelay_manifest.json'), JSON.stringify({
+            episode_id: epId,
+            total_duration_sec: res.total_duration_sec,
+            speech_rate: res.speech_rate,
+            has_bgm: res.has_bgm,
+            bgm_style: res.bgm_style ?? null,
+            items: savedItems,
+          }, null, 2), 'utf8')
+          output = { ...res, out_dir: outDir, saved_items: savedItems }
+        } else {
+          output = res
+        }
+      } else {
+        throw new Error('请指定分镜 ID（--id <sbId>）或剧集 ID（--episode <epId> [--shot <n>]）')
+      }
+    } else if (sub === 'upload-clay' || sub === 'import-clay') {
+      let sbId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'storyboard'))
+      if (!Number.isSafeInteger(sbId) || sbId <= 0) {
+        const epId = flagNum(flags, 'episode')
+        const shotNum = flagNum(flags, 'shot')
+        if (epId && shotNum) {
+          const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+          const matched = (sbs || []).find((s: any) => Number(s.storyboard_number) === shotNum)
+          if (!matched) throw new Error(`第 ${epId} 集未找到镜号 #${shotNum}`)
+          sbId = Number(matched.id)
+        }
+      }
+      if (!Number.isSafeInteger(sbId) || sbId <= 0) {
+        throw new Error('请指定分镜 ID 或 --episode <epId> --shot <shotNum>')
+      }
+      const filePath = flagStr(flags, 'file')
+      if (!filePath) throw new Error('请通过 --file <mp4Path> 指定要上传的白模视频文件')
+      const absVideo = path.resolve(filePath)
+      if (!fs.existsSync(absVideo)) throw new Error(`白模视频文件不存在: ${absVideo}`)
+      const blendRaw = flagStr(flags, 'blend')
+      const sheetRaw = flagStr(flags, 'sheet')
+      output = await client.request<any>('POST', `/storyboards/${sbId}/clay-render/upload`, {
+        file_path: absVideo,
+        ...(blendRaw ? { blend_path: path.resolve(blendRaw) } : {}),
+        ...(sheetRaw ? { contact_sheet_path: path.resolve(sheetRaw) } : {}),
+        ...(flagStr(flags, 'summary') ? { summary: flagStr(flags, 'summary') } : {}),
+        ...(flagStr(flags, 'legend') ? { color_legend: flagJson(flags, 'legend') } : {}),
+        ...(flagStr(flags, 'beats') ? { beats: flagJson(flags, 'beats') } : {}),
+        ...(flagStr(flags, 'scene-json') ? { scene_json: flagJson(flags, 'scene-json') } : {}),
+        auto_sync_prompt: flagBool(flags, 'sync-prompt'),
+        update_duration: !flagBool(flags, 'keep-duration'),
+      }, 120_000)
+    } else if (sub === 'dub-clay') {
+      const mode = flagStr(flags, 'mode') || 'auto'
+      const refVideo = flagBool(flags, 'with-video')
+        ? 'always'
+        : flagBool(flags, 'no-video')
+          ? 'none'
+          : (flagStr(flags, 'ref-video') || 'auto')
+      let sbId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'storyboard'))
+      const epId = flagNum(flags, 'episode')
+      const shotNum = flagNum(flags, 'shot')
+      if ((!Number.isSafeInteger(sbId) || sbId <= 0) && epId && shotNum) {
+        const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+        const matched = (sbs || []).find((s: any) => Number(s.storyboard_number) === shotNum)
+        if (!matched) throw new Error(`第 ${epId} 集未找到镜号 #${shotNum}`)
+        sbId = Number(matched.id)
+      }
+      const promptFile = flagStr(flags, 'prompt-file')
+      const customPrompt = promptFile
+        ? fs.readFileSync(path.resolve(promptFile), 'utf8').trim()
+        : flagStr(flags, 'prompt')
+      const refCharsRaw = flagStr(flags, 'ref-chars')
+      const referenceCharacters = refCharsRaw
+        ? refCharsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+        : undefined
+      const speechRate = flagNum(flags, 'speech-rate')
+      const includeBgm = flagBool(flags, 'with-bgm') && !flagBool(flags, 'no-bgm')
+      const bgmStyle = flagStr(flags, 'bgm-style')
+      if (Number.isSafeInteger(sbId) && sbId > 0) {
+        output = await client.request('POST', `/storyboards/${sbId}/clay-render/dub`, {
+          mode,
+          ref_video: refVideo,
+          ...(includeBgm ? { include_bgm: true } : {}),
+          ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
+          ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+          ...(customPrompt ? { prompt: customPrompt } : {}),
+          ...(referenceCharacters?.length ? { reference_characters: referenceCharacters } : {}),
+        }, 240_000)
+      } else if (epId && Number.isSafeInteger(epId)) {
+        output = await client.request('POST', `/episodes/${epId}/dub-clay`, {
+          mode,
+          ref_video: refVideo,
+          ...(includeBgm ? { include_bgm: true } : {}),
+          ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
+          ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+        }, 600_000)
+      } else {
+        throw new Error('请指定分镜 ID（--id <sbId>）或剧集 ID（--episode <epId> [--shot <n>]）')
+      }
+    } else if (sub === 'delete-clay') {
+      output = await pdsManageStoryboard({ action: 'delete_clay_render', storyboardId: Number(arg3 || flagNum(flags, 'id')) })
+    } else if (sub === 'update') {
+      const id = Number(arg3 || flagStr(flags, 'id'))
+      output = await pdsManageSfx({
+        action: 'update',
+        sfxId: id,
+        title: flagStr(flags, 'title'),
+        category: flagStr(flags, 'category'),
+        tags: flagStr(flags, 'tags'),
+      })
+    } else if (sub === 'update') {
+      output = await pdsManageBgmExtra({
+        action: 'update',
+        bgmId: Number(arg3 || flagNum(flags, 'id')),
+        title: flagStr(flags, 'title'),
+        mood: flagStr(flags, 'mood'),
+        tags: flagStr(flags, 'tags'),
+        bpm: flagNum(flags, 'bpm'),
+      })
     } else if (sub === 'delete') {
       const id = Number(arg3 || flagStr(flags, 'id'))
       if (!Number.isSafeInteger(id) || id <= 0) throw new Error('请指定要删除的音效 ID，例如 ./pds sfx delete 5')
       output = await client.request('DELETE', `/timeline/sfx/${id}`)
     } else {
-      throw new Error(`未知 sfx 子命令: ${sub}（支持 list | sync-curated | import | delete）`)
+      throw new Error(`未知 sfx 子命令: ${sub}（支持 list | sync-curated | import | update | delete）`)
     }
   } else if (cmd === 'edit') {
     const epId = flagNum(flags, 'episode') || Number(arg3)
-    if (sub === 'analyze') {
+    if (sub === 'get') {
+      if (flagBool(flags, 'reanalyze')) {
+        output = await client.request('POST', `/timeline/episodes/${epId}/analyze`, {
+          enable_cloud_probe: flagBool(flags, 'cloud-probe'),
+          subtitle_preset: flagStr(flags, 'subtitle-preset'),
+        }, 240_000)
+      } else {
+        output = await client.request('GET', `/timeline/episodes/${epId}`)
+      }
+    } else if (sub === 'analyze') {
       output = await client.request('POST', `/timeline/episodes/${epId}/analyze`, {
         enable_cloud_probe: flagBool(flags, 'cloud-probe'),
         subtitle_preset: flagStr(flags, 'subtitle-preset'),
       }, 240_000)
+    } else if (sub === 'apply') {
+      const fileData = flagStr(flags, 'file')
+        ? JSON.parse(fs.readFileSync(path.resolve(flagStr(flags, 'file')!), 'utf8'))
+        : {}
+      const data = await client.request<any>('GET', `/timeline/episodes/${epId}`)
+      const tl = data?.timeline
+        ? structuredClone(data.timeline)
+        : (await client.request<any>('POST', `/timeline/episodes/${epId}/analyze`, { enable_cloud_probe: false }, 240_000)).timeline
+      const bgmTracks: any[] = data?.bgm_tracks || []
+      const sfxTracks: any[] = data?.sfx_tracks || []
+
+      const bgmSegments = flagJson(flags, 'bgm-json') ?? fileData.bgm_segments
+      const sfxSegments = flagJson(flags, 'sfx-json') ?? fileData.sfx_segments
+      const clipOverrides = flagJson(flags, 'clips-json') ?? fileData.clip_overrides
+      const clipSequence = flagJson(flags, 'sequence-json') ?? fileData.clip_sequence
+      const subtitles = flagJson(flags, 'subtitles-json') ?? fileData.subtitles
+      const preset = flagStr(flags, 'subtitle-preset') ?? fileData.subtitle_preset
+      const burnFlag = flagStr(flags, 'burn-subtitles')
+      const duckFlag = flagStr(flags, 'ducking')
+      const loudnormFlag = flagStr(flags, 'loudnorm')
+      const sharpenFlag = flagStr(flags, 'sharpen')
+
+      if (preset) tl.subtitlePreset = preset
+      if (burnFlag !== undefined) tl.burnSubtitles = burnFlag !== 'false'
+      else if (typeof fileData.burn_subtitles === 'boolean') tl.burnSubtitles = fileData.burn_subtitles
+      if (duckFlag !== undefined) tl.ducking = { ...(tl.ducking || {}), enabled: duckFlag !== 'false' }
+      else if (typeof fileData.enable_ducking === 'boolean') tl.ducking = { ...(tl.ducking || {}), enabled: fileData.enable_ducking }
+      if (loudnormFlag !== undefined) tl.loudnorm = loudnormFlag !== 'false'
+      else if (typeof fileData.loudnorm === 'boolean') tl.loudnorm = fileData.loudnorm
+      if (sharpenFlag !== undefined) tl.sharpen = Number(sharpenFlag)
+      else if (typeof fileData.sharpen === 'number') tl.sharpen = fileData.sharpen
+
+      const patchClip = (base: any, ov: any, idx?: number) => ({
+        ...base,
+        ...(typeof idx === 'number' ? { id: `clip-sb-${base.storyboardId}-${idx}` } : {}),
+        ...(typeof ov.in_sec === 'number' ? { inSec: ov.in_sec } : {}),
+        ...(typeof ov.out_sec === 'number' ? { outSec: ov.out_sec } : {}),
+        ...(typeof ov.speed === 'number' ? { speed: ov.speed } : {}),
+        ...(typeof ov.volume === 'number' ? { volume: ov.volume } : {}),
+        ...(typeof ov.reverse === 'boolean' ? { reverse: ov.reverse } : {}),
+        ...(typeof ov.mirror === 'boolean' ? { mirror: ov.mirror } : {}),
+        ...(typeof ov.freeze_tail_sec === 'number' ? { freezeTailSec: ov.freeze_tail_sec } : {}),
+        ...(Array.isArray(ov.keyframes) ? {
+          keyframes: ov.keyframes.map((k: any) => ({
+            offset: Number(k.offset),
+            scale: Number(k.scale),
+            x: Number(k.x ?? 0),
+            y: Number(k.y ?? 0),
+            opacity: Number(k.opacity ?? 1),
+          })),
+        } : {}),
+        ...(typeof ov.brightness === 'number' ? { brightness: ov.brightness } : {}),
+        ...(typeof ov.contrast === 'number' ? { contrast: ov.contrast } : {}),
+        ...(typeof ov.saturation === 'number' ? { saturation: ov.saturation } : {}),
+        ...(typeof ov.temperature === 'number' ? { temperature: ov.temperature } : {}),
+        ...(typeof ov.deflicker === 'boolean' ? { deflicker: ov.deflicker } : {}),
+        ...(typeof ov.audio_lead_in_sec === 'number' ? { audioLeadInSec: ov.audio_lead_in_sec } : {}),
+        ...(typeof ov.audio_tail_out_sec === 'number' ? { audioTailOutSec: ov.audio_tail_out_sec } : {}),
+        ...(ov.transition_in ? { transitionIn: ov.transition_in, transitionSec: ov.transition_in === 'cut' ? 0 : (ov.transition_sec ?? 0.28) } : {}),
+        ...(ov.video_effect ? { videoEffect: ov.video_effect } : {}),
+        ...(typeof ov.effect_intensity === 'number' ? { effectIntensity: ov.effect_intensity } : {}),
+        ...(ov.qa_note ? { qaNote: ov.qa_note } : {}),
+      })
+
+      if (Array.isArray(clipSequence) && clipSequence.length) {
+        const bySb = new Map<number, any>()
+        const byShot = new Map<number, any>()
+        for (const c of tl.videoClips || []) {
+          if (!bySb.has(Number(c.storyboardId))) bySb.set(Number(c.storyboardId), c)
+          if (!byShot.has(Number(c.storyboardNumber))) byShot.set(Number(c.storyboardNumber), c)
+        }
+        tl.videoClips = clipSequence
+          .map((item: any, idx: number) => {
+            const base = (item.storyboard_id != null ? bySb.get(Number(item.storyboard_id)) : undefined)
+              || (item.shot_number != null ? byShot.get(Number(item.shot_number)) : undefined)
+            return base ? patchClip(base, item, idx) : null
+          })
+          .filter(Boolean)
+      } else if (Array.isArray(clipOverrides) && clipOverrides.length) {
+        tl.videoClips = (tl.videoClips || []).map((c: any) => {
+          const ov = clipOverrides.find((o: any) =>
+            (o.clip_id && o.clip_id === c.id)
+            || (o.storyboard_id != null && Number(o.storyboard_id) === Number(c.storyboardId))
+            || (o.shot_number != null && Number(o.shot_number) === Number(c.storyboardNumber)),
+          )
+          return ov ? patchClip(c, ov) : c
+        })
+      }
+
+      if (Array.isArray(bgmSegments)) {
+        const byId = new Map(bgmTracks.map((b: any) => [Number(b.id), b]))
+        tl.bgmClips = bgmSegments.map((seg: any, idx: number) => {
+          const tr = byId.get(Number(seg.bgm_id))
+          if (!tr) throw new Error(`未找到 bgm_id=${seg.bgm_id}`)
+          return {
+            id: `bgm-${idx + 1}`,
+            bgmId: tr.id,
+            title: tr.title,
+            mood: tr.mood,
+            audioUrl: tr.audioUrl ?? tr.audio_url,
+            timelineStartSec: seg.start_sec,
+            timelineEndSec: seg.end_sec,
+            sourceOffsetSec: seg.source_offset_sec ?? 0,
+            volume: seg.volume ?? 0.30,
+            fadeInSec: seg.fade_in_sec ?? 1.2,
+            fadeOutSec: seg.fade_out_sec ?? 1.6,
+          }
+        })
+      }
+      if (Array.isArray(sfxSegments)) {
+        const byId = new Map(sfxTracks.map((s: any) => [Number(s.id), s]))
+        tl.sfxClips = sfxSegments.map((seg: any, idx: number) => {
+          const tr = byId.get(Number(seg.sfx_id))
+          if (!tr) throw new Error(`未找到 sfx_id=${seg.sfx_id}`)
+          const dur = Math.max(0.35, Number(tr.durationSec ?? tr.duration_sec) || 2.0)
+          return {
+            id: `sfx-${idx + 1}`,
+            sfxId: tr.id,
+            title: tr.title,
+            category: tr.category,
+            audioUrl: tr.audioUrl ?? tr.audio_url,
+            timelineStartSec: seg.start_sec,
+            timelineEndSec: seg.end_sec ?? (seg.start_sec + dur),
+            sourceOffsetSec: seg.source_offset_sec ?? 0,
+            volume: seg.volume ?? 0.38,
+            fadeInSec: seg.fade_in_sec ?? 0.04,
+            fadeOutSec: seg.fade_out_sec ?? 0.22,
+          }
+        })
+      }
+      if (Array.isArray(subtitles)) {
+        tl.subtitles = subtitles.map((sub: any, idx: number) => ({
+          id: sub.id || `sub-cli-${idx + 1}`,
+          storyboardId: sub.storyboard_id,
+          speaker: sub.speaker,
+          track: sub.track || 'dialogue',
+          text: sub.text,
+          startSec: sub.start_sec,
+          endSec: sub.end_sec,
+          detached: sub.detached ?? true,
+        }))
+      }
+      output = await client.request('PUT', `/timeline/episodes/${epId}`, { timeline: tl })
+    } else if (sub === 'switch-take') {
+      const sbId = flagNum(flags, 'storyboard')
+      const taskId = flagNum(flags, 'task')
+      if (!sbId || !taskId) throw new Error('请指定 --storyboard <sbId> --task <taskId>')
+      const task = await client.request<any>('GET', `/tasks/${taskId}`)
+      const localPath = task?.local_path || task?.localPath
+      if (!localPath) throw new Error(`任务 #${taskId} 无有效本地视频路径`)
+      output = await client.request('PUT', `/storyboards/${sbId}`, { video_url: localPath })
     } else if (sub === 'patch-clip') {
       output = await handleEditPatchClip(client, epId, flags)
     } else if (sub === 'render') {
       output = await handleEditRender(client, epId, flagBool(flags, 'wait'))
     } else {
-      throw new Error(`未知 edit 子命令: ${sub}`)
+      throw new Error(`未知 edit 子命令: ${sub}（支持 get | analyze | apply | switch-take | patch-clip | render）`)
     }
+  } else if (cmd === 'asset') {
+    const targetType = (flagStr(flags, 'type') || 'character') as 'character' | 'scene' | 'prop' | 'styling'
+    const action = (sub || 'list').replace(/-/g, '_') as any
+    output = await pdsManageAsset({
+      targetType,
+      action,
+      id: flagNum(flags, 'id') || (Number(arg3) || undefined),
+      characterId: flagNum(flags, 'character'),
+      stylingId: flagNum(flags, 'styling'),
+      dramaId: flagNum(flags, 'drama'),
+      episodeId: flagNum(flags, 'episode'),
+      fields: flagJson(flags, 'data'),
+    })
+  } else if (cmd === 'project') {
+    const action = (sub || '').replace(/-/g, '_') as any
+    output = await pdsManageProject({
+      action,
+      dramaId: flagNum(flags, 'drama') || (action.includes('drama') ? Number(arg3) || undefined : undefined),
+      episodeId: flagNum(flags, 'episode') || (action.includes('episode') || action.includes('snapshot') || action.includes('export') ? Number(arg3) || undefined : undefined),
+      snapshotId: flagNum(flags, 'snapshot'),
+      note: flagStr(flags, 'note'),
+      format: (flagStr(flags, 'format') as 'srt' | 'ass' | undefined),
+      outPath: flagStr(flags, 'out'),
+      fields: flagJson(flags, 'data'),
+    })
+  } else if (cmd === 'studio') {
+    const action = (sub || '').replace(/-/g, '_') as any
+    const rawId = flagStr(flags, 'id') || arg3
+    const parsedId = rawId && /^\d+$/.test(rawId) ? Number(rawId) : rawId
+    output = await pdsManageStudio({
+      action,
+      id: parsedId,
+      agentType: flagStr(flags, 'agent-type'),
+      lang: flagStr(flags, 'lang'),
+      fields: flagJson(flags, 'data'),
+    })
   } else if (cmd === 'skills') {
     if (sub === 'list') {
       const q = new URLSearchParams()
@@ -1512,8 +2315,28 @@ async function main() {
           reference_files: meta?.reference_files || [],
         }
       }
+    } else if (sub === 'external-status') {
+      const qs = new URLSearchParams()
+      if (flagBool(flags, 'remote')) qs.set('check_remote', '1')
+      if (flagBool(flags, 'refresh')) qs.set('refresh', '1')
+      const repo = flagStr(flags, 'repo')
+      if (repo) qs.set('repo', repo)
+      const q = qs.toString()
+      output = await client.request('GET', `/skills/external/status${q ? `?${q}` : ''}`)
+    } else if (sub === 'install-external') {
+      const source = flagStr(flags, 'source')
+      const agentsRaw = flagStr(flags, 'agents')
+      const skillsRaw = flagStr(flags, 'skills')
+      const repo = flagStr(flags, 'repo')
+      const body: Record<string, any> = {}
+      if (source) body.source = source
+      if (agentsRaw) body.agents = agentsRaw.split(',').map(s => s.trim()).filter(Boolean)
+      if (skillsRaw) body.skills = skillsRaw.split(',').map(s => s.trim()).filter(Boolean)
+      if (flagBool(flags, 'force')) body.force = true
+      if (repo) body.repo = repo
+      output = await client.request('POST', '/skills/external/install', body, 120_000)
     } else {
-      throw new Error(`未知 skills 子命令: ${sub}（支持 list | enable | disable | import | read）`)
+      throw new Error(`未知 skills 子命令: ${sub}（支持 list | enable | disable | import | read | external-status | install-external）`)
     }
   } else if (cmd === 'pipeline' && sub === 'run') {
     const epId = flagNum(flags, 'episode') || Number(arg3)

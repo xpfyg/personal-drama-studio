@@ -87,48 +87,15 @@
           <!-- 会话切换 -->
           <div class="ga-session-picker">
             <button
+              ref="sessionBtnRef"
               type="button"
               class="ga-icon-btn"
-              title="切换历史对话"
-              @click="showSessionMenu = !showSessionMenu"
+              :class="{ active: showSessionMenu }"
+              title="切换 / 管理历史会话"
+              @click.stop="toggleSessionMenu"
             >
               <History :size="14" />
             </button>
-            <div v-if="showSessionMenu" class="ga-session-menu">
-              <div class="ga-session-menu-head">
-                <span>历史会话</span>
-                <button type="button" class="ga-mini-btn primary" @click="createNewSession">
-                  <Plus :size="12" /> 新对话
-                </button>
-              </div>
-              <div class="ga-session-list">
-                <div
-                  v-for="s in sessions"
-                  :key="s.id"
-                  class="ga-session-item"
-                  :class="{ active: s.id === activeSessionId }"
-                  @click="selectSession(s.id)"
-                >
-                  <div class="ga-session-item-main">
-                    <span class="ga-session-item-title">{{ s.title }}</span>
-                    <span class="ga-session-item-meta">
-                      {{ modeLabel(s.mode) }}
-                      <template v-if="s.status === 'running'"> · 运行中</template>
-                      <template v-else-if="s.status === 'awaiting_confirmation'"> · 待确认</template>
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    class="ga-session-del"
-                    title="删除会话"
-                    @click.stop="removeSession(s.id)"
-                  >
-                    <Trash2 :size="12" />
-                  </button>
-                </div>
-                <div v-if="!sessions.length" class="ga-session-empty">暂无历史会话</div>
-              </div>
-            </div>
           </div>
 
           <button
@@ -413,6 +380,53 @@
                     </span>
                   </div>
                   <video :src="mediaUrl(card.mergedUrl)" controls playsinline class="ga-final-video" />
+                </div>
+
+                <!-- 4b. 3D 白模预演预览卡片 -->
+                <div v-else-if="card.type === 'clay_render'" class="ga-card ga-card-clay">
+                  <div class="ga-card-head">
+                    <span class="ga-card-badge blue">
+                      {{ card.rendererTier === 'webgl2' ? 'WebGL2 3D 白模' : '3D 白模预演' }}
+                    </span>
+                    <span class="ga-card-title">
+                      {{ card.title || '白模预演' }}（{{ card.durationSec }}s · {{ card.aspectRatio }}）
+                    </span>
+                  </div>
+                  <video
+                    :src="mediaUrl(card.clayVideoUrl)"
+                    :poster="card.posterUrl ? mediaUrl(card.posterUrl) : undefined"
+                    controls
+                    loop
+                    playsinline
+                    class="ga-final-video"
+                  />
+                  <div v-if="card.colorLegend?.length" class="ga-clay-legend">
+                    <span v-for="c in card.colorLegend" :key="c.name" class="ga-clay-chip">
+                      <i class="ga-clay-dot" :style="{ background: c.color }" />
+                      <span>{{ c.name }}</span>
+                    </span>
+                  </div>
+                  <div v-if="card.summary" class="ga-card-summary">{{ card.summary }}</div>
+                  <div v-if="card.visionQaNote" class="ga-clay-qa-note">视觉复查：{{ card.visionQaNote }}</div>
+                  <div class="ga-clay-links">
+                    <a
+                      v-if="card.editableProjectUrl"
+                      :href="mediaUrl(card.editableProjectUrl)"
+                      target="_blank"
+                      rel="noopener"
+                      class="ga-clay-link-btn"
+                    >
+                      打开 3D 可编辑工程 ↗
+                    </a>
+                    <button
+                      v-if="card.contactSheetUrl"
+                      type="button"
+                      class="ga-clay-link-btn"
+                      @click="previewImageUrl = mediaUrl(card.contactSheetUrl)"
+                    >
+                      查看 6 帧复查网格
+                    </button>
+                  </div>
                 </div>
 
                 <!-- 5. 页面/步骤定位快捷胶囊 -->
@@ -736,6 +750,86 @@
       />
     </section>
 
+    <!-- 顶层历史会话浮层（挂在根层避免被面板 overflow 裁切及冒泡误关闭） -->
+    <div
+      v-if="showSessionMenu && isOpen"
+      class="ga-session-menu"
+      :style="sessionMenuPosStyle"
+      @click.stop
+    >
+      <div class="ga-session-menu-head">
+        <span>历史会话（{{ sessions.length }}）</span>
+        <div class="ga-session-head-actions">
+          <button
+            v-if="sessions.length"
+            type="button"
+            class="ga-mini-btn danger"
+            :disabled="clearingAllSessions"
+            title="清空全部历史会话"
+            @click="confirmClearAllSessions = !confirmClearAllSessions"
+          >
+            <Trash2 :size="11" /> 清空
+          </button>
+          <button type="button" class="ga-mini-btn primary" @click="createNewSession">
+            <Plus :size="12" /> 新对话
+          </button>
+        </div>
+      </div>
+
+      <div v-if="confirmClearAllSessions && sessions.length" class="ga-session-confirm">
+        <span>确定清空全部 {{ sessions.length }} 条历史会话？</span>
+        <div class="ga-session-confirm-actions">
+          <button
+            type="button"
+            class="ga-mini-btn danger solid"
+            :disabled="clearingAllSessions"
+            @click="clearAllHistorySessions"
+          >
+            {{ clearingAllSessions ? '清空中…' : '确认清空' }}
+          </button>
+          <button
+            type="button"
+            class="ga-mini-btn"
+            :disabled="clearingAllSessions"
+            @click="confirmClearAllSessions = false"
+          >
+            取消
+          </button>
+        </div>
+      </div>
+
+      <div class="ga-session-list">
+        <div
+          v-for="s in sessions"
+          :key="s.id"
+          class="ga-session-item"
+          :class="{ active: s.id === activeSessionId }"
+          @click="selectSession(s.id)"
+        >
+          <div class="ga-session-item-main">
+            <span class="ga-session-item-title" :title="s.title">{{ s.title }}</span>
+            <span class="ga-session-item-meta">
+              {{ modeLabel(s.mode) }}
+              <template v-if="s.updated_at"> · {{ formatSessionTime(s.updated_at) }}</template>
+              <template v-if="s.status === 'running'"> · 运行中</template>
+              <template v-else-if="s.status === 'awaiting_confirmation'"> · 待确认</template>
+            </span>
+          </div>
+          <button
+            type="button"
+            class="ga-session-del"
+            :disabled="deletingSessionId === s.id"
+            title="删除该历史会话"
+            @click.stop="removeSession(s.id)"
+          >
+            <Loader2 v-if="deletingSessionId === s.id" :size="12" class="animate-spin" />
+            <Trash2 v-else :size="12" />
+          </button>
+        </div>
+        <div v-if="!sessions.length" class="ga-session-empty">暂无历史会话</div>
+      </div>
+    </div>
+
     <!-- 顶层向上弹出菜单：模式选择 / 文本模型选择（挂在根层避免被面板裁切） -->
     <div
       v-if="openDropdown === 'mode' && isOpen"
@@ -930,6 +1024,11 @@ const isOpen = ref(false)
 const isDocked = ref(false)
 const autoFollow = ref(false)
 const showSessionMenu = ref(false)
+const sessionBtnRef = ref<HTMLButtonElement | null>(null)
+const sessionMenuPos = reactive({ top: 56, left: 12, width: 300 })
+const deletingSessionId = ref<number | null>(null)
+const confirmClearAllSessions = ref(false)
+const clearingAllSessions = ref(false)
 const previewImageUrl = ref('')
 const viewportW = ref(1280)
 const viewportH = ref(800)
@@ -1088,6 +1187,49 @@ const dropdownPosStyle = computed(() => ({
   width: `${dropdownPos.width}px`,
 }))
 
+const sessionMenuPosStyle = computed(() => ({
+  top: `${sessionMenuPos.top}px`,
+  left: `${sessionMenuPos.left}px`,
+  width: `${sessionMenuPos.width}px`,
+}))
+
+function updateSessionMenuPos() {
+  if (typeof window === 'undefined' || !sessionBtnRef.value) return
+  const rect = sessionBtnRef.value.getBoundingClientRect()
+  const menuW = Math.min(308, window.innerWidth - 24)
+  sessionMenuPos.width = menuW
+  sessionMenuPos.left = Math.min(Math.max(12, rect.right - menuW), Math.max(12, window.innerWidth - menuW - 12))
+  sessionMenuPos.top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 160))
+}
+
+function toggleSessionMenu() {
+  hideHoverPreview(true)
+  openDropdown.value = null
+  confirmClearAllSessions.value = false
+  if (showSessionMenu.value) {
+    showSessionMenu.value = false
+    return
+  }
+  updateSessionMenuPos()
+  showSessionMenu.value = true
+  void refreshSessionsList()
+}
+
+function formatSessionTime(iso?: string | null): string {
+  if (!iso) return ''
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return ''
+  const diffMs = Date.now() - dt.getTime()
+  if (diffMs >= 0 && diffMs < 60_000) return '刚刚'
+  if (diffMs >= 0 && diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)}分钟前`
+  const nowDt = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  if (dt.getFullYear() === nowDt.getFullYear() && dt.getMonth() === nowDt.getMonth() && dt.getDate() === nowDt.getDate()) {
+    return `${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+  }
+  return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`
+}
+
 async function loadTextModels() {
   try {
     const list = await aiConfigAPI.list('text')
@@ -1099,6 +1241,7 @@ async function loadTextModels() {
 
 function closeAllDropdowns() {
   showSessionMenu.value = false
+  confirmClearAllSessions.value = false
   openDropdown.value = null
 }
 
@@ -1301,6 +1444,7 @@ function clampPositions() {
   winRect.h = Math.min(Math.max(460, winRect.h), Math.max(460, viewportH.value - 24))
   winRect.x = Math.min(Math.max(12, winRect.x), Math.max(12, viewportW.value - winRect.w - 12))
   winRect.y = Math.min(Math.max(12, winRect.y), Math.max(12, viewportH.value - winRect.h - 12))
+  if (showSessionMenu.value) updateSessionMenuPos()
 }
 
 function saveLayoutPrefs() {
@@ -1598,6 +1742,10 @@ async function refreshSessionsList() {
 
 async function selectSession(id: number) {
   showSessionMenu.value = false
+  confirmClearAllSessions.value = false
+  feedbackPendingMode.value = false
+  dismissedChoiceKey.value = ''
+  customChoiceOpen.value = false
   closeEventSource()
   try {
     const data = await assistantAPI.getSession(id)
@@ -1628,6 +1776,8 @@ async function selectSession(id: number) {
 
 async function createNewSession() {
   showSessionMenu.value = false
+  confirmClearAllSessions.value = false
+  feedbackPendingMode.value = false
   closeEventSource()
   try {
     const s = await assistantAPI.createSession({
@@ -1648,10 +1798,14 @@ async function createNewSession() {
 }
 
 async function removeSession(id: number) {
+  if (deletingSessionId.value === id) return
+  deletingSessionId.value = id
+  const wasActive = activeSessionId.value === id
   try {
     await assistantAPI.deleteSession(id)
     const res = await refreshSessionsList()
-    if (activeSessionId.value === id) {
+    toast.success('已删除历史会话')
+    if (wasActive) {
       if (res.recommended_session_id) {
         await selectSession(res.recommended_session_id)
       } else {
@@ -1660,6 +1814,24 @@ async function removeSession(id: number) {
     }
   } catch (e: any) {
     toast.error(e?.message || '删除会话失败')
+  } finally {
+    if (deletingSessionId.value === id) deletingSessionId.value = null
+  }
+}
+
+async function clearAllHistorySessions() {
+  if (clearingAllSessions.value) return
+  clearingAllSessions.value = true
+  try {
+    const res = await assistantAPI.clearSessions()
+    confirmClearAllSessions.value = false
+    showSessionMenu.value = false
+    toast.success(`已清空 ${res?.deleted_count ?? sessions.value.length} 条历史会话`)
+    await createNewSession()
+  } catch (e: any) {
+    toast.error(e?.message || '清空历史会话失败')
+  } finally {
+    clearingAllSessions.value = false
   }
 }
 
@@ -1862,9 +2034,24 @@ function focusFeedbackInput() {
 
 async function abortCurrentRun() {
   if (!activeSessionId.value) return
+  liveStepLabel.value = '正在中止当前任务…'
   try {
-    await assistantAPI.abortRun(activeSessionId.value)
-    toast.info('已发送中止指令')
+    const res = await assistantAPI.abortRun(activeSessionId.value)
+    if (res && res.aborted === false) {
+      // 后端已无在途任务（例如刚重启服务），立即释放前端运行态
+      isRunning.value = false
+      liveText.value = ''
+      liveStepLabel.value = ''
+      liveThinkingChars.value = 0
+      liveThinkingText.value = ''
+      liveToolCalls.value = []
+      if (currentSession.value) currentSession.value.status = 'idle'
+      closeEventSource()
+      await refreshSessionsList()
+      toast.info('已中止并复位会话状态')
+    } else {
+      toast.info('已发送中止指令')
+    }
   } catch (e: any) {
     toast.error(e?.message || '中止失败')
   }
@@ -1957,8 +2144,8 @@ onMounted(() => {
 })
 
 function onGlobalKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && openDropdown.value) {
-    openDropdown.value = null
+  if (e.key === 'Escape' && (openDropdown.value || showSessionMenu.value)) {
+    closeAllDropdowns()
   }
 }
 
@@ -2245,28 +2432,52 @@ onUnmounted(() => {
   border-color: var(--accent-border);
 }
 
-/* 会话下拉菜单 */
+/* 会话下拉菜单（挂在根层 fixed 浮出，避免被面板 overflow: hidden 裁切） */
 .ga-session-picker { position: relative; }
 .ga-session-menu {
-  position: absolute;
-  right: 0;
-  top: 34px;
-  width: 260px;
+  position: fixed;
+  pointer-events: auto;
+  width: 300px;
   background: var(--surface-raised);
-  border: 1px solid var(--border);
+  border: 1px solid var(--accent-border);
   border-radius: 12px;
-  box-shadow: var(--shadow-lg);
-  z-index: 20;
+  box-shadow: 0 18px 46px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(79, 70, 229, 0.08);
+  z-index: 10070;
   overflow: hidden;
+  animation: gaHoverFade 0.13s var(--ease-out) both;
 }
 .ga-session-menu-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border);
   font-size: 12px;
   font-weight: 600;
+  color: var(--text-0);
+}
+.ga-session-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ga-session-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--error-bg, rgba(239, 68, 68, 0.09));
+  border-bottom: 1px solid rgba(239, 68, 68, 0.24);
+  font-size: 11px;
+  color: var(--error, #dc2626);
+}
+.ga-session-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 .ga-mini-btn {
   display: inline-flex;
@@ -2280,13 +2491,30 @@ onUnmounted(() => {
   color: var(--text-1);
   cursor: pointer;
 }
+.ga-mini-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 .ga-mini-btn.primary {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
 }
+.ga-mini-btn.danger {
+  color: var(--error, #dc2626);
+  border-color: rgba(239, 68, 68, 0.3);
+  background: transparent;
+}
+.ga-mini-btn.danger:hover:not(:disabled) {
+  background: var(--error-bg, rgba(239, 68, 68, 0.1));
+}
+.ga-mini-btn.danger.solid {
+  background: var(--error, #dc2626);
+  border-color: var(--error, #dc2626);
+  color: #fff;
+}
 .ga-session-list {
-  max-height: 260px;
+  max-height: 300px;
   overflow-y: auto;
   padding: 4px;
 }
@@ -2303,6 +2531,7 @@ onUnmounted(() => {
 .ga-session-item.active { background: var(--accent-bg); }
 .ga-session-item-main {
   min-width: 0;
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -2310,6 +2539,7 @@ onUnmounted(() => {
 .ga-session-item-title {
   font-size: 12px;
   font-weight: 600;
+  color: var(--text-0);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2319,14 +2549,22 @@ onUnmounted(() => {
   color: var(--text-2);
 }
 .ga-session-del {
+  flex-shrink: 0;
   border: none;
   background: transparent;
-  color: var(--text-3);
+  color: var(--text-2);
+  opacity: 0.72;
   cursor: pointer;
-  padding: 4px;
-  border-radius: 5px;
+  padding: 5px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.14s;
 }
-.ga-session-del:hover { color: var(--error); background: var(--error-bg); }
+.ga-session-item:hover .ga-session-del { opacity: 1; }
+.ga-session-del:hover:not(:disabled) { color: var(--error, #dc2626); background: var(--error-bg, rgba(239, 68, 68, 0.1)); }
+.ga-session-del:disabled { opacity: 0.45; cursor: not-allowed; }
 .ga-session-empty {
   padding: 16px;
   text-align: center;
@@ -3674,6 +3912,55 @@ onUnmounted(() => {
 .ga-doc-meta {
   opacity: 0.72;
   font-size: 10px;
+}
+.ga-card-clay .ga-clay-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.ga-clay-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-primary, #334155);
+}
+.ga-clay-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+.ga-clay-qa-note {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-secondary, #64748b);
+}
+.ga-clay-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.ga-clay-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  text-decoration: none;
+  background: rgba(47, 116, 224, 0.12);
+  border: 1px solid rgba(47, 116, 224, 0.3);
+  color: #2f74e0;
+  cursor: pointer;
+}
+.ga-clay-link-btn:hover {
+  background: rgba(47, 116, 224, 0.2);
 }
 
 @keyframes gaSpin {

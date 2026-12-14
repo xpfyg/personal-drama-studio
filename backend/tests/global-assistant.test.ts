@@ -23,6 +23,8 @@ const { AGENT_SKILL_MAP, loadAgentSkills, loadVideoModelPromptSkill, setSkillEna
 const { buildAgentRequestContext, getInvokedSkillsFromRC } = await import('../src/agents/context.js')
 const { resolveVideoModelCapabilityBySpec } = await import('../src/services/video-model-capabilities.js')
 const { buildLanguageDirective } = await import('../src/agents/language.js')
+const { validateChineseDirectorialText } = await import('../src/services/prompt-language-guard.js')
+const { pdsManageStoryboard } = await import('../src/services/pds-studio-ops.js')
 const { pdsDirectorTools } = await import('../src/agents/tools/pds-director-tools.js')
 const {
   auditAndRepairNextShotPrompt,
@@ -43,9 +45,11 @@ const { evaluatePrevTailContinuityGate, parseStagingJson, resolveVisionModelCand
 const { inspectEpisodeVideos } = await import('../src/services/multimodal-qa.js')
 const { extractTextFromBuffer, ingestDocumentFromBuffer, sliceNovelForEpisodes } = await import('../src/services/document-reader.js')
 const { default: assistantRoute } = await import('../src/routes/assistant.js')
+const { default: storyboardsRoute } = await import('../src/routes/storyboards.js')
 
 const app = new Hono()
 app.route('/api/v1/assistant', assistantRoute)
+app.route('/api/v1/storyboards', storyboardsRoute)
 
 test.after(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true })
@@ -54,7 +58,7 @@ test.after(() => {
 test('studio_director agent is registered with personal-drama-studio skill', async () => {
   assert.ok(validAgentTypes.includes('studio_director'))
   assert.ok(agentRegistry.studio_director)
-  assert.deepEqual(AGENT_SKILL_MAP.studio_director, ['studio-director'])
+  assert.ok(AGENT_SKILL_MAP.studio_director.includes('studio-director'))
   const skillText = await loadAgentSkills('studio_director', 'zh')
   assert.match(skillText, /拓途短剧工作台全链路导演 SOP/)
   assert.match(skillText, /压轴结尾钩子/)
@@ -88,6 +92,39 @@ test('assistant sessions CRUD, mode switch, and drama_id recommendation', async 
 
   const delRes = await app.request(`/api/v1/assistant/sessions/${created.id}`, { method: 'DELETE' })
   assert.equal(delRes.status, 200)
+
+  // 批量清空历史会话（支持 keep_id 保留指定会话 + 全量清空并级联删除消息）
+  const s1 = ((await (await app.request('/api/v1/assistant/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ drama_id: 42, title: '历史会话 A' }),
+  })).json()) as any).data
+  const s2 = ((await (await app.request('/api/v1/assistant/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ drama_id: 42, title: '历史会话 B' }),
+  })).json()) as any).data
+  await db.insert(schema.assistantMessages).values({
+    sessionId: s1.id,
+    role: 'user',
+    content: '测试待清空消息',
+    createdAt: new Date().toISOString(),
+  })
+
+  const keepRes = await app.request(`/api/v1/assistant/sessions?keep_id=${s2.id}`, { method: 'DELETE' })
+  assert.equal(keepRes.status, 200)
+  const keepJson = ((await keepRes.json()) as any).data
+  assert.ok(keepJson.deleted_ids.includes(s1.id))
+  assert.ok(!keepJson.deleted_ids.includes(s2.id))
+  const orphanMsgs = await db.select().from(schema.assistantMessages).where(eq(schema.assistantMessages.sessionId, s1.id))
+  assert.equal(orphanMsgs.length, 0)
+
+  const clearAllRes = await app.request('/api/v1/assistant/sessions', { method: 'DELETE' })
+  assert.equal(clearAllRes.status, 200)
+  const clearAllJson = ((await clearAllRes.json()) as any).data
+  assert.ok(clearAllJson.deleted_count >= 1)
+  const afterList = ((await (await app.request('/api/v1/assistant/sessions')).json()) as any).data
+  assert.equal(afterList.sessions.length, 0)
 })
 
 test('advisor mode hard-blocks run_episode_pipeline tool', async () => {
@@ -442,7 +479,7 @@ test('InternalStudioClient has no default hardcoded timeout and respects caller 
   assert.equal(seenSignalAborted, false)
 
   ac.abort()
-  await client.request('GET', '/health', undefined, null, ac.signal)
+  await assert.rejects(() => client.request('GET', '/health', undefined, null, ac.signal), /任务已被用户中止/)
   assert.equal(seenSignalAborted, true)
 })
 
@@ -1513,15 +1550,399 @@ test('video model prompt skills auto-route per model family (happywan / wan3 / m
   assert.ok(loadVideoModelPromptSkill(happyCap, 'zh'))
 })
 
-test('buildLanguageDirective enforces Chinese directorial prompts + localized dialogue/cast/scene/in-frame text for overseas markets', () => {
+test('buildLanguageDirective enforces Chinese directorial prompts + localized dialogue/cast/scene/in-frame text across all markets', () => {
   assert.equal(buildLanguageDirective('zh'), '')
-  const enDir = buildLanguageDirective('en')
-  assert.match(enDir, /中文导演提示词 \+ 目标市场本土化呈现/)
-  assert.match(enDir, /全部用简体中文编写/)
-  assert.match(enDir, /English/)
-  assert.match(enDir, /严禁出现中文汉字/)
+  for (const [lang, nativeRe, regionRe] of [
+    ['en', /English/, /欧美\/国际真人演员立体骨相/],
+    ['es', /Español/, /拉美\/西班牙本土真人演员/],
+    ['ja', /日本語/, /日本本土真人演员骨相/],
+    ['ko', /한국어/, /韩国本土真人演员骨相/],
+    ['fr', /fr/, /目标市场对应的本土人物骨相/],
+  ] as const) {
+    const dir = buildLanguageDirective(lang)
+    assert.match(dir, /全中文提示词与导演调度/)
+    assert.match(dir, /简体中文/)
+    assert.match(dir, nativeRe)
+    assert.match(dir, regionRe)
+    assert.match(dir, /严禁出现中文汉字/)
+    assert.match(dir, /防外文传染/)
+  }
+})
 
-  const jaDir = buildLanguageDirective('ja')
-  assert.match(jaDir, /日本語/)
-  assert.match(jaDir, /日本本土人物面孔/)
+test('validateChineseDirectorialText allows Chinese prompts with foreign dialogue & multi-word English @assets while rejecting pure-English directorial prose', () => {
+  const knownAssets = ['AEGIS-07 Cockpit Interior', 'COMMANDER ELLIS', 'RHEA KOVACS', 'MARCUS "DEX" DEXTER']
+
+  // 1. 合法双轨：中文调度 + 多词英文资产名 + 英文引号台词
+  const validEn = '9:16 竖屏实拍。@AEGIS-07 Cockpit Interior 半淹没驾驶舱冷蓝应急灯闪烁；[0s-4.5s] 缓慢推近 @RHEA KOVACS 特写，她咬紧牙关，#RHEA KOVACS 低声说："Then we go down together. Instead of watching it happen from the sand." [4.5s-8s] 切 @COMMANDER ELLIS 反应近景，无线电杂音回荡。'
+  assert.equal(validateChineseDirectorialText(validEn, '分镜 #1 的 video_prompt', knownAssets), null)
+
+  // 2. 合法双轨：中文调度 + 西语/日语/韩语台词
+  const validEs = '全景推进，拉美裔女主站在马德里旧公寓阳台，#Elena 颤声说："No vuelvas a tocar esa puerta nunca más." 镜头缓慢拉远。'
+  assert.equal(validateChineseDirectorialText(validEs, '分镜 #2 的 video_prompt', ['Elena']), null)
+
+  // 3. 合法短测试文本：放行
+  assert.equal(validateChineseDirectorialText('@小白走路。', '分镜 #3 的 video_prompt'), null)
+
+  // 4. 违规：纯英文外貌描述（防历史英文资产传染）
+  const invalidAppearance = 'Caucasian man, 22, slim and still slightly unfinished through the shoulders, narrow oval face with soft cheekbones, unformed jaw, short straight nose and thin mouth that presses shut.'
+  const err1 = validateChineseDirectorialText(invalidAppearance, '角色「CADET HALLOWAY」的 appearance', ['CADET HALLOWAY'])
+  assert.ok(err1 && err1.includes('简体中文'), `expected Chinese rejection, got: ${err1}`)
+
+  // 5. 违规：纯英文镜头调度描述
+  const invalidVideo = '9:16 vertical, photoreal live-action trailer beat. Wide low-angle from water level, camera static as a heavy bomb drops straight down through storm rain and erupts in a massive white radial spray column.'
+  const err2 = validateChineseDirectorialText(invalidVideo, '分镜 #4 的 video_prompt', knownAssets)
+  assert.ok(err2 && err2.includes('简体中文'), `expected Chinese rejection, got: ${err2}`)
+})
+
+test('pdsManageStoryboard supports auto-increment create, storyboard_number update, delete compaction, and explicit reorder', async () => {
+  registerInternalAppFetch(app.fetch)
+  const ts = new Date().toISOString()
+  const dramaId = getInsertId(await db.insert(schema.dramas).values({
+    title: '分镜重排测试剧',
+    style: 'live-urban',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+  const episodeId = getInsertId(await db.insert(schema.episodes).values({
+    dramaId,
+    episodeNumber: 1,
+    title: '第 1 集',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+
+  // 1. 连续 create 不传 storyboard_number → 自动递增 1, 2, 3，且保留 video_prompt/atmosphere
+  const s1 = await pdsManageStoryboard({ action: 'create', episodeId, fields: { title: '冷开场', duration: 8, video_prompt: '测试视频词1', atmosphere: '冷蓝雨夜' } })
+  const s2 = await pdsManageStoryboard({ action: 'create', episodeId, fields: { title: '文戏对峙', duration: 12 } })
+  const s3 = await pdsManageStoryboard({ action: 'create', episodeId, fields: { title: '结尾钩子', duration: 10 } })
+  assert.equal(s1.storyboard_number, 1)
+  assert.equal(s1.video_prompt, '测试视频词1')
+  assert.equal(s1.atmosphere, '冷蓝雨夜')
+  assert.equal(s2.storyboard_number, 2)
+  assert.equal(s3.storyboard_number, 3)
+
+  // 2. update 支持直接修改 storyboard_number（含 shot_number 别名）
+  await pdsManageStoryboard({ action: 'update', episodeId, storyboardId: s3.id, fields: { storyboard_number: 9 } })
+  let rows = await db.select().from(schema.storyboards).where(eq(schema.storyboards.episodeId, episodeId))
+  assert.equal(rows.find(r => r.id === s3.id)?.storyboardNumber, 9)
+
+  await pdsManageStoryboard({ action: 'update', episodeId, storyboardId: s3.id, fields: { shot_number: 5 } })
+  rows = await db.select().from(schema.storyboards).where(eq(schema.storyboards.episodeId, episodeId))
+  assert.equal(rows.find(r => r.id === s3.id)?.storyboardNumber, 5)
+
+  // 3. reorder 按显式 ID 顺序重排为 1..3
+  const reordered = await pdsManageStoryboard({ action: 'reorder', episodeId, orderedStoryboardIds: [s3.id, s1.id, s2.id] })
+  assert.deepEqual(reordered.storyboards.map((x: any) => [x.id, x.storyboard_number]), [
+    [s3.id, 1],
+    [s1.id, 2],
+    [s2.id, 3],
+  ])
+
+  // 4. delete 中间分镜后自动连续补号为 1, 2
+  await pdsManageStoryboard({ action: 'delete', episodeId, storyboardId: s1.id })
+  const remaining = await db.select().from(schema.storyboards)
+    .where(eq(schema.storyboards.episodeId, episodeId))
+    .orderBy(schema.storyboards.storyboardNumber)
+  assert.deepEqual(remaining.map(r => [r.id, r.storyboardNumber]), [
+    [s3.id, 1],
+    [s2.id, 2],
+  ])
+})
+
+test('clay-render renders multi-archetype mech vs quadruped battle and syncClaySceneToVideoPrompt writes concise mapping prompt without LLM bloat', async () => {
+  const {
+    describeClayColorZh,
+    describeClayArchetypeZh,
+    buildConciseClayVideoPrompt,
+    renderClaySceneToMp4,
+    syncClaySceneToVideoPrompt,
+  } = await import('../src/services/clay-render.js')
+  const { assembleStoryboardVideoPayload } = await import('../src/services/video-chain.js')
+  const { AliyunWanVideoAdapter } = await import('../src/services/adapters/aliyun-wan-video.js')
+  const { OpenAIVideoAdapter } = await import('../src/services/adapters/openai-video.js')
+
+  assert.equal(describeClayColorZh('#FFFFFF'), '白色')
+  assert.equal(describeClayColorZh('#3B82F6'), '蓝色')
+  assert.equal(describeClayColorZh('#A855F7'), '紫色')
+  assert.equal(describeClayColorZh('#E05252'), '红色')
+  assert.equal(describeClayArchetypeZh('human'), '人体')
+  assert.equal(describeClayArchetypeZh('mech'), '双足机甲')
+  assert.equal(describeClayArchetypeZh('quadruped'), '四足巨兽')
+
+  const ts = new Date().toISOString()
+  const dramaId = getInsertId(await db.insert(schema.dramas).values({
+    title: '巨物白模测试剧',
+    style: 'live-western',
+    language: 'en',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+  const episodeId = getInsertId(await db.insert(schema.episodes).values({
+    dramaId,
+    episodeNumber: 1,
+    title: 'EP1',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+  const sceneId = getInsertId(await db.insert(schema.scenes).values({
+    dramaId,
+    location: 'Burning City Ruins Street',
+    time: 'Night',
+    prompt: '燃烧废墟街道夜雨空镜',
+    imageUrl: 'https://example.com/scene.jpg',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+  const charId = getInsertId(await db.insert(schema.characters).values({
+    dramaId,
+    name: 'RIFT LEVIATHAN',
+    imageUrl: 'https://example.com/leviathan.jpg',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+  const propId = getInsertId(await db.insert(schema.props).values({
+    dramaId,
+    name: 'AEGIS-07',
+    type: 'mech',
+    imageUrl: 'https://example.com/aegis.jpg',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+  const sbId = getInsertId(await db.insert(schema.storyboards).values({
+    episodeId,
+    storyboardNumber: 1,
+    sceneId,
+    title: '巨物首撞',
+    description: '机甲与四足鳄类巨兽在废墟街道正面对撞。无台词。',
+    videoPrompt: '9:16 竖屏实拍。旧提示词占位。',
+    duration: 4,
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+  await db.insert(schema.storyboardCharacters).values({ storyboardId: sbId, characterId: charId })
+  await db.insert(schema.storyboardProps).values({ storyboardId: sbId, propId })
+
+  const scene = {
+    version: 1 as const,
+    title: '巨物首撞预演',
+    summary: '蓝衣机甲与紫衣四足鳄类巨兽在废墟街心正面对撞并炸出冲击波环',
+    durationSec: 4,
+    aspectRatio: '9:16',
+    skyColor: '#CFD8E4',
+    groundColor: '#A6B0BD',
+    beats: [
+      { startSec: 0, endSec: 2, action: '机甲自左侧冲入废墟，四足巨兽自右侧爬出', camera: '贴地仰拍推进' },
+      { startSec: 2, endSec: 4, action: '双方街心对撞炸出白色冲击波环，机甲滑退', camera: '缓拉定格对峙' },
+    ],
+    characters: [
+      { id: 'm1', name: 'AEGIS-07', color: '#3B82F6', archetype: 'mech' as const, height: 18, keyframes: [{ t: 0, x: -12, z: 0, yaw: 1.5, armPose: 'charge' as const }, { t: 4, x: -4, z: 0, yaw: 1.5, armPose: 'brace' as const }] },
+      { id: 'b1', name: 'RIFT LEVIATHAN', color: '#A855F7', archetype: 'quadruped' as const, height: 9, length: 34, width: 8.5, keyframes: [{ t: 0, x: 14, z: 0, yaw: -1.5, tailYaw: 0.6, jawOpen: 0.3 }, { t: 4, x: 6, z: 0, yaw: -1.5, tailYaw: -0.5, jawOpen: 0.9 }] },
+    ],
+    objects: [
+      { id: 'ring1', name: '冲击波环', shape: 'ring' as const, color: '#F1F5F9', size: [26, 0.8, 26] as [number, number, number], keyframes: [{ t: 0, x: 0, y: 6, z: 0, scale: 0.01 }, { t: 2.5, x: 0, y: 6, z: 0, scale: 1.1 }] },
+    ],
+    cameras: [{ startSec: 0, endSec: 4, fromPos: [0, 3.5, 32] as [number, number, number], toPos: [-2, 4, 26] as [number, number, number], fromLookAt: [0, 9, 0] as [number, number, number], toLookAt: [0, 9, 0] as [number, number, number], fov: 52 }],
+  }
+
+  const rendered = await renderClaySceneToMp4(scene)
+  assert.ok(fs.existsSync(rendered.absPath) && fs.statSync(rendered.absPath).size > 5000)
+
+  await db.update(schema.storyboards).set({
+    clayVideoUrl: rendered.relUrl,
+    claySceneJson: JSON.stringify(scene),
+  }).where(eq(schema.storyboards.id, sbId))
+
+  const synced = await syncClaySceneToVideoPrompt(sbId, { sceneJson: scene, beats: scene.beats })
+  assert.equal(synced.video_prompt, [
+    '参考 @白模预演 这个白模视频的主体动作、运动轨迹、运镜、切镜、空间关系等时序信息。',
+    '主体1参考 @AEGIS-07，对应白模视频中的蓝色双足机甲',
+    '主体2参考 @RIFT LEVIATHAN，对应白模视频中的紫色四足巨兽',
+    '场景参考 @Burning City Ruins Street',
+  ].join('\n'))
+  const [freshSb] = await db.select().from(schema.storyboards).where(eq(schema.storyboards.id, sbId))
+  assert.equal(freshSb.videoPrompt, synced.video_prompt)
+
+  // 验证人类双人戏 + 对白保留（含合法 #音色）
+  const humanPrompt = buildConciseClayVideoPrompt({
+    scene: {
+      ...scene,
+      characters: [
+        { id: 'c1', name: '林小舟', color: '#FFFFFF', archetype: 'human', keyframes: [{ t: 0, x: -1, z: 0 }] },
+        { id: 'c2', name: '大鹏', color: '#3B82F6', archetype: 'human', keyframes: [{ t: 0, x: 1, z: 0 }] },
+      ],
+    },
+    sceneLocation: '会展中心B馆',
+    boundChars: [
+      { name: '林小舟', voiceAudioUrl: 'static/voices/xiaozhou.wav' },
+      { name: '大鹏', voiceAudioUrl: null },
+    ],
+    boundProps: [],
+    beforePrompt: '[0s-3s] #林小舟 说：「排真的那个。」 #大鹏 回：「剩下的呢？」',
+  })
+  assert.match(humanPrompt, /^参考 @白模预演 这个白模视频的人物动作、运动轨迹、运镜、切镜、空间关系等时序信息。/)
+  assert.match(humanPrompt, /人物1参考 @林小舟，对应白模视频中的白色人体/)
+  assert.match(humanPrompt, /人物2参考 @大鹏，对应白模视频中的蓝色人体/)
+  assert.match(humanPrompt, /场景参考 @会展中心B馆/)
+  assert.match(humanPrompt, /#林小舟/)
+  assert.doesNotMatch(humanPrompt, /#大鹏/)
+
+  // 验证 video-chain + AliyunWanVideoAdapter / OpenAIVideoAdapter 全链路解析（含 @Video1 / @ImageN 兼容）
+  const assembled = await assembleStoryboardVideoPayload(sbId, { includeStylePrefix: false })
+  assert.match(assembled.prompt, /参考 参考视频1 这个白模视频的主体动作/)
+  assert.match(assembled.prompt, /主体1参考 @图片3AEGIS-07/)
+  assert.match(assembled.prompt, /主体2参考 @图片2RIFT LEVIATHAN/)
+  assert.match(assembled.prompt, /场景参考 @图片1Burning City Ruins Street/)
+  assert.equal(assembled.prompt.split('这个白模视频').length, 2, '不应重复追加白模尾巴')
+
+  const wanAdapter = new AliyunWanVideoAdapter()
+  const wanReq = wanAdapter.buildGenerateRequest(
+    { provider: 'aliyun', baseUrl: 'https://dashscope.aliyuncs.com', apiKey: 'k', model: 'happywan-prime' } as any,
+    {
+      model: 'happywan-prime',
+      prompt: assembled.prompt,
+      referenceImageUrls: JSON.stringify(assembled.referenceImageUrls),
+      referenceVideoUrls: JSON.stringify(['https://example.com/clay.mp4']),
+      duration: 4,
+      aspectRatio: '9:16',
+      resolution: '720p',
+    } as any,
+  )
+  assert.match(wanReq.body.input.prompt, /参考 视频1 这个白模视频的主体动作/)
+  assert.match(wanReq.body.input.prompt, /主体1参考 图3AEGIS-07/)
+  assert.match(wanReq.body.input.prompt, /场景参考 图1Burning City Ruins Street/)
+
+  // 验证手写 @Video1 / @Image2 / @Image1 直接输入也能在 OpenAI Wan3 中转适配器正确转为 视频1 / 图2 / 图1
+  const openaiAdapter = new OpenAIVideoAdapter()
+  const manualReq = openaiAdapter.buildGenerateRequest(
+    { provider: 'openai', baseUrl: 'https://relay.example.com', apiKey: 'k', model: 'happywan-prime' } as any,
+    {
+      model: 'happywan-prime',
+      prompt: '参考@Video1 这个白模视频的人物动作。\n人物1参考@Image2 对应白模视频中的白色人体\n场景参考@Image1',
+      referenceImageUrls: JSON.stringify(['https://example.com/s.jpg', 'https://example.com/c.jpg']),
+      referenceVideoUrls: JSON.stringify(['https://example.com/clay.mp4']),
+      duration: 5,
+      aspectRatio: '9:16',
+      resolution: '720p',
+    } as any,
+  )
+  assert.match(manualReq.body.metadata.input.prompt, /参考视频1 这个白模视频的人物动作/)
+  assert.match(manualReq.body.metadata.input.prompt, /人物1参考图2 对应白模视频中的白色人体/)
+  assert.match(manualReq.body.metadata.input.prompt, /场景参考图1/)
+})
+
+test('FFmpeg NLE timeline-renderer renders reverse, mirror, freezeTailSec, multi-point keyframes, zero-drift xfade dissolve, color grading, deflicker, sharpen, and loudnorm', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { ffmpegPath } = await import('../src/utils/ffmpeg.js')
+  const { STORAGE_ROOT, DATA_ROOT } = await import('../src/utils/paths.js')
+  const { recomputeTimelineMasterClock } = await import('../src/services/timeline-types.js')
+  const { renderEpisodeTimeline, awaitRenderCompletion } = await import('../src/services/timeline-renderer.js')
+
+  const bin = ffmpegPath || 'ffmpeg'
+  const vidDir = path.join(STORAGE_ROOT, 'videos')
+  fs.mkdirSync(vidDir, { recursive: true })
+  const clipA = path.join(vidDir, 'nle-test-a.mp4')
+  const clipB = path.join(vidDir, 'nle-test-b.mp4')
+  for (const [outFile, freq] of [[clipA, '440'], [clipB, '660']] as const) {
+    execFileSync(bin, [
+      '-y',
+      '-f', 'lavfi', '-i', 'testsrc=duration=2:size=360x640:rate=30',
+      '-f', 'lavfi', '-i', `sine=frequency=${freq}:duration=2`,
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+      '-shortest', outFile,
+    ], { stdio: 'pipe' })
+  }
+
+  const ts = new Date().toISOString()
+  const dramaId = getInsertId(await db.insert(schema.dramas).values({
+    title: 'NLE 进阶剪辑能力测试剧',
+    style: 'live-urban',
+    aspectRatio: '9:16',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+  const episodeId = getInsertId(await db.insert(schema.episodes).values({
+    dramaId,
+    episodeNumber: 1,
+    title: 'EP1',
+    resolution: '480p',
+    createdAt: ts,
+    updatedAt: ts,
+  }))
+
+  const spec = recomputeTimelineMasterClock({
+    version: 1,
+    episodeId,
+    fps: 30,
+    burnSubtitles: false,
+    subtitlePreset: 'drama_karaoke',
+    ducking: { enabled: true, threshold: 0.035, ratio: 6, attackMs: 60, releaseMs: 500 },
+    loudnorm: true,
+    sharpen: 0.5,
+    rawDurationSec: 4,
+    totalDurationSec: 0,
+    videoClips: [
+      {
+        id: 'c1',
+        storyboardId: 1,
+        storyboardNumber: 1,
+        videoUrl: 'static/videos/nle-test-a.mp4',
+        sourceDurationSec: 2,
+        inSec: 0,
+        outSec: 1.4,
+        speed: 1.0,
+        volume: 1.0,
+        reverse: true,
+        mirror: true,
+        freezeTailSec: 0.6,
+        keyframes: [
+          { offset: 0, scale: 1.0, x: 0, y: 0, opacity: 0.2 },
+          { offset: 0.4, scale: 1.25, x: 20, y: 0, opacity: 1.0 },
+          { offset: 1, scale: 1.3, x: -15, y: 5, opacity: 1.0 },
+        ],
+        brightness: 0.04,
+        contrast: 1.08,
+        saturation: 1.12,
+        temperature: 7400,
+        deflicker: true,
+        transitionIn: 'cut',
+        transitionSec: 0,
+        timelineStartSec: 0,
+        timelineEndSec: 0,
+      },
+      {
+        id: 'c2',
+        storyboardId: 2,
+        storyboardNumber: 2,
+        videoUrl: 'static/videos/nle-test-b.mp4',
+        sourceDurationSec: 2,
+        inSec: 0,
+        outSec: 1.5,
+        speed: 1.0,
+        volume: 1.0,
+        transitionIn: 'dissolve',
+        transitionSec: 0.3,
+        videoEffect: 'vignette_dark',
+        effectIntensity: 1.0,
+        timelineStartSec: 0,
+        timelineEndSec: 0,
+      },
+    ],
+    subtitles: [],
+    bgmClips: [],
+    sfxClips: [],
+  })
+
+  // 验证主时钟：Clip1 = 1.4 + 0.6 = 2.0s，Clip2 = 1.5s，零漂移总长 = 3.5s
+  assert.equal(spec.totalDurationSec, 3.5)
+  assert.equal(spec.videoClips[0].timelineEndSec, 2.0)
+  assert.equal(spec.videoClips[1].timelineStartSec, 2.0)
+
+  const mergeId = await renderEpisodeTimeline(episodeId, dramaId, spec)
+  const done = await awaitRenderCompletion(mergeId, 60_000)
+  assert.equal(done.status, 'completed')
+  assert.ok(done.mergedUrl)
+  const outAbs = path.join(DATA_ROOT, done.mergedUrl!)
+  assert.ok(fs.existsSync(outAbs) && fs.statSync(outAbs).size > 5000)
+  assert.ok(Math.abs((done.duration || 0) - 4) <= 1, `rendered duration should be ~3.5s (rounded 4s), got ${done.duration}`)
 })

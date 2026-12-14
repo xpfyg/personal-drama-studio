@@ -2,25 +2,95 @@
 name: personal-drama-studio
 description: >-
   全程接管「拓途短剧工作台」(Tuotu Drama Studio) 的短剧生产、多模态质检与智能精剪 CLI 工作流。
-  当用户要求创建/推进短剧剧集、提取角色/场景/道具、设计角色参考音色(TTS)、生成分镜图/视频、
+  当用户要求创建/推进短剧剧集、提取角色/场景/道具、设计角色参考音色(TTS)、生成白模预演/分镜图/视频、
   审片质检(Contact Sheet)、生成真实 AI 配乐(BGM)或渲染精剪成片时触发。
+  开干前必须先探测可用模型与本地 Blender 环境，并与用户进行交互式工作流方案确认（首推 3D 白模预演；
+  若检测到火山 SeedAudio 1.5 可用则首推 Pre-lay 原声先行模式，并提前确认语速倍率与是否需要原生 BGM）。
   必须优先使用本地 `./pds ... --json` CLI，绝不使用浏览器点击替代后台流水线操作。
+metadata:
+  skill_version: "1.2.0"
 ---
 
 # 拓途短剧工作台 Agent 接管手册（`./pds` CLI）
 
 ## 核心原则
 
-1. **CLI 优先，零浏览器点击损耗**：所有项目、剧集、资产、音色、分镜、质检、配乐与精剪渲染一律通过仓库根目录 `./pds <cmd> --json` 直连本地后端 (`http://localhost:5679/api/v1/*`)。用户在浏览器打开 `http://localhost:5679` 时仍可实时看到同步的队列与成品。
-2. **先体检再干活，按需动态查模型**：接管任何新集前，先运行 `./pds doctor --json` 确认后端在线且 `text / image / video / tts / music` 五类 AI 服务当前默认模型渠道可用（`text / image / video` 通常走企业内部中转「拓途办公」，`tts / music` 可由第三方直连专项承载）。
+1. **CLI 优先，零浏览器点击损耗**：所有项目、剧集、资产、音色、分镜、质检、配乐与精剪渲染一律通过 `pds <cmd> --json` 直连本地工作台后端，用户在桌面端或浏览器中可实时看到同步的队列与成品。
+   - **CLI 调用路径与端口自动发现（区分 macOS 与 Windows，支持桌面安装包与源码目录）**：
+     - **用户安装桌面版「拓途短剧工作台」（macOS `.dmg` / Windows `.exe`）后**：先启动工作台并在 **`设置 → Agent 配置 → 外部 Agent 接管`** 点击一次 **「一键安装 / 更新（内置版）」**，工作台会自动安装技能并生成免源码、零原生依赖的全局 CLI（即使 Windows 未装 Node.js，也会自动复用工作台内置 Electron 运行时执行）：
+       - **macOS / Linux**：`~/.tuotu-drama/bin/pds <cmd> --json`（已自动软链 `~/.local/bin/pds`，可直接运行 `pds`）
+       - **Windows（PowerShell 推荐）**：`& "$env:USERPROFILE\.tuotu-drama\bin\pds.ps1" <cmd> --json`（或 `& "$env:USERPROFILE\.tuotu-drama\bin\pds.cmd" <cmd> --json`）
+       - **Windows（CMD）**：`"%USERPROFILE%\.tuotu-drama\bin\pds.cmd" <cmd> --json`
+       - **Windows（Git Bash）**：`~/.tuotu-drama/bin/pds <cmd> --json`
+     - **在工作台源码根目录内**：macOS/Linux 直接执行 `./pds <cmd> --json`，Windows PowerShell/CMD 执行 `.\pds.cmd <cmd> --json`。
+     - `pds` 会自动读取 `~/.tuotu-drama/runtime.json`（Windows 为 `%USERPROFILE%\.tuotu-drama\runtime.json`）发现当前运行中的桌面客户端随机端口与数据目录（未命中时回退 `http://localhost:5679`），无需手动指定端口。
+2. **开干前先体检 + 交互确认工作流，绝不盲跑烧额度**：接管任何新剧或新集生产前，先执行零计费环境探测（`./pds doctor --json` 与 `render_blend_previs.py --check`），确认 `text / image / video / tts / music` 渠道、**火山 `SeedAudio 1.5` 可用状态（`data.seed_audio_1_5.available`）**以及本机 Blender 安装状态，并按下方 **《开干前必做：交互式短剧工作流与 SeedAudio 1.5 参数确认》** 向用户提供可选工作流方案并确认参数后再动工。
    - **模型列表会随网关动态变化，严禁写死或猜测模型名**：当 `pds doctor` 报 `ChannelUnavailable` / `UpstreamUnavailable`、任务出现 `503 No available channel` 或上游欠费、或用户询问当前可用模型时，**立即运行 `./pds models` 实时查询并验证可用模型**，再用 `./pds config set-default` 或 `--model` 切换。
    - 若火山方舟等直连服务返回 `ModelNotOpen`，立刻把返回里的 `activation_url` 给用户一键开通，**绝不伪造本地合成音频**。
-3. **里程碑卡点策略（Asset Lock Checkpoint）**：
-   - **默认模式（非 `--auto`）**：推进完「剧本 → 资产提取 → 角色图/场景图/道具图 → 角色参考音色 → `pds qa assets` 质检拼图」后，先由你用 `read_file` 审阅 `episode_<id>_assets_sheet.jpg` 并修复明显废图，再**停在资产定妆卡点向用户展示定妆结果**，确认主角长相/音色/画风满意后再推进后续烧额度的分镜视频生成。
-   - **无人值守模式（用户明确要求全自动）**：直接执行 `./pds pipeline run --episode <id> --auto --json`。
+3. **里程碑卡点策略（Asset Lock / Clay Previs Checkpoint）**：
+   - **默认交互安全模式（非显式全自动）**：先与用户确认工作流方案、SeedAudio 语速/BGM 参数与本轮交付卡点；推进完资产定妆（角色图/场景图/道具图/角色参考音色）或白模预演合片后，先由你用 `read_file` 自检并修复废图/穿模，再按用户选定的卡点停下展示审阅，确认满意后再继续推进烧额度的实拍分镜视频生成。
+   - **无人值守模式（仅当用户明确指令“全自动直出、无需确认”）**：可直接执行 `./pds pipeline run --episode <id> --auto --json`。
 4. **成片结尾钩子完整性铁律（对成片结尾绝对负责）**：
    - 短剧单集的留存与追剧转化完全系于片尾悬念钩子（通常为全集最后 1~2 个压轴镜头：反转台词、关键道具/真相揭示、压迫感眼神定格、卡点音效/动作）。
    - **严禁把结尾钩子 Cut 没或削弱**：绝对不允许为了“掐片尾余白 / 去静帧 / 压节奏”而把压轴钩子镜的反转动作、揭秘画面、台词尾字或落幅悬念定格裁掉；如果当前素材没拍出完整钩子，**宁可抽卡重抽，绝不靠一裁了之残缺交片**，详见下方「成片结尾钩子保护与终审铁律」。
+
+---
+
+## 开干前必做：交互式短剧工作流与 SeedAudio 1.5 参数确认（Interactive Pre-flight Confirmation）
+
+> **强制交互门禁**：每当用户要求“制作/推进一集短剧”且尚未明确全部工作流与音频参数时，**严禁跳过询问直接调用生音频或生视频命令**。必须严格按以下 3 步先探测、再交互确认、后执行：
+
+### 第 1 步 · 零计费静默环境探测（提问前先摸清底牌）
+在向用户发起提问之前，先静默运行两条只读体检命令（零计费）：
+1. **检测工作台模型与 SeedAudio 1.5 可用性**：
+   - macOS / Linux：`./pds doctor --json`（或全局 `pds doctor --json`）
+   - Windows：`.\pds.cmd doctor --json`（或 `& "$env:USERPROFILE\.tuotu-drama\bin\pds.ps1" doctor --json`）
+   - 重点读取 `data.seed_audio_1_5.available`（`true` 表示火山方舟 `doubao-seed-audio-1-5-261128` 已配置且鉴权/开通正常）与 `data.recommended_workflow`。
+2. **检测操作系统与本机 Blender 5.x 状态**：
+   - macOS：`python3 ~/.agents/skills/blender-clay-render/scripts/render_blend_previs.py --check`（源码目录可用 `.agents/skills/...`）
+   - Windows (PowerShell)：`python "$env:USERPROFILE\.agents\skills\blender-clay-render\scripts\render_blend_previs.py" --check`（无 `python` 时用 `py -3`）
+   - 重点读取 `"os"`（`"windows"` / `"macos"`）与 `"blender_installed"`。
+
+### 第 2 步 · 向用户展示可选短剧工作流方案并交互确认
+优先调用宿主提供的**交互式单选/多选提问工具**（如 `ask_question` / `AskUserQuestion` 等，若当前宿主无结构化提问工具，则用简洁的编号选项卡片向用户提问并暂停等待回复）：
+
+- **分支 A：当检测到 `data.seed_audio_1_5.available === true`（火山 SeedAudio 1.5 可用）→ 首推 Pre-lay 模式**
+  1. **`(推荐 / 首推) 方案 1：Pre-lay 原声先行 + 本地 Blender 3D 白模预演工作流`**
+     - 流程：剧本 & 角色/场景/道具/音色卡定妆 → **先用 SeedAudio 1.5 生成每镜母带音频（角色对白 + 物理动作音效）与毫秒级字幕时间戳**（`pds storyboards prelay-audio`）→ **再严格基于真实音频时长与台词时间戳用本地 Blender 5.x 渲染有声 3D 白模预演**并上传工作台合片审阅 → 确认白模空间走位与剪辑节奏满意后，再决定是否批量调用视频模型（如 HappyWan）出实拍视频与快剪成片。
+     - 优势：声画时长 1:1 咬死零拉伸、配音表演质感远高于视频模型原生配音、大幅降低实拍抽卡返工成本。
+  2. **`方案 2：常规本地 Blender 3D 白模预演工作流（暂不用 SeedAudio 原声先行）`**
+     - 流程：剧本 & 资产定妆 → 先用本地 Blender 5.x 制作无声（或后续普通 TTS+拟音配声）3D 白模预演锁定空间站位、重音急推运镜与切镜节奏 → 审阅满意后再生成实拍视频。
+  3. **`方案 3：传统直出分镜视频工作流（跳过 3D 白模预演）`**
+     - 流程：剧本 & 资产/音色卡定妆 → 按需故事板调优 → 直接顺序链式尾帧衔接生成实拍分镜视频（`pds shots generate-videos`）→ 多模态质检与精剪成片。
+
+- **分支 B：当检测到 `data.seed_audio_1_5.available === false`（未配置或未开通 SeedAudio 1.5）→ 首推本地 Blender 白模预演**
+  1. **`(推荐 / 首推) 方案 1：本地 Blender 3D 白模预演工作流`**
+     - 流程：剧本 & 资产/音色卡定妆 → 先用本地 Blender 5.x 制作 3D 白模预演锁定空间站位、重音急推运镜与切镜节奏（可选在线 TTS+拟音库配声）并上传工作台合片审阅 → 确认白模满意后再生成实拍视频与快剪成片。
+     - 同步提示：如果在工作台「AI 服务配置」中配置并开通火山方舟 `SeedAudio 1.5`（`doubao-seed-audio-1-5-261128`），即可升级为效果更佳的 **Pre-lay 原声先行有声白模** 模式（若 `doctor` 返回了 `seed_audio_1_5.activation_url`，一并附上）。
+  2. **`方案 2：传统直出分镜视频工作流（跳过 3D 白模预演）`**
+     - 流程：剧本 & 资产/音色卡定妆 → 直接顺序链式生成实拍分镜视频 → 多模态质检与精剪成片。
+
+- **本机未安装 Blender 时的前置提醒**：
+  - 若 `blender_installed === false`，在推荐白模方案时明确告知当前本机尚未检测到 Blender；一旦用户选择任意白模方案，立刻按 `"os"` 字段给出对应系统的安装指引（Windows 推荐 `winget install -e --id BlenderFoundation.Blender` 或官网 `.msi`；macOS 推荐 `brew install --cask blender` 或官网 `.dmg` 拖入 `/Applications`），**等用户安装完并通过 `--check` 复检后再继续，严禁未装 Blender 就先跑 `prelay-audio` 消耗音频额度**。
+
+### 第 3 步 · 启用 SeedAudio 1.5 前必问的交互参数确认（可与第 2 步合并在同一轮多问题卡片中一次性确认）
+只要检测到 `SeedAudio 1.5` 可用（或用户选用了 Pre-lay / `dub-clay` 白模配声），开干前必须与用户确认以下 3 项参数：
+
+1. **SeedAudio 1.5 语速倍率（`--speech-rate`）**：
+   - **`(推荐) 1.3x 短剧快节奏语速`**（默认 `--speech-rate 1.3`，对应 `speech_rate = 30`，吐字紧凑利落且物理音效不变调）
+   - `1.2x 轻快自然语速`（`--speech-rate 1.2`）
+   - `1.0x 原速电影叙事语速`（`--speech-rate 1.0`，适合深沉慢节奏文戏）
+   - `1.4x 高密强冲突快语速`（`--speech-rate 1.4`）
+2. **SeedAudio 1.5 是否需要原生 BGM（`--no-bgm` vs `--with-bgm`）**：
+   - **`(推荐·后续喂给 HappyWan 生实拍视频必选) 不需要原生 BGM（仅角色对白 + 物理动作音效）`**：单镜传 `--no-bgm`，避免视频模型重生成音频时把背景乐与人声频段糊在一起，同时保留后期快剪 J-Cut 与反转前 BGM 骤停抽空自由度（整集白模审片可由 `episode merge-clay --with-bgm` 独立叠侧链配乐，成片由剪辑台独立铺 BGM）。
+   - **`需要 SeedAudio 1.5 原生情绪 BGM（--with-bgm）`**：角色对白 + 物理动作拟音 + 随剧情起伏实时谱写的器乐配乐一体直出，适合直接试听有声白模成片氛围。
+     - 若用户选择需要 BGM，同步确认配乐情绪预设 `--bgm-style`：`auto 自动按剧情匹配（默认推荐）` / `tense 都市压抑暗流` / `melancholy 暮色伤感离别` / `warm 温暖家常治愈` / `kinetic 高燃紧凑律动` / 用户自定义描述。
+3. **本轮推进阶段卡点（防误烧生视频高额算力）**：
+   - **`(推荐) 推进到「白模预演合片上传工作台」即暂停，审阅满意后再生成实拍视频`**
+   - `先停在「角色/场景/道具/音色资产定妆卡点」确认美术与声线，再制作白模预演`
+   - `白模预演完成后直接全流程继续生成实拍视频与快剪成片`
+
+> **免重复打扰规则**：如果用户在首条指令中已经明确指定了某几项偏好（例如“用 Pre-lay 做第 9 集白模，不生视频”），无需重复追问已明确项，**仅针对尚未声明的关键项（如 SeedAudio 1.5 语速倍率、是否需要原生 BGM）发起简洁确认**；仅当用户明确表示“全部按默认直接跑、不用再问”时，才直接采用默认推荐组合（`Pre-lay` + `--speech-rate 1.3` + `--no-bgm` + 停在白模合片审片）执行。
 
 ---
 
@@ -153,6 +223,87 @@ description: >-
 
 ---
 
+## 外部 Agent 专属：SeedAudio 原声先行 → 本地 Blender 白模 → 上传工作台 SOP
+
+个人工作台已移除全部手动白模渲染入口，工作台内置助手也不生成白模；**所有 3D 白模预演均由外部 AI Agent 制作并上传绑定到工作台**，严格执行 **「环境预检 → 音频先行（Audio-First Pre-lay）→ 本地 Blender 白模 → 上传工作台」** 闭环：
+
+0. **第 0 步 · 跨平台（Windows / macOS）Blender 强制预检（调 SeedAudio 前必跑，防白烧音频额度）**：
+   - 开始制作白模前，先运行一次 `--check` 探测操作系统、本机 Blender、FFmpeg 与工作台运行状态：
+     - **macOS**：`python3 ~/.agents/skills/blender-clay-render/scripts/render_blend_previs.py --check`（源码目录可用 `.agents/skills/...`）
+     - **Windows (PowerShell)**：`python "$env:USERPROFILE\.agents\skills\blender-clay-render\scripts\render_blend_previs.py" --check`（无 `python` 时用 `py -3`）
+   - 若返回 `blender_installed: false`，**立刻停止（严禁先跑 `prelay-audio` 消耗音频额度）**，按返回的 `"os"` 字段向用户给出对应系统的安装指引：
+     - **Windows 用户**：
+       1. 推荐 Win10/Win11 一键安装：`winget install -e --id BlenderFoundation.Blender`
+       2. 或前往 https://www.blender.org/download/ 下载 **Windows Installer (`.msi`)**，保持默认安装到 `C:\Program Files\Blender Foundation\Blender 5.x\`（脚本自动扫描，无需配环境变量；便携 `.zip` 可设 `BLENDER_BIN=D:\path\to\blender.exe`）。
+     - **macOS 用户**：
+       1. 推荐 Homebrew 一键安装：`brew install --cask blender`
+       2. 或前往 https://www.blender.org/download/ 下载 **macOS (`.dmg`)**（按 Apple Silicon / Intel 选择），将 `Blender.app` 拖入 `/Applications` 目录。
+   - 用户安装完成后重新运行 `--check` 确认 `blender_installed: true` 再进入第 1 步。
+
+1. **第 1 步 · SeedAudio 1.5 原声先行（先出母带 WAV 与毫秒级字幕时间戳）**：
+   - **先确认交互参数**：按上方《开干前必做》确保已向用户确认 **语速倍率（默认 `1.3x`）** 与 **是否包含 SeedAudio 原生 BGM（`--no-bgm` vs `--with-bgm --bgm-style ...`）**；
+   - 加载 `seed-audio-1-5-pe` 技能，为目标分镜编写自然写实的对白 + 物理拟音提示词；
+   - 按用户确认的参数执行：
+     - 喂给 HappyWan 生视频推荐无 BGM（`--no-bgm`，仅对白 + 动作音效，防人声糊化）；
+     - 希望直接试听带情绪配乐的白模成片氛围时加 `--with-bgm --bgm-style auto|warm|tense|melancholy|kinetic|<自定义>`；
+     - 默认使用 `1.3x` 短剧语速（`--speech-rate 1.3`，对应 `audio_config.speech_rate = 30`），运行：
+     ```bash
+     ./pds storyboards prelay-audio --episode <epId> [--shot <shotNum>] \
+       [--mode seed_audio] [--speech-rate 1.3] \
+       [--no-bgm | --with-bgm --bgm-style auto|warm|tense|melancholy|kinetic|<自定义>] \
+       [--ref-chars "角色A,角色B"] [--prompt-file /abs/path/prompt.txt] \
+       --out-dir clay-previs/<project>-v1 --json
+     ```
+   - 一步落盘 `shot_XX.wav`（48kHz 立体声零拉伸母带）、`shot_XX_subtitles.srt/.jsonl` 与 `shot_XX_timing.json`（含精确 `duration_sec` 与句级 `utterances` 起止时间）。
+2. **第 2 步 · 依真实音频时长与字幕时间戳制作本地 Blender 5.x 白模**：
+   - 加载 `blender-clay-render` 技能，先 `read_file` 审阅本集空镜参考图锁定画面左右/纵深朝向（严禁镜像反轴）；
+   - 将每条 Blender 场景的总时长直接设为 `shot_XX_timing.json` 的真实 `duration_sec`（结尾可留 `0.5s–0.8s` 余韵定格，HappyWan 单段支持至 `45s`），把切镜 Marker 与 `ck.add_punch_shot_camera`（`0.7s–0.9s` 重音急推+定格）1:1 卡在 `utterances` 关键台词起止时刻；
+   - 通过 `render_blend_previs.py --audio shot_XX.wav` 一步完成 EEVEE 渲染与无损音频合流（零 `atempo` 拉伸），并用 `read_file` 审阅 `_contact_sheet.png` 与成片 `.mp4`：
+     ```bash
+     python3 .agents/skills/blender-clay-render/scripts/render_blend_previs.py \
+       --script clay-previs/<project>-v1/build_shot_01.py \
+       --audio clay-previs/<project>-v1/shot_01.wav \
+       --out-dir clay-previs/<project>-v1 --name shot_01 --engine BLENDER_EEVEE
+     ```
+3. **第 3 步 · 上传绑定工作台与整集预演合片**：
+   - 将分镜 `video_prompt` 开头写明 `参考 @白模预演 的主体动作、运动轨迹、运镜、切镜与空间关系。`，方位统一写 **`画面左侧 / 画面右侧`**，切镜时间戳与 Blender Marker 严格 `1:1` 对齐，并通过 `./pds storyboards upload-clay` 上传绑定 `.mp4` / `.blend` / `_contact_sheet.png`；
+   - 绑定了 `clay_video_url` 的分镜在生成视频时会自动跳过 `@上一镜尾帧` 注入，后端检测到有声白模时会自动注入声画对齐守卫并补齐绑定角色的纯净参考音色卡（`voice_audio_url`）：
+     ```bash
+     ./pds storyboards upload-clay --episode <epId> --shot <shotNum> \
+       --file clay-previs/<project>-v1/shot_01.mp4 \
+       --blend clay-previs/<project>-v1/shot_01.blend \
+       --sheet clay-previs/<project>-v1/shot_01_contact_sheet.png --json
+
+     # 合成整集白模预演合片（若单镜已含 SeedAudio 原生 BGM 则勿重复加 --with-bgm；若单镜为干声可加 --with-bgm 叠加审片侧链配乐）
+     ./pds episode merge-clay --episode <epId> [--with-bgm --bgm-id <id> --bgm-volume 0.22] --json
+     ```
+   - 如对已上传白模仅需更换音轨/切换有无 BGM，可按需运行 `./pds storyboards dub-clay --episode <epId> [--shot <shotNum>] [--with-bgm --bgm-style ...] [--speech-rate 1.3] --json`。
+
+---
+
+## 短剧快节奏双层提速 SOP（生成层配比 + 成片剪辑台 `./pds edit apply`）
+
+为兼顾 **竖屏短剧凌厉节奏（ASL `2.0s–3.5s`）** 与 **HappyWan 多切镜口型稳定性**，采用双层提速架构（完整成片精剪七步法与 JSON 模板见 [references/short-drama-fast-edit.md](./references/short-drama-fast-edit.md)）：
+1. **生成层（白模 & 分镜拆解）**：
+   - 单条白模/视频时长收紧至 **`12s–16s`**（每集 `6–7` 条、总长 `70s–80s`），单条内切 **`4–5` 刀**（以**同轴跳切**、**重音急推 + 定格**、**反应/道具切**为主），每切首尾留 `0.2s` 防串音余量。
+2. **成片剪辑台二次提速层（成片渲染前必做）**：
+   - 先跑 `./pds edit analyze --episode <epId> --json` 获取各镜 `vocal_bursts`、`freeze_windows`、`internal_scene_cuts` 与首尾静默建议，再用 `./pds edit apply --file fast_edit_patch.json` 一次性施加短剧快剪七件套：
+     - **黄金前 2 秒 + 极窄对白气口**：第 1 镜直切起势静帧（或用 `clip_sequence` 做 2s Cold Open 倒叙前置）；快节奏交锋入点紧贴首字前 **`0.08–0.18s`**、出点紧贴尾字后 **`0.12–0.22s`**（`speed: 1.0`）；纯动作过场镜可设 `speed: 1.08 ~ 1.20`；
+     - **长镜拆镜挖水 + 插切反应（`clip_sequence`）**：按 `internal_scene_cuts` 将同一 HappyWan 长镜拆段挖除中间空走步/废画面，或在长台词间插切对手反应镜；
+     - **后期二次运镜（`keyframes`）**：对静态/偏远画面零重抽补做**同轴跳切特写（`scale: 1.28`）**或**三段式重音急推 + 定格（`1.0 → 1.26`）**；
+     - **J-Cut / L-Cut 声画分离**：对话接力设 `audio_lead_in_sec: 0.22 ~ 0.35` 抢拍；删尾段崩帧保留连续人声设 `audio_tail_out_sec: 0.40 ~ 1.50`；
+     - **声音工程抽空卡点**：`2–3` 段情绪 BGM + `enable_ducking: true` + `loudnorm: true`，反转/金句前 `0.35–0.55s` **BGM 骤停抽空**再砸高燃曲 + `sfx_segments` 重击/急推音效；
+     - **硬切为主与跳轴抢救**：同场对峙坚持 `transition_in: "cut"`，克制点缀 `video_effect`（`shake`/`pulse_zoom`/`vignette_dark`），左右反轴直接 `mirror: true`；
+     - **压轴结尾钩子铁律**：全集最后 1~2 镜压轴钩子**严禁加速（锁死 `speed: 1.0`）且严禁裁短悬念定格余韵**；若原素材收尾过急，用 `freeze_tail_sec: 1.0 ~ 1.8` 克隆末帧定格延展。
+
+```bash
+./pds edit analyze --episode <epId> --json
+./pds edit apply --episode <epId> --file /abs/path/to/fast_edit_patch.json --json
+./pds edit render --episode <epId> --wait --json
+```
+
+---
+
 ## 废片处置、成本熔断与成片结尾钩子铁律（Salvage-First & Ending Hook Integrity）
 
 1. **中间普通镜头优先零成本剪辑抢救（`salvageable_by_trim`）**：
@@ -184,7 +335,7 @@ description: >-
 ## 常用全链路命令速查
 
 ```bash
-# 1. 体检（检查 5 类 AI 服务与当前默认模型渠道状态）
+# 1. 开干前体检（检测 5 类 AI 服务、SeedAudio 1.5 可用性与推荐工作流）
 ./pds doctor --json
 
 # 1b. 动态查询网关当前可用模型 / 切换默认模型
@@ -194,7 +345,12 @@ description: >-
 # 2. 一键推进到资产定妆卡点（默认安全模式）
 ./pds pipeline run --episode <id> --until assets --json
 
-# 3. 资产确认后，推进完分镜、顺序链式视频、质检、剪辑抢救与成片渲染（默认不批量生故事板；需要时加 --with-storyboards）
+# 2b. 首推 Pre-lay 白模预演流（需先交互确认语速与是否含 BGM，并通过 Blender --check）
+./pds storyboards prelay-audio --episode <id> --speech-rate 1.3 --no-bgm --out-dir clay-previs/ep-<id> --json
+./pds storyboards upload-clay --episode <id> --shot 1 --file clay-previs/ep-<id>/shot_01.mp4 --blend clay-previs/ep-<id>/shot_01.blend --sheet clay-previs/ep-<id>/shot_01_contact_sheet.png --json
+./pds episode merge-clay --episode <id> --json
+
+# 3. 资产/白模确认后，推进完分镜、顺序链式视频、质检、剪辑抢救与成片渲染（默认不批量生故事板；需要时加 --with-storyboards）
 ./pds pipeline run --episode <id> --until final --json
 
 # 3b. 单集视频生成控制（默认顺序链式；并发或关闭前镜尾帧衔接可显式传参）

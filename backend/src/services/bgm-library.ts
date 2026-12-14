@@ -790,13 +790,10 @@ export async function generateBgmTrack(params: {
 
   let audioResult: { buffer: Buffer; ext: 'mp3' | 'wav' }
   if (provider === 'volcengine') {
-    const mm = String(Math.floor(durationSec / 60)).padStart(2, '0')
-    const ss = String(durationSec % 60).padStart(2, '0')
-    const arkPrompt = `[00:00-${mm}:${ss}] Pure instrumental cinematic background music soundtrack for short drama, strictly no vocals, no speech, no dialogue. Mood: ${mood}. Tempo: ${bpm} BPM. Musical direction: ${prompt}`
+    const arkPrompt = `总时长 ${durationSec} 秒。[0.0s:${durationSec.toFixed(1)}s] Pure instrumental cinematic background music soundtrack for short drama, strictly no vocals, no speech, no dialogue. Mood: ${mood}. Tempo: ${bpm} BPM. Musical direction: ${prompt}`
     const res = await runVolcengineArkAudioTask(cfg, {
       prompt: arkPrompt,
       preferStem: 'music',
-      durationSec,
       outputFormat: 'mp3',
     })
     audioResult = { buffer: res.buffer, ext: res.ext }

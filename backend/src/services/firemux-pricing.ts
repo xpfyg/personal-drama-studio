@@ -290,6 +290,8 @@ const FALLBACK_CATALOG: Record<string, FiremuxModelPricing> = {
   'seedance-2-0-fast-260128': { name: 'seedance-2-0-fast-260128', fullName: 'Seedance 2.0 Fast', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 5.441176, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 3.235294 } },
   'seedance-2-0-260128': { name: 'seedance-2-0-260128', fullName: 'Seedance 2.0', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 6.764706, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 6.764706 } },
   'seedance-2-0-mini-260615': { name: 'seedance-2-0-mini-260615', fullName: 'Seedance 2.0 Mini', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 3.382353, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 2.058824 } },
+  'happywan': { name: 'happywan', fullName: 'HappyWan', serviceType: 'video', factory: 'qwen', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.2, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720P', maxDuration: 45 } },
+  'happywan-prime': { name: 'happywan-prime', fullName: 'HappyWan Prime', serviceType: 'video', factory: 'qwen', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.25, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720P', maxDuration: 45 } },
 }
 
 interface CatalogCacheEntry {
@@ -386,6 +388,42 @@ function parseTokensatuPricingRecords(json: any): FiremuxModelPricing[] {
           pricingConfig: { conversionRate: TOKENSATU_CNY_RATE, displayCurrency: 'CNY' },
         })
       }
+      continue
+    }
+
+    if (/^happywan/i.test(lower)) {
+      const m480 = expr.match(/480P["']\s*,\s*u\(["']seconds["']\)\s*\*\s*([\d.]+)/)
+      const m720 = expr.match(/720P["']\s*,\s*u\(["']seconds["']\)\s*\*\s*([\d.]+)/)
+      const m1080 = expr.match(/1080P["']\s*,\s*u\(["']seconds["']\)\s*\*\s*([\d.]+)/)
+      const hasTiered = Boolean(m480 || m720 || m1080)
+      const flatMatch = expr.match(/u\(["']seconds["']\)\s*\*\s*([\d.]+)/)
+      const fallbackPerSec = typeof m?.model_price === 'number' && m.model_price > 0
+        ? m.model_price
+        : (lower.includes('prime') ? 0.25 : 0.2)
+      const flatPerSec = flatMatch ? Number(flatMatch[1]) : fallbackPerSec
+      const p480 = m480 ? Number(m480[1]) : flatPerSec
+      const p720 = m720 ? Number(m720[1]) : flatPerSec
+      const p1080 = m1080 ? Number(m1080[1]) : flatPerSec
+      out.push({
+        name,
+        fullName: lower === 'happywan-prime' ? 'HappyWan Prime' : lower === 'happywan' ? 'HappyWan' : name,
+        serviceType: 'video',
+        factory: 'qwen',
+        billingType: 'specs',
+        priceUnit: 'second',
+        currency: 'USD',
+        discountRate,
+        price: p720,
+        inputPrice: null,
+        outputPrice: null,
+        pricingConfig: {
+          conversionRate: TOKENSATU_CNY_RATE,
+          displayCurrency: 'CNY',
+          defaultResolution: '720P',
+          maxDuration: 45,
+          ...(hasTiered ? { resolutionPricing: { '480P': p480, '720P': p720, '1080P': p1080 } } : {}),
+        },
+      })
       continue
     }
 

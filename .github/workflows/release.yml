@@ -377,3 +377,6 @@ jobs:
           fi
           gh release upload "${TAG}" release-assets/latest.json --repo "${RELEASE_REPO}" --clobber
           echo "✓ 已成功发布至 https://github.com/${RELEASE_REPO}/releases/tag/${TAG}"
+
+          # 同步最新 .agents/skills 到公开分发仓库 main 分支（供外部 Agent 一键更新与 npx skills 使用）
+          node desktop/scripts/sync-release-skills.mjs --repo "${RELEASE_REPO}" --tag "${TAG}"

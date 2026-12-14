@@ -406,11 +406,13 @@
               <div class="empty-title">{{ t('episode.sb.emptyTitle') }}</div>
               <div class="empty-desc">{{ t('episode.sb.emptyDesc') }}</div>
               <div class="locked-config-banner">{{ t('episode.vid.lockedModel') }}{{ effectiveVideoModelLabel }}</div>
-              <button class="btn btn-primary" :disabled="rn" @click="doBreakdown">
-                <Loader2 v-if="rt === 'storyboard_breaker'" :size="13" class="animate-spin" />
-                <svg v-else width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                {{ t('episode.sb.startBreak') }}
-              </button>
+              <div class="empty-actions-row">
+                <button class="btn btn-primary" :disabled="rn" @click="doBreakdown">
+                  <Loader2 v-if="rt === 'storyboard_breaker'" :size="13" class="animate-spin" />
+                  <svg v-else width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  {{ t('episode.sb.startBreak') }}
+                </button>
+              </div>
             </div>
             <div
               v-else
@@ -586,6 +588,14 @@
                                 muted
                                 tabindex="-1"
                               />
+                              <video
+                                v-else-if="getClayVideoUrl(task.storyboard)"
+                                :src="clayVideoSrc(getClayVideoUrl(task.storyboard))"
+                                preload="metadata"
+                                playsinline
+                                muted
+                                tabindex="-1"
+                              />
                               <img
                                 v-else-if="getStoryboardSheetUrl(task.storyboard)"
                                 :src="thumbOf(assetImageSrc({ imageUrl: getStoryboardSheetUrl(task.storyboard) }))"
@@ -606,6 +616,9 @@
                               </div>
                               <span v-if="hasVid(task.storyboard)" class="shot-rail-play-badge" aria-hidden="true">
                                 <Play :size="7" />
+                              </span>
+                              <span v-else-if="getClayVideoUrl(task.storyboard)" class="shot-rail-sb-badge is-clay">
+                                {{ locale.startsWith('zh') ? '白模' : 'Clay' }}
                               </span>
                               <span v-else-if="getStoryboardSheetUrl(task.storyboard)" class="shot-rail-sb-badge">
                                 {{ locale.startsWith('zh') ? '故事板' : 'SB' }}
@@ -695,6 +708,14 @@
                         muted
                         tabindex="-1"
                       />
+                      <video
+                        v-else-if="getClayVideoUrl(task.storyboard)"
+                        :src="clayVideoSrc(getClayVideoUrl(task.storyboard))"
+                        preload="metadata"
+                        playsinline
+                        muted
+                        tabindex="-1"
+                      />
                       <img
                         v-else-if="getStoryboardSheetUrl(task.storyboard)"
                         :src="thumbOf(assetImageSrc({ imageUrl: getStoryboardSheetUrl(task.storyboard) }))"
@@ -715,6 +736,9 @@
                       </div>
                       <span v-if="hasVid(task.storyboard)" class="shot-rail-play-badge" aria-hidden="true">
                         <Play :size="7" />
+                      </span>
+                      <span v-else-if="getClayVideoUrl(task.storyboard)" class="shot-rail-sb-badge is-clay">
+                        {{ locale.startsWith('zh') ? '白模' : 'Clay' }}
                       </span>
                       <span v-else-if="getStoryboardSheetUrl(task.storyboard)" class="shot-rail-sb-badge">
                         {{ locale.startsWith('zh') ? '故事板' : 'SB' }}
@@ -810,6 +834,9 @@
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
                       <span v-if="selectedVideoSbIds.length">
                         {{ locale.startsWith('zh') ? `链式生成 (${batchDockTargets.length})` : `Chain (${batchDockTargets.length})` }}
+                      </span>
+                      <span v-else-if="allClayReady && videoTaskTodoCount > 0">
+                        {{ locale.startsWith('zh') ? `白模定剪→生实拍 (${batchDockTargets.length})` : `Previs→Videos (${batchDockTargets.length})` }}
                       </span>
                       <span v-else>
                         {{ locale.startsWith('zh') ? `链式批量 (${batchDockTargets.length})` : `Chain (${batchDockTargets.length})` }}
@@ -1033,6 +1060,23 @@
                         </button>
                         <button
                           type="button"
+                          class="btn btn-sm"
+                          :disabled="clayUploading"
+                          :title="locale.startsWith('zh') ? '上传外部 Agent 制作好的 3D 白模预演视频（MP4/MOV/WEBM）并绑定到当前分镜' : 'Upload externally rendered 3D clay video (MP4/MOV/WEBM)'"
+                          @click="triggerClayUpload(selectedSb)"
+                        >
+                          <Loader2 v-if="clayUploading" :size="11" class="animate-spin" />
+                          <span>{{ locale.startsWith('zh') ? '上传白模' : 'Upload Clay' }}</span>
+                        </button>
+                        <input
+                          ref="clayUploadInputRef"
+                          type="file"
+                          accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                          style="display:none"
+                          @change="onClayUploadFileChange"
+                        />
+                        <button
+                          type="button"
                           class="btn btn-sm prompt-ref-picker-trigger"
                           :disabled="!refBindableAssets.length"
                           @click="openRefPickerModal"
@@ -1043,7 +1087,63 @@
                       </div>
                     </div>
 
-                    <div v-if="boundRefSlots.length || unboundMentionedAssets.length" class="prompt-ref-strip">
+                    <div v-if="boundRefSlots.length || unboundMentionedAssets.length || getClayVideoUrl(selectedSb)" class="prompt-ref-strip">
+                      <!-- Clay Render Reference Video Card -->
+                      <div
+                        v-if="getClayVideoUrl(selectedSb)"
+                        class="prompt-ref-card is-clay"
+                      >
+                        <div class="prompt-ref-media">
+                          <button
+                            type="button"
+                            class="prompt-ref-thumb-btn"
+                            :aria-label="locale.startsWith('zh') ? '预览与微调白模预演' : 'Preview Clay Render'"
+                            @click.stop="openClayRenderModal(selectedSb)"
+                          >
+                            <video
+                              :src="clayVideoSrc(getClayVideoUrl(selectedSb))"
+                              class="clay-ref-thumb-video"
+                              muted
+                              loop
+                              autoplay
+                              playsinline
+                            />
+                          </button>
+
+                          <span
+                            class="prompt-ref-order mono is-clay"
+                            :title="locale.startsWith('zh') ? '生成视频时自动作为参考视频1（reference_video）传入' : 'Passed as reference_video #1'"
+                          >
+                            {{ locale.startsWith('zh') ? '白模' : 'Clay' }}
+                          </span>
+
+                          <button
+                            type="button"
+                            class="prompt-ref-del-btn"
+                            :title="locale.startsWith('zh') ? '移除白模预演参考素材' : 'Remove clay render'"
+                            @click.stop="removeClayRender(selectedSb)"
+                          >
+                            <X :size="11" />
+                          </button>
+                        </div>
+
+                        <div class="prompt-ref-foot">
+                          <div class="prompt-ref-name-row">
+                            <span class="prompt-ref-name truncate" :title="locale.startsWith('zh') ? '白模预演（参考视频1）' : 'Clay Render (Ref Video 1)'">
+                              {{ locale.startsWith('zh') ? '白模预演' : 'Clay Render' }}
+                            </span>
+                            <button
+                              type="button"
+                              class="prompt-ref-at-btn"
+                              :title="locale.startsWith('zh') ? '插入 @白模预演 到视频提示词' : 'Insert @ClayRender'"
+                              @click.stop="insertAssetMention({ mentionValue: locale.startsWith('zh') ? '白模预演' : 'ClayRender' })"
+                            >
+                              <AtSign :size="11" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
                       <!-- Bound Active Reference Visual Cards -->
                       <div
                         v-for="slot in boundRefSlots"
@@ -1220,6 +1320,29 @@
                       </span>
                     </div>
                     <div class="video-player-head-actions">
+                      <div v-if="clayReadyCount > 0" class="nle-source-switch" role="tablist">
+                        <button
+                          type="button"
+                          :class="['nle-source-btn', { on: monitorSourceMode === 'auto' }]"
+                          @click="monitorSourceMode = 'auto'; previewVideoUrl = ''"
+                        >
+                          {{ locale.startsWith('zh') ? '自动' : 'Auto' }}
+                        </button>
+                        <button
+                          type="button"
+                          :class="['nle-source-btn', { on: monitorSourceMode === 'clay' }]"
+                          @click="monitorSourceMode = 'clay'; previewVideoUrl = ''"
+                        >
+                          {{ locale.startsWith('zh') ? `白模 (${clayReadyCount})` : `Clay (${clayReadyCount})` }}
+                        </button>
+                        <button
+                          type="button"
+                          :class="['nle-source-btn', { on: monitorSourceMode === 'final' }]"
+                          @click="monitorSourceMode = 'final'; previewVideoUrl = ''"
+                        >
+                          {{ locale.startsWith('zh') ? `成片 (${videoTaskDoneCount})` : `Final (${videoTaskDoneCount})` }}
+                        </button>
+                      </div>
                       <button
                         v-if="previewVideoUrl && !playerIsRemote"
                         class="btn btn-sm btn-primary"
@@ -1251,6 +1374,12 @@
                   </header>
 
                   <div :class="['ws-video-stage', { 'is-empty': !playerVideoUrl }]" :style="{ '--ws-video-ratio': monitorAspectRatio }">
+                    <div v-if="isShowingClayInMonitor" class="ws-clay-stage-pill">
+                      <span>{{ locale.startsWith('zh') ? '外部 3D 白模预演（生成视频时自动作为参考视频1）' : 'External 3D Clay Previs (Auto Ref Video 1)' }}</span>
+                      <button type="button" class="btn btn-xs" @click.stop="openClayRenderModal(selectedSb)">
+                        {{ locale.startsWith('zh') ? '预览 / 替换白模' : 'View / Upload Clay' }}
+                      </button>
+                    </div>
                     <video
                       v-if="playerVideoUrl"
                       ref="monitorVideoEl"
@@ -1380,7 +1509,7 @@
                           :value="selectedSb.duration || 10"
                           type="number"
                           min="2"
-                          max="30"
+                          :max="maxShotDuration"
                           class="input video-duration-input"
                           @change="onVideoDurationChange"
                         />
@@ -1570,13 +1699,235 @@
         @open-batch-bind="openBatchBindFromPicker"
       />
 
+      <!-- External Clay Render Preview & Upload Modal (No Manual Studio Rendering) -->
+      <div v-if="clayModal.open" class="overlay clay-modal-overlay" @click.self="clayModal.open = false">
+        <div class="dialog clay-modal-dialog" style="width:min(680px,92vw)" role="dialog" aria-modal="true">
+          <header class="dialog-head">
+            <div class="clay-head-text">
+              <div class="dialog-title">
+                {{ locale.startsWith('zh') ? '外部白模预演预览' : 'External Clay Previs Preview' }}
+                <span v-if="clayModal.shotNumber" class="tag mono">#{{ String(clayModal.shotNumber).padStart(2, '0') }}</span>
+                <span v-if="clayModal.hasBgm" class="tag tag-accent" style="font-size:10px">
+                  {{ locale.startsWith('zh') ? '有声·含BGM' : 'Audio+BGM' }}
+                </span>
+                <span v-else-if="clayModal.hasAudio" class="tag" style="font-size:10px">
+                  {{ locale.startsWith('zh') ? '有声·无BGM' : 'Audio Dry' }}
+                </span>
+              </div>
+              <div class="clay-head-sub">
+                {{ locale.startsWith('zh')
+                  ? '由外部 Agent（SeedAudio 原声先行 + 本地 Blender）制作并上传绑定为参考视频1'
+                  : 'Authored externally via SeedAudio pre-lay + local Blender and bound as reference video #1' }}
+              </div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-icon btn-sm" @click="clayModal.open = false">
+              <X :size="16" />
+            </button>
+          </header>
+
+          <div class="dialog-body" style="display:flex;flex-direction:column;gap:12px">
+            <div class="clay-mode-bar">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="clayUploading"
+                :title="locale.startsWith('zh') ? '上传外部制作好的白模 MP4 替换当前分镜白模' : 'Upload external clay MP4'"
+                @click="triggerClayUpload(sbs.find(s => s.id === clayModal.storyboardId))"
+              >
+                {{ clayUploading ? (locale.startsWith('zh') ? '上传中…' : 'Uploading…') : (locale.startsWith('zh') ? '上传替换白模 ⬆' : 'Upload Clay ⬆') }}
+              </button>
+              <button
+                v-if="clayModal.videoUrl"
+                type="button"
+                class="btn btn-ghost btn-sm"
+                :disabled="dubbingEpisodeClay"
+                :title="locale.startsWith('zh') ? '用 SeedAudio 为当前分镜白模配声（可选是否包含原生 BGM）' : 'Dub this clay shot with SeedAudio (optional BGM)'"
+                @click="openClayDubModal('single', clayModal.storyboardId)"
+              >
+                <Loader2 v-if="dubbingEpisodeClay" :size="11" class="animate-spin" />
+                <span>{{ locale.startsWith('zh') ? 'SeedAudio 配声' : 'SeedAudio Dub' }}</span>
+              </button>
+              <a
+                v-if="clayModal.blendUrl"
+                :href="clayVideoSrc(clayModal.blendUrl)"
+                download
+                class="btn btn-ghost btn-sm"
+                :title="locale.startsWith('zh') ? '下载可在本地 Blender 打开编辑的 .blend 工程文件' : 'Download editable .blend project'"
+              >
+                {{ locale.startsWith('zh') ? '下载 .blend 工程 ⬇' : 'Download .blend ⬇' }}
+              </a>
+              <button
+                v-if="clayModal.videoUrl"
+                type="button"
+                class="btn btn-ghost btn-sm"
+                @click="removeClayRender(sbs.find(s => s.id === clayModal.storyboardId))"
+              >
+                {{ locale.startsWith('zh') ? '移除本镜白模' : 'Remove Clay' }}
+              </button>
+            </div>
+
+            <div class="clay-preview-stage">
+              <video
+                v-if="clayModal.videoUrl"
+                :key="clayModal.videoUrl"
+                :src="clayVideoSrc(clayModal.videoUrl)"
+                class="clay-preview-video"
+                controls
+                autoplay
+                loop
+                playsinline
+              />
+              <div v-else class="clay-preview-empty">
+                {{ locale.startsWith('zh') ? '暂未上传白模视频，请点击上方「上传替换白模」或通过外部 Agent 上传' : 'No external clay video uploaded yet' }}
+              </div>
+            </div>
+
+            <div v-if="clayModal.colorLegend.length" class="clay-legend-row">
+              <span class="clay-field-label">{{ locale.startsWith('zh') ? '主体映射：' : 'Actors:' }}</span>
+              <span v-for="c in clayModal.colorLegend" :key="c.name" class="clay-color-chip">
+                <i class="clay-color-dot" :style="{ background: c.color }" />
+                <span>{{ c.name }}</span>
+                <em v-if="c.archetype && c.archetype !== 'human'" class="clay-arch-badge">
+                  {{ clayArchetypeLabel(c.archetype) }}
+                </em>
+              </span>
+            </div>
+
+            <p v-if="clayModal.summary" class="clay-summary-box">{{ clayModal.summary }}</p>
+          </div>
+
+          <footer class="dialog-foot">
+            <button type="button" class="btn btn-ghost btn-sm" @click="clayModal.open = false">
+              {{ locale.startsWith('zh') ? '关闭' : 'Close' }}
+            </button>
+          </footer>
+        </div>
+      </div>
+
+      <!-- SeedAudio Clay Dubbing Options Modal (BGM & Speech Rate Selection) -->
+      <div v-if="clayDubModal.open" class="overlay clay-dub-overlay" @click.self="!dubbingEpisodeClay && (clayDubModal.open = false)">
+        <div class="dialog clay-dub-dialog" role="dialog" aria-modal="true">
+          <header class="dialog-head">
+            <div class="clay-head-text">
+              <div class="dialog-title">
+                {{ locale.startsWith('zh') ? 'SeedAudio 有声白模配声设置' : 'SeedAudio Clay Dubbing Options' }}
+                <span class="tag mono" style="font-size:10px">
+                  {{ clayDubModal.scope === 'single'
+                    ? `#${String(clayDubModal.shotNumber || 0).padStart(2, '0')}`
+                    : (clayDubTargetCount > 0 ? `${clayDubTargetCount} 镜` : `${clayReadyCount} 镜`) }}
+                </span>
+              </div>
+              <div class="clay-head-sub">
+                {{ locale.startsWith('zh')
+                  ? '生成前可选择是否由 SeedAudio 1.5 同步生成背景器乐配乐（BGM）及短剧语速'
+                  : 'Choose whether SeedAudio 1.5 generates native instrumental BGM along with dialogue & Foley' }}
+              </div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-icon btn-sm" :disabled="dubbingEpisodeClay" @click="clayDubModal.open = false">
+              <X :size="16" />
+            </button>
+          </header>
+
+          <div class="dialog-body clay-dub-body">
+            <div class="clay-dub-section">
+              <span class="clay-field-label">{{ locale.startsWith('zh') ? '背景配乐（BGM）模式' : 'Background Music (BGM)' }}</span>
+              <div class="clay-dub-radio-grid">
+                <button
+                  type="button"
+                  :class="['clay-dub-option-card', !clayDubModal.includeBgm ? 'is-active' : '']"
+                  @click="clayDubModal.includeBgm = false"
+                >
+                  <div class="clay-dub-option-title">
+                    {{ locale.startsWith('zh') ? '不含 BGM（仅对白 + 动作音效）' : 'No BGM (Dialogue + Foley Only)' }}
+                    <span class="tag" style="font-size:9px">{{ locale.startsWith('zh') ? '生视频推荐' : 'Best for Video' }}</span>
+                  </div>
+                  <div class="clay-dub-option-desc">
+                    {{ locale.startsWith('zh')
+                      ? '纯净干声与物理拟音，喂给 HappyWan 生视频时口型更稳、不串音，后期可自由加乐'
+                      : 'Clean dialogue & Foley SFX only; avoids vocal muddying when feeding into video models' }}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  :class="['clay-dub-option-card', clayDubModal.includeBgm ? 'is-active' : '']"
+                  @click="clayDubModal.includeBgm = true"
+                >
+                  <div class="clay-dub-option-title">
+                    {{ locale.startsWith('zh') ? '包含 SeedAudio 原生配乐（含 BGM）' : 'Include SeedAudio Native BGM' }}
+                    <span class="tag tag-accent" style="font-size:9px">SeedAudio 1.5</span>
+                  </div>
+                  <div class="clay-dub-option-desc">
+                    {{ locale.startsWith('zh')
+                      ? '由 SeedAudio 1.5 根据剧情情绪实时谱写器乐配乐并避让人声，白模直接可听成片氛围'
+                      : 'SeedAudio 1.5 composes scene-aware instrumental BGM ducked under dialogue in one pass' }}
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div v-if="clayDubModal.includeBgm" class="clay-dub-section">
+              <span class="clay-field-label">{{ locale.startsWith('zh') ? '配乐情绪与风格' : 'BGM Mood & Style' }}</span>
+              <div class="clay-dub-chip-row">
+                <button
+                  v-for="preset in CLAY_BGM_STYLE_PRESETS"
+                  :key="preset.value"
+                  type="button"
+                  :class="['clay-preset-chip', clayDubModal.bgmPreset === preset.value && !clayDubModal.customBgmStyle.trim() ? 'is-selected' : '']"
+                  @click="clayDubModal.bgmPreset = preset.value; clayDubModal.customBgmStyle = ''"
+                >
+                  {{ locale.startsWith('zh') ? preset.zh : preset.en }}
+                </button>
+              </div>
+              <input
+                v-model="clayDubModal.customBgmStyle"
+                type="text"
+                class="input"
+                :placeholder="locale.startsWith('zh') ? '可选：自定义乐器或情绪描述（如：低沉大提琴独奏与极轻稀疏钢琴），留空则按上方预设' : 'Optional custom instrumental mood...'"
+              />
+            </div>
+
+            <div class="clay-dub-section">
+              <span class="clay-field-label">{{ locale.startsWith('zh') ? '对白语速倍率' : 'Speech Rate' }}</span>
+              <div class="clay-dub-chip-row">
+                <button
+                  v-for="rate in CLAY_SPEECH_RATE_OPTIONS"
+                  :key="rate.value"
+                  type="button"
+                  :class="['clay-preset-chip', clayDubModal.speechRate === rate.value ? 'is-selected' : '']"
+                  @click="clayDubModal.speechRate = rate.value"
+                >
+                  {{ locale.startsWith('zh') ? rate.zh : rate.en }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <footer class="dialog-foot">
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="dubbingEpisodeClay" @click="clayDubModal.open = false">
+              {{ locale.startsWith('zh') ? '取消' : 'Cancel' }}
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="dubbingEpisodeClay" @click="confirmClayDub">
+              <Loader2 v-if="dubbingEpisodeClay" :size="12" class="animate-spin" />
+              <Sparkles v-else :size="12" />
+              <span>
+                {{ dubbingEpisodeClay
+                  ? (locale.startsWith('zh') ? 'SeedAudio 生成中…' : 'Generating…')
+                  : (clayDubModal.includeBgm
+                    ? (locale.startsWith('zh') ? '生成有声白模（含 BGM）' : 'Generate Audio + BGM')
+                    : (locale.startsWith('zh') ? '生成有声白模（无 BGM）' : 'Generate Dry Audio')) }}
+              </span>
+            </button>
+          </footer>
+        </div>
+      </div>
+
       <!-- Batch Bind Reference Assets Modal -->
-      <div v-if="batchBind.open" class="modal-overlay" @click.self="batchBind.open = false">
-        <div class="modal-dialog batch-bind-dialog">
-          <div class="modal-head">
+      <div v-if="batchBind.open" class="overlay" @click.self="batchBind.open = false">
+        <div class="dialog batch-bind-dialog" role="dialog" aria-modal="true">
+          <header class="dialog-head">
             <div>
-              <div class="modal-title">{{ locale.startsWith('zh') ? '批量绑定参考素材' : 'Batch Bind Reference Assets' }}</div>
-              <div class="modal-sub">
+              <div class="dialog-title">{{ locale.startsWith('zh') ? '批量绑定参考素材' : 'Batch Bind Reference Assets' }}</div>
+              <div class="clay-head-sub">
                 {{ locale.startsWith('zh')
                   ? `将应用到 ${batchBindTargetSbs.length} 个分镜（${batchBindSummaryLabel}）`
                   : `Applies to ${batchBindTargetSbs.length} shot(s)` }}
@@ -1585,9 +1936,9 @@
             <button type="button" class="btn btn-ghost btn-icon btn-sm" @click="batchBind.open = false">
               <X :size="15" />
             </button>
-          </div>
+          </header>
 
-          <div class="modal-body batch-bind-body">
+          <div class="dialog-body batch-bind-body">
             <!-- Scene: single choice (keep / clear / set specific scene) -->
             <div v-if="scenes.length" class="batch-bind-section">
               <div class="batch-bind-label">
@@ -2724,13 +3075,23 @@ function onVideoTaskRowClick(sb) {
 
 // ===== NLE 时间轴监视器：Tab 切换 + 整集连续播放 =====
 const videoInspectorTab = ref('prompt')
+const monitorSourceMode = ref('auto')
 const isSequencePlaying = ref(false)
 const monitorVideoEl = ref(null)
 const timelineTrackEl = ref(null)
 
-const playableShots = computed(() =>
-  allVideoTaskRows.value.filter(row => hasVid(row.storyboard))
-)
+const playableShots = computed(() => {
+  if (monitorSourceMode.value === 'clay') {
+    return allVideoTaskRows.value.filter(row => Boolean(getClayVideoUrl(row.storyboard)))
+  }
+  if (monitorSourceMode.value === 'final') {
+    return allVideoTaskRows.value.filter(row => hasVid(row.storyboard))
+  }
+  if (videoTaskDoneCount.value === 0 && clayReadyCount.value > 0) {
+    return allVideoTaskRows.value.filter(row => Boolean(getClayVideoUrl(row.storyboard)))
+  }
+  return allVideoTaskRows.value.filter(row => hasVid(row.storyboard) || Boolean(getClayVideoUrl(row.storyboard)))
+})
 const boundRefChips = computed(() =>
   refBindableAssets.value.filter(asset => asset.bound)
 )
@@ -3018,7 +3379,7 @@ const videoChainPhaseLabel = computed(() => {
   if (p === 'generating_video') return '生成视频中'
   return '处理中'
 })
-async function pollVideoChainStatus(attempts = 360) {
+async function pollVideoChainStatus(attempts = 600) {
   if (!epId.value) return
   for (let i = 0; i < attempts; i++) {
     await sleep(3000)
@@ -3721,6 +4082,7 @@ function getBlockingImageUrl(sb) {
 }
 function getPrevTailFrameUrl(sb) {
   if (!sb || !chainPrevTailEnabled.value) return ''
+  if (getClayVideoUrl(sb)) return ''
   if (sb?.prev_tail_gate && sb.prev_tail_gate.allowed === false) return ''
   const direct = String(sb?.prev_tail_frame_image || sb?.prevTailFrameImage || '').trim()
   if (direct) return direct
@@ -4390,9 +4752,23 @@ function videoSourceUrl(value) {
 // 不把临时签名 URL 写入分镜主视频，避免影响本地拼接导出。
 const playerVideoUrl = computed(() => {
   if (previewVideoUrl.value) return videoSourceUrl(previewVideoUrl.value)
+  if (monitorSourceMode.value === 'clay') {
+    return clayVideoSrc(getClayVideoUrl(selectedSb.value))
+  }
   const task = latestVideoTask(selectedSb.value?.id)
   const pendingResult = task && task.status !== 'completed' ? taskVideoPath(task) : ''
-  return videoSourceUrl(pendingResult || getVideoUrl(selectedSb.value))
+  const finalUrl = videoSourceUrl(pendingResult || getVideoUrl(selectedSb.value))
+  if (finalUrl || monitorSourceMode.value === 'final') return finalUrl
+  const state = videoTaskState(selectedSb.value)
+  if (state !== 'pending' && state !== 'failed' && getClayVideoUrl(selectedSb.value)) {
+    return clayVideoSrc(getClayVideoUrl(selectedSb.value))
+  }
+  return ''
+})
+const isShowingClayInMonitor = computed(() => {
+  if (previewVideoUrl.value) return false
+  const clayUrl = clayVideoSrc(getClayVideoUrl(selectedSb.value))
+  return Boolean(clayUrl && playerVideoUrl.value && playerVideoUrl.value === clayUrl)
 })
 const playerIsRemote = computed(() => /^https?:\/\//i.test(playerVideoUrl.value))
 const loadedMonitorRatio = ref(null)
@@ -4965,6 +5341,11 @@ const mentionOptions = computed(() => {
   const boundPropIds = new Set(getStoryboardPropIds(sb))
   const boundSceneId = sb?.scene_id || sb?.sceneId || null
   const unboundLabel = locale.value.startsWith('zh') ? '选中即绑' : 'Auto-bind'
+  const refIdxMap = getShotReferenceIndexMap(sb)
+  const imageIndexAliases = (name) => {
+    const idx = name ? refIdxMap[name] : null
+    return idx ? [`Image${idx}`, `图${idx}`, `图片${idx}`] : []
+  }
 
   const charOpts = [...visualChars.value]
     .sort((a, b) => Number(boundCharIds.has(b.id)) - Number(boundCharIds.has(a.id)))
@@ -4974,6 +5355,7 @@ const mentionOptions = computed(() => {
       return {
         label: resolved.stylingName ? `${c.name} · ${resolved.stylingName}` : c.name,
         value: c.name,
+        aliases: isBound ? imageIndexAliases(c.name) : [],
         kind: 'character',
         assetKind: 'character',
         assetId: c.id,
@@ -5004,6 +5386,7 @@ const mentionOptions = computed(() => {
     .map(scene => ({
       label: `${scene.location} · ${scene.time || t('episode.asset.noTime')}`,
       value: scene.location,
+      aliases: scene.id === boundSceneId ? imageIndexAliases(scene.location) : [],
       kind: 'scene',
       assetKind: 'scene',
       assetId: scene.id,
@@ -5018,6 +5401,7 @@ const mentionOptions = computed(() => {
     .map(p => ({
       label: p.name,
       value: p.name,
+      aliases: boundPropIds.has(p.id) ? imageIndexAliases(p.name) : [],
       kind: 'prop',
       assetKind: 'prop',
       assetId: p.id,
@@ -5064,6 +5448,18 @@ const mentionOptions = computed(() => {
       group: locale.value.startsWith('zh') ? '前镜衔接' : 'Continuity',
       image: thumbOf(assetImageSrc({ imageUrl: prevTailUrl })),
     }] : []),
+    ...(getClayVideoUrl(sb) ? [{
+      label: locale.value.startsWith('zh') ? '白模预演 (@白模预演 · @Video1)' : 'Clay Render (@ClayRender · @Video1)',
+      value: locale.value.startsWith('zh') ? '白模预演' : 'ClayRender',
+      aliases: ['Video1', '视频1', '白模参考', 'ClayRender', '白模预演'],
+      kind: 'clay',
+      assetKind: 'clay',
+      assetId: sb.id,
+      unbound: false,
+      unboundLabel,
+      group: locale.value.startsWith('zh') ? '参考视频' : 'Ref Video',
+      image: '',
+    }] : []),
   ]
 
   return [...storyboardOpts, ...charOpts, ...voiceOpts, ...sceneOpts, ...propOpts]
@@ -5103,27 +5499,247 @@ function getShotReferenceIndexMap(sb) {
 
 // 将视频提示词里的 @名字 替换为 @图片N名字（N 为参考图序号，1 起），生成时使用
 function resolveVideoPromptRefs(sb) {
-  const prompt = sb.video_prompt || sb.videoPrompt || ''
+  let prompt = sb.video_prompt || sb.videoPrompt || ''
   const map = getShotReferenceIndexMap(sb)
   const names = Object.keys(map).sort((a, b) => b.length - a.length)
-  if (!names.length) return prompt
-  return prompt.replace(/@([^\s@#]+)/g, (m, raw) => {
-    for (const name of names) {
-      if (raw.startsWith(name)) {
-        return `@图片${map[name]}${name}${raw.slice(name.length)}`
+  if (names.length) {
+    prompt = prompt.replace(/@([^\s@#]+)/g, (m, raw) => {
+      for (const name of names) {
+        if (raw.startsWith(name)) {
+          return `@图片${map[name]}（${name}）${raw.slice(name.length)}`
+        }
       }
+      return m
+    })
+  }
+  prompt = prompt.replace(/@(?:Image|图)(\d+)/gi, '@图片$1')
+  const clayUrl = getClayVideoUrl(sb)
+  if (clayUrl) {
+    prompt = prompt.replace(/(?:参考\s*)?(?:@(?:白模预演|白模参考|视频1)|@(?:ClayRender|Video1)\b)/gi, '参考视频1')
+    if (prompt.trim() && !/参考视频\s*1|视频\s*1|Video\s*1|白模/i.test(prompt)) {
+      prompt = `${prompt.trim()}\n参考视频1这个白模视频的主体动作、运动轨迹、运镜、切镜、空间关系等时序信息。`
     }
-    return m
-  })
+  }
+  return prompt
+}
+
+// ===== 外部 Agent 白模预演上传、预览与整集连播/合片 =====
+const clayUploading = ref(false)
+const clayUploadInputRef = ref(null)
+let clayUploadTargetSbId = 0
+
+function triggerClayUpload(sb) {
+  if (!sb?.id || clayUploading.value) return
+  clayUploadTargetSbId = sb.id
+  if (clayUploadInputRef.value) {
+    clayUploadInputRef.value.value = ''
+    clayUploadInputRef.value.click()
+  }
+}
+
+async function onClayUploadFileChange(event) {
+  const file = event?.target?.files?.[0]
+  const sbId = clayUploadTargetSbId || selectedSb.value?.id
+  if (!file || !sbId) return
+  clayUploading.value = true
+  try {
+    const res = await storyboardAPI.uploadClayRender(sbId, file)
+    await refresh()
+    const updated = sbs.value.find(item => item.id === sbId)
+    if (updated) {
+      if (selectedSb.value?.id === sbId) selectedSb.value = updated
+      openClayRenderModal(updated)
+      if (res?.blend_url) clayModal.value.blendUrl = res.blend_url
+    }
+    toast.success(locale.value.startsWith('zh') ? '外部白模预演已上传并绑定为参考视频' : 'Clay render uploaded & bound')
+  } catch (e) {
+    toastError(e)
+  } finally {
+    clayUploading.value = false
+    if (event?.target) event.target.value = ''
+  }
+}
+
+const clayReadyCount = computed(() => sbs.value.filter(sb => Boolean(getClayVideoUrl(sb))).length)
+const allClayReady = computed(() => sbs.value.length > 0 && clayReadyCount.value === sbs.value.length)
+
+const dubbingEpisodeClay = ref(false)
+const CLAY_BGM_STYLE_PRESETS = [
+  { value: 'auto', zh: '自动匹配剧情', en: 'Auto Mood' },
+  { value: 'tense', zh: '都市压抑冲突', en: 'Tense Drama' },
+  { value: 'melancholy', zh: '暮色伤感离别', en: 'Melancholy' },
+  { value: 'warm', zh: '温暖家常治愈', en: 'Warm Piano' },
+  { value: 'kinetic', zh: '高燃紧凑律动', en: 'Kinetic Action' },
+]
+const CLAY_SPEECH_RATE_OPTIONS = [
+  { value: 1.0, zh: '1.0x 原速', en: '1.0x' },
+  { value: 1.2, zh: '1.2x 轻快', en: '1.2x' },
+  { value: 1.3, zh: '1.3x 短剧默认', en: '1.3x (Default)' },
+  { value: 1.4, zh: '1.4x 紧凑', en: '1.4x' },
+]
+const clayDubModal = ref({
+  open: false,
+  scope: 'episode',
+  storyboardId: 0,
+  shotNumber: 0,
+  includeBgm: false,
+  bgmPreset: 'auto',
+  customBgmStyle: '',
+  speechRate: 1.3,
+})
+
+const clayDubTargetCount = computed(() => {
+  if (clayDubModal.value.scope === 'single') return 1
+  if (selectedVideoSbIds.value.length) {
+    const selSet = new Set(selectedVideoSbIds.value)
+    const count = sbs.value.filter(sb => selSet.has(sb.id) && Boolean(getClayVideoUrl(sb))).length
+    if (count > 0) return count
+  }
+  return clayReadyCount.value
+})
+
+function openClayDubModal(scope = 'episode', storyboardId = 0) {
+  if (dubbingEpisodeClay.value) return
+  let shotNumber = 0
+  if (scope === 'single' && storyboardId) {
+    const sb = sbs.value.find(item => item.id === storyboardId)
+    shotNumber = Number(sb?.storyboard_number || sb?.storyboardNumber || clayModal.value.shotNumber || 0)
+  }
+  clayDubModal.value = {
+    ...clayDubModal.value,
+    open: true,
+    scope,
+    storyboardId: scope === 'single' ? storyboardId : 0,
+    shotNumber,
+  }
+}
+
+async function confirmClayDub() {
+  if (dubbingEpisodeClay.value) return
+  const includeBgm = Boolean(clayDubModal.value.includeBgm)
+  const resolvedBgmStyle = includeBgm
+    ? (clayDubModal.value.customBgmStyle.trim() || clayDubModal.value.bgmPreset || 'auto')
+    : undefined
+  const speechRate = Number(clayDubModal.value.speechRate || 1.3)
+  dubbingEpisodeClay.value = true
+  try {
+    if (clayDubModal.value.scope === 'single' && clayDubModal.value.storyboardId) {
+      const sbId = clayDubModal.value.storyboardId
+      const res = await storyboardAPI.dubClayRender(sbId, {
+        mode: 'auto',
+        speech_rate: speechRate,
+        include_bgm: includeBgm,
+        ...(resolvedBgmStyle ? { bgm_style: resolvedBgmStyle } : {}),
+      })
+      await loadStoryboards()
+      if (clayModal.value.open && clayModal.value.storyboardId === sbId && res?.clay_video_url) {
+        clayModal.value.videoUrl = res.clay_video_url
+        clayModal.value.hasAudio = true
+        clayModal.value.hasBgm = Boolean(res.has_bgm)
+      }
+      clayDubModal.value.open = false
+      toast.success(locale.value.startsWith('zh')
+        ? `分镜 #${String(res?.storyboard_number || clayDubModal.value.shotNumber || 0).padStart(2, '0')} 配声完成（${res?.has_bgm ? '含 SeedAudio 原生 BGM' : '仅对白+物理音效，无 BGM'} · ${speechRate}x）`
+        : `Shot dubbed (${res?.has_bgm ? 'with SeedAudio BGM' : 'dialogue + Foley only'} · ${speechRate}x)`)
+    } else if (epId.value) {
+      const selectedClayIds = selectedVideoSbIds.value.length
+        ? sbs.value.filter(sb => selectedVideoSbIds.value.includes(sb.id) && Boolean(getClayVideoUrl(sb))).map(sb => sb.id)
+        : []
+      const res = await episodeAPI.dubClay(epId.value, {
+        ...(selectedClayIds.length ? { storyboard_ids: selectedClayIds } : {}),
+        mode: 'auto',
+        speech_rate: speechRate,
+        include_bgm: includeBgm,
+        ...(resolvedBgmStyle ? { bgm_style: resolvedBgmStyle } : {}),
+      })
+      await loadStoryboards()
+      const okCount = Number(res?.succeeded ?? res?.dubbed_count ?? 0)
+      const failCount = Number(res?.failed ?? res?.errors?.length ?? 0)
+      const totalCount = Number(res?.total ?? (okCount + failCount))
+      clayDubModal.value.open = false
+      toast.success(locale.value.startsWith('zh')
+        ? `有声白模配声完成（${okCount}/${totalCount} 镜成功${failCount ? `，${failCount} 镜失败` : ''}；${res?.has_bgm ? '含 SeedAudio 原生 BGM' : '仅含对白+物理音效，无 BGM'} · ${speechRate}x）`
+        : `Dubbed clay shots (${okCount}/${totalCount} ok, ${res?.has_bgm ? 'with SeedAudio BGM' : 'dialogue + Foley only'} · ${speechRate}x)`)
+    }
+  } catch (e) {
+    toastError(e)
+  } finally {
+    dubbingEpisodeClay.value = false
+  }
+}
+
+const clayModal = ref({
+  open: false,
+  storyboardId: 0,
+  shotNumber: 0,
+  videoUrl: '',
+  blendUrl: '',
+  hasAudio: false,
+  hasBgm: false,
+  summary: '',
+  colorLegend: [],
+})
+
+function clayArchetypeLabel(arch) {
+  if (arch === 'mech') return '机甲'
+  if (arch === 'quadruped') return '四足巨兽'
+  if (arch === 'vehicle') return '载具'
+  return '人物'
+}
+
+function getClayVideoUrl(sb) {
+  return String(sb?.clay_video_url || sb?.clayVideoUrl || '').trim()
+}
+
+function clayVideoSrc(url) {
+  const clean = String(url || '').trim()
+  if (!clean) return ''
+  if (/^(?:https?:|data:|blob:|\/)/i.test(clean)) return clean
+  return '/' + clean
+}
+
+function openClayRenderModal(sb) {
+  if (!sb) return
+  const rawJson = sb.clay_scene_json || sb.claySceneJson || ''
+  let parsed = null
+  try {
+    if (rawJson) parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson
+  } catch { /* ignore */ }
+  clayModal.value = {
+    open: true,
+    storyboardId: sb.id,
+    shotNumber: Number(sb.storyboard_number || sb.storyboardNumber || 0),
+    videoUrl: getClayVideoUrl(sb),
+    blendUrl: parsed?.meta?.blendUrl || (clayModal.value.storyboardId === sb.id ? clayModal.value.blendUrl : ''),
+    hasAudio: Boolean(parsed?.meta?.hasAudio),
+    hasBgm: Boolean(parsed?.meta?.hasBgm),
+    summary: parsed?.summary || '',
+    colorLegend: Array.isArray(parsed?.characters)
+      ? parsed.characters.map(c => ({ name: c.name, color: c.color, archetype: c.archetype || 'human' }))
+      : [],
+  }
+}
+
+async function removeClayRender(sb) {
+  if (!sb?.id) return
+  try {
+    await storyboardAPI.clearClayRender(sb.id)
+    await refresh()
+    if (clayModal.value.open && clayModal.value.storyboardId === sb.id) clayModal.value.open = false
+    toast.success(locale.value.startsWith('zh') ? '已移除本镜白模预演' : 'Clay render removed')
+  } catch (e) {
+    toastError(e)
+  }
 }
 
 // 分镜时长（视频生成参数区直接编辑并保存到分镜）：
-// 统一限制 2-30s，列表/批量/单次生成统一读取该值；超出厂商支持范围由后端适配器收敛
+// HappyWan 支持最高 45s（白模长镜推荐 18-30s），其他模型 2-30s；超出厂商支持范围由后端适配器收敛
+const maxShotDuration = computed(() => (/happywan/i.test(String(effectiveVideoModelLabel.value || '')) ? 45 : 30))
 function onVideoDurationChange(e) {
   const sb = selectedSb.value
   if (!sb) return
   const min = 2
-  const max = 30
+  const max = maxShotDuration.value
   let v = Math.round(Number(e.target.value))
   if (!Number.isFinite(v)) v = Number(sb.duration || 10)
   v = Math.min(max, Math.max(min, v))
@@ -5190,14 +5806,16 @@ async function genVid(sb, opts = {}) {
   const latest = latestVideoTask(sb.id)
   const forceNew = opts.forceNew || latest?.status === 'failed'
   if (forceNew && !window.confirm(t('episode.recovery.confirmNew'))) return
-  // 单镜生成时若开启前镜尾帧衔接且上一镜已有视频，自动提取上一镜结尾帧并衔接写入当前提示词上下文
+  // 单镜生成时若开启前镜尾帧衔接且未绑定白模预演且上一镜已有视频，自动提取上一镜结尾帧并衔接写入当前提示词上下文
   let activeSb = sb
-  if (chainPrevTailEnabled.value && hasPrevShotVideo(sb)) {
+  if (chainPrevTailEnabled.value && !getClayVideoUrl(sb) && hasPrevShotVideo(sb)) {
     await syncPrevTailForShot(sb, true)
     activeSb = sbs.value.find(item => item.id === sb.id) || sb
   }
   const referenceImages = getShotReferenceImages(activeSb)
-  // 参考素材完全来自分镜绑定的故事板/站位骨架/前镜尾帧/角色/场景/道具图片
+  const clayVideoUrl = getClayVideoUrl(activeSb)
+  const referenceVideos = clayVideoUrl ? [clayVideoUrl] : []
+  // 参考素材来自分镜绑定的故事板/站位骨架/前镜尾帧/角色/场景/道具图片 + 白模预演参考视频
   const params = {
     storyboard_id: activeSb.id,
     drama_id: dramaId,
@@ -5208,9 +5826,10 @@ async function genVid(sb, opts = {}) {
     model: bareModelName(videoModel.value) || undefined,
     config_id: ownerConfigId(videoModelOptions.value, videoModel.value),
     reference_image_urls: referenceImages,
-    chain_prev_tail: chainPrevTailEnabled.value,
+    reference_video_urls: referenceVideos.length ? referenceVideos : undefined,
+    chain_prev_tail: chainPrevTailEnabled.value && !referenceVideos.length,
   }
-  if (!params.prompt && !referenceImages.length) {
+  if (!params.prompt && !referenceImages.length && !referenceVideos.length) {
     toast.error(t('episode.vid.needRefOrPrompt'))
     return
   }
@@ -5243,7 +5862,7 @@ async function pollVideoGeneration(generationId, storyboardId) {
     })
     return
   }
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 300; i++) {
     await sleep(4000)
     try {
       const res = await taskAPI.get(generationId)
@@ -5490,10 +6109,10 @@ registerAssistantPageState({
       models: {
         textModel: chatModelOverride() || undefined,
         textConfigId: chatConfigId() || undefined,
-        imageModel: imageModelOverride() || undefined,
-        imageConfigId: imageConfigId() || undefined,
-        videoModel: videoModelOverride() || undefined,
-        videoConfigId: videoConfigId() || undefined,
+        imageModel: bareModelName(imageModel.value) || undefined,
+        imageConfigId: ownerConfigId(imageModelOptions.value, imageModel.value) || undefined,
+        videoModel: bareModelName(videoModel.value) || undefined,
+        videoConfigId: ownerConfigId(videoModelOptions.value, videoModel.value) || undefined,
         resolution: episodeResolution.value || undefined,
       },
     }
@@ -5527,3 +6146,410 @@ const EPISODE_TOUR = [
 ]
 onMounted(() => setTimeout(() => autoTour('episode', EPISODE_TOUR, t), 900))
 </script>
+
+<style scoped>
+.clay-ref-thumb-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  background: #dfe6ef;
+}
+.prompt-ref-order.is-clay {
+  background: linear-gradient(135deg, #0ea5e9, #6366f1);
+  color: #fff;
+}
+.clay-modal-overlay {
+  z-index: 1200;
+}
+.clay-modal-dialog {
+  width: min(980px, 94vw);
+  max-height: 88vh;
+}
+.clay-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.clay-head-sub {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+.clay-modal-body {
+  display: grid;
+  grid-template-columns: minmax(240px, 310px) minmax(0, 1fr);
+  gap: 20px;
+  padding: 18px 22px;
+}
+.clay-left-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.clay-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.clay-3d-canvas {
+  cursor: grab;
+  background: #dce6f0;
+}
+.clay-3d-canvas:active {
+  cursor: grabbing;
+}
+.clay-3d-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.clay-3d-scrubber {
+  flex: 1;
+  accent-color: #2f74e0;
+}
+.clay-preview-stage {
+  background: var(--bg-2);
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 300px;
+}
+.clay-preview-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+.clay-preview-video {
+  width: 100%;
+  max-height: 440px;
+  object-fit: contain;
+  display: block;
+}
+.clay-controls-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.clay-beats-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.clay-beats-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.clay-beats-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.clay-beat-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+}
+.clay-beat-time {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.clay-sec-input {
+  width: 56px;
+  padding: 3px 6px;
+  font-size: 12px;
+  text-align: center;
+}
+.clay-sec-unit {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.clay-beat-del {
+  margin-left: auto;
+}
+.clay-beat-input {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.clay-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.clay-preset-chip {
+  font-size: 11.5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-1);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.clay-preset-chip:hover {
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  background: var(--accent-bg);
+}
+.clay-arch-badge {
+  font-style: normal;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-bg);
+  color: var(--accent-text);
+}
+.clay-modal-foot {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.clay-foot-hint {
+  font-size: 11.5px;
+  color: var(--text-3);
+  margin-right: auto;
+}
+.clay-legend-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.clay-color-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  color: var(--text-0);
+}
+.clay-color-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.clay-summary-box {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-1);
+}
+.clay-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.clay-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.clay-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.clay-json-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.clay-json-textarea {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.empty-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.shot-rail-sb-badge.is-clay {
+  background: rgba(37, 99, 235, 0.88);
+  color: #fff;
+}
+.shot-rail-sb-badge.is-clay.is-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: rgba(14, 116, 144, 0.92);
+}
+.shot-rail-sb-badge.is-clay-failed {
+  background: rgba(220, 38, 38, 0.92);
+  color: #fff;
+}
+.shot-clay-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  color: #f87171;
+}
+.clay-inline-error-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  color: #ef4444;
+}
+.clay-inline-error-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nle-source-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+.nle-source-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nle-source-btn.on {
+  background: var(--bg-0);
+  color: var(--text-0);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.ws-clay-stage-pill {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #f8fafc;
+  font-size: 11px;
+  backdrop-filter: blur(8px);
+}
+.clay-dub-overlay {
+  z-index: 65;
+}
+.clay-dub-dialog {
+  width: min(560px, 92vw);
+}
+.clay-dub-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.clay-dub-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.clay-dub-radio-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.clay-dub-option-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+.clay-dub-option-card:hover {
+  border-color: var(--accent);
+}
+.clay-dub-option-card.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-1));
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.clay-dub-option-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+.clay-dub-option-desc {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+.clay-dub-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.clay-preset-chip.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-1));
+  color: var(--accent);
+  font-weight: 600;
+}
+@media (max-width: 720px) {
+  .clay-modal-body {
+    grid-template-columns: 1fr;
+  }
+  .clay-dub-radio-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

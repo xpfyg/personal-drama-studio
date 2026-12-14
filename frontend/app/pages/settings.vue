@@ -111,6 +111,37 @@
               </div>
             </div>
           </section>
+
+          <!-- 工作台悬浮助手开关 -->
+          <section class="card svc-group">
+            <div class="svc-group-head">
+              <div class="svc-group-heading">
+                <span class="svc-group-title">{{ isZhUi ? '工作台助手' : 'Studio Assistant' }}</span>
+                <div class="svc-group-sub">{{ isZhUi ? '控制内置全局导演助手是否在页面悬浮显示（打开则悬浮，关闭后隐藏）' : 'Show or hide the built-in floating Studio Director assistant across pages' }}</div>
+              </div>
+            </div>
+            <div class="config-row">
+              <div class="provider-badge" style="background:var(--accent-bg);color:var(--accent)"><Bot :size="15" /></div>
+              <div class="config-main">
+                <div class="config-line"><span class="config-name">{{ isZhUi ? '全局悬浮助手' : 'Floating Assistant' }}</span></div>
+                <div class="config-sub">{{ isZhUi ? '开启后在右下角悬浮显示导演助手（支持自由拖拽与右侧分屏停靠）；使用外部 Agent 接管时可保持关闭' : 'Floats on screen when enabled; completely hidden when off' }}</div>
+              </div>
+              <div class="lang-picker">
+                <button
+                  type="button"
+                  :class="['lang-option', { on: !floatingAssistantEnabled }]"
+                  :disabled="floatingAssistantSaving"
+                  @click="toggleFloatingAssistant(false)"
+                >{{ isZhUi ? '关闭' : 'Off' }}</button>
+                <button
+                  type="button"
+                  :class="['lang-option', { on: floatingAssistantEnabled }]"
+                  :disabled="floatingAssistantSaving"
+                  @click="toggleFloatingAssistant(true)"
+                >{{ isZhUi ? '开启悬浮' : 'Float On' }}</button>
+              </div>
+            </div>
+          </section>
         </div>
 
         <!-- ===== AI 服务配置 ===== -->
@@ -135,8 +166,8 @@
                 </div>
                 <p class="tuotu-brand-copy">
                   {{ isZhUi
-                    ? '拓途办公（tokensatu.cn）是公司内部统一 AI 模型聚合中转平台，一站式提供剧本深度推理、多模态审片、Seedream 高清生图与 Seedance 视频生成能力。统一密钥鉴权、人民币透明计费，作为工作台默认首选通道，与下方自定义直连服务独立管理。'
-                    : 'Tuotu Office (tokensatu.cn) is our internal unified AI model gateway for script reasoning, multimodal QA, Seedream image generation, and Seedance video generation under one key, managed separately from custom services below.' }}
+                    ? '拓途办公（tokensatu.cn）是公司内部统一 AI 模型聚合中转平台，一站式提供剧本深度推理、多模态审片、Seedream 高清生图与 HappyWan / Seedance 视频生成能力。统一密钥鉴权、人民币透明计费，作为工作台默认首选通道，与下方自定义直连服务独立管理。'
+                    : 'Tuotu Office (tokensatu.cn) is our internal unified AI model gateway for script reasoning, multimodal QA, Seedream image generation, and HappyWan & Seedance video generation under one key, managed separately from custom services below.' }}
                 </p>
               </div>
               <a class="huobao-site-link tuotu-console-link" href="https://tokensatu.cn" target="_blank" rel="noopener">
@@ -936,6 +967,19 @@
         <div v-else-if="tab === 'agents'" class="skills-layout">
           <!-- Agent 左侧 tab 列表 -->
           <aside class="skills-agent-list">
+            <div class="assistant-float-switch-card">
+              <span class="assistant-float-switch-label">{{ isZhUi ? '工作台悬浮助手' : 'Floating Assistant' }}</span>
+              <button
+                type="button"
+                :class="['skill-toggle-btn', { on: floatingAssistantEnabled }]"
+                :disabled="floatingAssistantSaving"
+                :title="floatingAssistantEnabled ? (isZhUi ? '已开启悬浮：点击关闭隐藏' : 'Floating ON: click to hide') : (isZhUi ? '已关闭：点击开启悬浮' : 'Hidden: click to float')"
+                @click="toggleFloatingAssistant(!floatingAssistantEnabled)"
+              >
+                <span class="skill-toggle-dot" />
+                <span>{{ floatingAssistantEnabled ? (isZhUi ? '悬浮中' : 'ON') : (isZhUi ? '已关闭' : 'OFF') }}</span>
+              </button>
+            </div>
             <div class="skills-agent-title">{{ t('settings.skills.agentList') }}</div>
             <button
               v-for="a in agentDefs"
@@ -945,7 +989,10 @@
             >
               <span class="agent-type-badge">{{ a.icon }}</span>
               <span class="skills-agent-label">{{ a.label }}</span>
-              <span v-if="agentSkillCount(a.type) > 0" class="skill-count-badge">
+              <span v-if="a.type === 'external_agents' && externalStatus?.skills?.length" class="skill-count-badge">
+                {{ externalInstalledSkillCount }}/{{ externalStatus.skills.length }}
+              </span>
+              <span v-else-if="agentSkillCount(a.type) > 0" class="skill-count-badge">
                 {{ agentEnabledSkillCount(a.type) }}/{{ agentSkillCount(a.type) }}
               </span>
             </button>
@@ -958,7 +1005,10 @@
               <div class="skills-head-copy">
                 <h2 class="settings-title">{{ selectedAgentLabel }}</h2>
                 <div class="dim" style="font-size:12px;margin-top:2px;display:flex;align-items:center;gap:6px">
-                  <template v-if="selectedAgent === 'library'">
+                  <template v-if="selectedAgent === 'external_agents'">
+                    <span>{{ isZhUi ? '将工作台 .agents/skills 与全局 pds CLI 一键安装或更新到本机外部 AI Agent' : 'One-click install or update workbench .agents/skills and global pds CLI for external AI agents' }}</span>
+                  </template>
+                  <template v-else-if="selectedAgent === 'library'">
                     <span>{{ isZhUi ? '开启后，所有 Agent 与视觉提示词重写会按场景自动检索最适合的技能' : 'When enabled, Agents & VLM rewriters dynamically pick matching skills' }}</span>
                   </template>
                   <template v-else>
@@ -968,7 +1018,23 @@
                   </template>
                 </div>
               </div>
-              <div v-if="agentPane === 'skills' || selectedAgent === 'library'" class="ml-auto" style="display:flex;align-items:center;gap:8px">
+              <div v-if="selectedAgent === 'external_agents'" class="ml-auto" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <button class="btn btn-ghost btn-sm" :disabled="externalLoading || externalInstalling" @click="loadExternalSkillsStatus(true)">
+                  <RefreshCw :size="13" :class="{ 'animate-spin': externalLoading }" />
+                  {{ isZhUi ? '检查远程更新' : 'Check Updates' }}
+                </button>
+                <button class="btn btn-sm" :disabled="externalInstalling" @click="installExternalSkills('github')">
+                  <Loader2 v-if="externalInstalling && externalInstallSource === 'github'" :size="13" class="animate-spin" />
+                  <Download v-else :size="13" />
+                  {{ isZhUi ? '从官方仓库拉取最新' : 'Update from GitHub' }}
+                </button>
+                <button class="btn btn-primary btn-sm" :disabled="externalInstalling" @click="installExternalSkills('bundled')">
+                  <Loader2 v-if="externalInstalling && externalInstallSource === 'bundled'" :size="13" class="animate-spin" />
+                  <Download v-else :size="13" />
+                  {{ isZhUi ? '一键安装 / 更新（内置版）' : 'Install / Update (Bundled)' }}
+                </button>
+              </div>
+              <div v-else-if="agentPane === 'skills' || selectedAgent === 'library'" class="ml-auto" style="display:flex;align-items:center;gap:8px">
                 <input
                   v-if="selectedAgent === 'library'"
                   ref="zipInputRef"
@@ -993,8 +1059,141 @@
               </div>
             </div>
 
+            <!-- 外部 Agent 接管面板 -->
+            <div v-if="selectedAgent === 'external_agents'" class="ext-agents-wrap">
+              <div v-if="externalLoading && !externalStatus" class="card skills-empty">
+                <Loader2 :size="22" class="animate-spin" style="margin:0 auto 10px;color:var(--accent)" />
+                <div class="skills-empty-desc">{{ isZhUi ? '正在检测本机外部 Agent 与技能状态…' : 'Detecting external agents and skill status…' }}</div>
+              </div>
+              <template v-else-if="externalStatus">
+                <!-- 全局 CLI 与命令行安装卡片 -->
+                <section class="card ext-section">
+                  <div class="ext-section-head">
+                    <div class="ext-section-title">
+                      <Terminal :size="14" style="color:var(--accent)" />
+                      <span>{{ isZhUi ? '全局 pds CLI 与自动端口连接' : 'Global pds CLI & Runtime Discovery' }}</span>
+                    </div>
+                    <span :class="['tag', externalStatus.cli?.installed ? 'tag-success' : '']">
+                      {{ externalStatus.cli?.installed ? (isZhUi ? 'CLI 已就绪' : 'CLI Ready') : (isZhUi ? '待安装' : 'Not Installed') }}
+                    </span>
+                  </div>
+                  <div class="ext-cli-grid">
+                    <div class="ext-cli-row">
+                      <span class="ext-cli-label">{{ isZhUi ? 'CLI 可执行路径' : 'CLI Path' }}</span>
+                      <code class="ext-cli-code mono">{{ externalStatus.cli?.pds_path }}</code>
+                      <button type="button" class="btn btn-ghost btn-sm" @click="copyPlainText(externalStatus.cli?.pds_path, 'CLI 路径')">
+                        <Copy :size="12" />
+                      </button>
+                    </div>
+                    <div class="ext-cli-row">
+                      <span class="ext-cli-label">{{ isZhUi ? '当前运行地址' : 'Active Runtime' }}</span>
+                      <code class="ext-cli-code mono">{{ externalStatus.cli?.runtime_url || externalStatus.cli?.runtime_manifest_path }}</code>
+                      <span class="tag">{{ isZhUi ? '自动发现端口' : 'Auto-discovered' }}</span>
+                    </div>
+                    <div class="ext-cli-row">
+                      <span class="ext-cli-label">{{ isZhUi ? '命令行安装 (npx)' : 'CLI Install (npx)' }}</span>
+                      <code class="ext-cli-code mono">{{ externalStatus.npx_command }}</code>
+                      <button type="button" class="btn btn-ghost btn-sm" @click="copyPlainText(externalStatus.npx_command, 'npx 命令')">
+                        <Copy :size="12" />
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
+                <!-- 目标外部 Agent 选择 -->
+                <section class="card ext-section">
+                  <div class="ext-section-head">
+                    <div class="ext-section-title">
+                      <Bot :size="14" style="color:var(--accent)" />
+                      <span>{{ isZhUi ? '目标外部 Agent（勾选后点击上方按钮同步）' : 'Target External Agents' }}</span>
+                    </div>
+                    <span class="dim" style="font-size:11.5px">
+                      {{ isZhUi ? `已勾选 ${selectedExternalAgents.length} 项` : `${selectedExternalAgents.length} selected` }}
+                    </span>
+                  </div>
+                  <div class="ext-agent-grid">
+                    <label
+                      v-for="ag in externalStatus.agents"
+                      :key="ag.id"
+                      :class="['ext-agent-tile', { selected: ag.is_canonical || selectedExternalAgents.includes(ag.id), detected: ag.detected }]"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="ag.is_canonical || selectedExternalAgents.includes(ag.id)"
+                        :disabled="ag.is_canonical"
+                        @change="toggleExternalAgentSelection(ag.id)"
+                      />
+                      <div class="ext-agent-info">
+                        <div class="ext-agent-name-row">
+                          <span class="ext-agent-name">{{ ag.name }}</span>
+                          <span v-if="ag.is_canonical" class="tag tag-accent">{{ isZhUi ? '基础源' : 'Canonical' }}</span>
+                          <span v-else-if="ag.detected" class="tag tag-success">{{ isZhUi ? '已检测到' : 'Detected' }}</span>
+                        </div>
+                        <div class="ext-agent-path mono">{{ ag.skills_dir }}</div>
+                        <div class="ext-agent-state">
+                          <span v-if="ag.up_to_date" class="ext-state-ok">{{ isZhUi ? `已同步 (${ag.installed_count}/${ag.total_skills})` : `Up to date (${ag.installed_count}/${ag.total_skills})` }}</span>
+                          <span v-else-if="ag.installed_count > 0" class="ext-state-warn">{{ isZhUi ? `待更新 (${ag.installed_count}/${ag.total_skills})` : `Update available (${ag.installed_count}/${ag.total_skills})` }}</span>
+                          <span v-else class="dim">{{ isZhUi ? '未安装' : 'Not installed' }}</span>
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                </section>
+
+                <!-- 工作台 .agents/skills 列表 -->
+                <section class="card ext-section">
+                  <div class="ext-section-head">
+                    <div class="ext-section-title">
+                      <FileText :size="14" style="color:var(--accent)" />
+                      <span>{{ isZhUi ? `工作台 .agents/skills 技能清单（${externalStatus.skills.length}）` : `Workbench .agents/skills (${externalStatus.skills.length})` }}</span>
+                    </div>
+                    <span v-if="externalStatus.remote?.checked && externalStatus.remote?.reachable" class="tag tag-success">
+                      {{ isZhUi
+                        ? `远程仓库已比对${externalStatus.remote.pack_version ? ` · v${externalStatus.remote.pack_version}` : ''}`
+                        : `Remote synced${externalStatus.remote.pack_version ? ` · v${externalStatus.remote.pack_version}` : ''}` }}
+                    </span>
+                    <span v-else-if="externalStatus.remote?.checked && !externalStatus.remote?.reachable" class="tag" :title="externalStatus.remote?.error || ''">
+                      {{ isZhUi ? '远程仓库未连接 · 仅比对内置版本' : 'Remote offline · bundled only' }}
+                    </span>
+                  </div>
+                  <div class="ext-skill-list">
+                    <div v-for="sk in externalStatus.skills" :key="sk.slug" class="ext-skill-row">
+                      <div style="flex:1;min-width:0">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                          <span style="font-weight:600;font-size:13px">{{ sk.name }}</span>
+                          <span class="tag mono" style="font-size:10.5px">{{ sk.slug }}</span>
+                          <span v-if="sk.installed_version" class="tag mono" style="font-size:10.5px">
+                            {{ isZhUi ? `本地 v${sk.installed_version}` : `Local v${sk.installed_version}` }}
+                          </span>
+                          <span v-if="sk.remote_version" class="tag mono" style="font-size:10.5px">
+                            {{ isZhUi ? `远程 v${sk.remote_version}` : `Remote v${sk.remote_version}` }}
+                          </span>
+                          <span v-else-if="sk.bundled_version" class="tag mono" style="font-size:10.5px">
+                            {{ isZhUi ? `内置 v${sk.bundled_version}` : `Bundled v${sk.bundled_version}` }}
+                          </span>
+                          <span class="dim" style="font-size:11px">{{ isZhUi ? `${sk.file_count} 个文件` : `${sk.file_count} files` }}</span>
+                        </div>
+                        <div class="dim" style="font-size:11.5px;margin-top:3px;line-height:1.5">{{ sk.description }}</div>
+                      </div>
+                      <span v-if="sk.status === 'up_to_date'" class="tag tag-success">
+                        {{ isZhUi
+                          ? `最新${sk.installed_version ? ` v${sk.installed_version}` : ''}`
+                          : `Up to date${sk.installed_version ? ` v${sk.installed_version}` : ''}` }}
+                      </span>
+                      <span v-else-if="sk.status === 'update_available'" class="tag tag-accent">
+                        {{ isZhUi
+                          ? `有更新${sk.target_version ? ` → v${sk.target_version}` : ''}`
+                          : `Update${sk.target_version ? ` → v${sk.target_version}` : ''}` }}
+                      </span>
+                      <span v-else class="tag">{{ isZhUi ? '未安装' : 'Not installed' }}</span>
+                    </div>
+                  </div>
+                </section>
+              </template>
+            </div>
+
             <!-- Prompt 面板（子 tab 作为卡片头，与卡片同宽对齐；全局扩展技能库隐藏 Prompt 面板） -->
-            <div v-if="selectedAgent !== 'library' && agentPane === 'prompt'" class="card agent-card">
+            <div v-else-if="selectedAgent !== 'library' && agentPane === 'prompt'" class="card agent-card">
               <div class="agent-pane-tabs">
                 <div class="agent-pane-tabs-nav">
                   <button :class="['agent-pane-tab', { active: agentPane === 'prompt' }]" @click="agentPane = 'prompt'">System Prompt</button>
@@ -1354,7 +1553,7 @@
 </template>
 
 <script setup>
-import { Plus, Pencil, Trash2, FileText, ChevronDown, Check, Loader2, Bot, Cpu, Sparkles, Palette, ExternalLink, Star, HardDrive, Database, RefreshCw, Download, Upload, Languages, SunMoon, X, Music, Play, Pause, AudioLines, Zap } from 'lucide-vue-next'
+import { Plus, Pencil, Trash2, FileText, ChevronDown, Check, Loader2, Bot, Cpu, Sparkles, Palette, ExternalLink, Star, HardDrive, Database, RefreshCw, Download, Upload, Languages, SunMoon, X, Music, Play, Pause, AudioLines, Zap, Copy, Terminal } from 'lucide-vue-next'
 import BaseSelect from '~/components/BaseSelect.vue'
 import StorageGcCard from '~/components/StorageGcCard.vue'
 import MediaRelayCard from '~/components/MediaRelayCard.vue'
@@ -1366,6 +1565,7 @@ import { useDesktopBridge } from '~/composables/useDesktopBridge'
 import { useAppUpdater } from '~/composables/useAppUpdater'
 import { useMigrateState } from '~/composables/useMigrateState'
 import { useTheme } from '~/composables/useTheme'
+import { useFloatingAssistant } from '~/composables/useFloatingAssistant'
 import { providerIconUrl, modelIconUrl } from '~/composables/useProviderIcon'
 import { useFiremuxPricing } from '~/composables/useFiremuxPricing'
 import { startTour, autoTour } from '~/composables/useTour'
@@ -1493,9 +1693,9 @@ const providerPresets = {
       models: ['doubao-seedance-2-5-flash-261115', 'doubao-seedance-2-5-260628', 'doubao-seedance-2-0-mini-260615', 'doubao-seedance-2-0-fast-260128', 'doubao-seedance-2-0-260128'],
     },
     aliyun: {
-      label: '阿里云百炼 Wan 3.0',
+      label: '阿里云百炼 HappyWan / Wan 3.0',
       baseUrl: 'https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com',
-      models: ['wan3.0-video', 'wan3.0-video-prime'],
+      models: ['happywan', 'happywan-prime', 'wan3.0-video', 'wan3.0-video-prime'],
     },
   },
   tts: {
@@ -1577,9 +1777,9 @@ const tokensatuQuickConfigs = [
   {
     service_type: 'video',
     provider: 'openai',
-    name: '拓途办公 · Seedance 视频生成',
+    name: '拓途办公 · HappyWan & Seedance 视频生成',
     base_url: TOKENSATU_BASE_URL,
-    model: ['seedance-2-5-260628', 'seedance-2-0-fast-260128', 'seedance-2-0-260128', 'seedance-2-0-mini-260615', 'wan3.0-video-prime', 'wan3.0-video'],
+    model: ['happywan', 'happywan-prime', 'wan3.0-video-prime', 'wan3.0-video', 'seedance-2-5-260628', 'seedance-2-0-fast-260128', 'seedance-2-0-260128', 'seedance-2-0-mini-260615'],
     priority: 201,
   },
 ]
@@ -1616,7 +1816,7 @@ const tuotuCapabilityCards = computed(() => tokensatuQuickConfigs.map(spec => ({
     ? (isZhUi.value ? 'DeepSeek V4 + Qwen 4 / Omni · 剧本推理与多模态审片' : 'DeepSeek V4 & Qwen 4 / Omni reasoning & QA')
     : spec.service_type === 'image'
       ? (isZhUi.value ? 'Seedream 5.0 Pro / Flash · 支持多图参考角色一致性' : 'Seedream 5.0 Pro / Flash with multi-image reference')
-      : (isZhUi.value ? 'Seedance 2.5 / 2.0 + 万相 Wan 3.0 · 全能多模态参考与 1080P 支持' : 'Seedance 2.5 / 2.0 & Wan 3.0 with multimodal omni-reference'),
+      : (isZhUi.value ? 'HappyWan / HappyWan Prime（默认首选 · 45s 长镜）+ 万相 Wan 3.0 + Seedance 2.5 / 2.0' : 'HappyWan / Prime (Default · 45s) + Wan 3.0 + Seedance 2.5 / 2.0'),
 })))
 async function testTuotuGateway() {
   const donor = tuotuConfigOf('text') || existingTokensatuDonor.value
@@ -1738,6 +1938,12 @@ function isDefaultModel(type, c, m) {
   const d = defaultModelByType.value[type]
   return !!d && d.configId === c.id && d.model === m
 }
+function clearStoredModelOverride(type) {
+  const keyMap = { text: 'huobao:model:chat', image: 'huobao:model:image', video: 'huobao:model:video' }
+  const key = keyMap[type]
+  if (!key) return
+  try { localStorage.removeItem(key) } catch {}
+}
 const defaultSaving = ref(false)
 async function setDefaultModel(type, c, m) {
   if (defaultSaving.value || isDefaultModel(type, c, m)) return
@@ -1749,6 +1955,7 @@ async function setDefaultModel(type, c, m) {
     if ((c.priority || 0) < maxPriority) payload.priority = maxPriority + 1
     if (!c.is_active) payload.is_active = true // 停用配置无法成为默认,选择即启用
     await aiConfigAPI.update(c.id, payload)
+    clearStoredModelOverride(type)
     toast.success(t('settings.ai.defaultModelSwitched', { type: serviceMeta.value[type].label, model: m }))
     await loadCfgs()
   } catch (e) {
@@ -1806,10 +2013,18 @@ async function applyTokensatuQuickConfig() {
         c.name === preset.name
         || (c.service_type === preset.service_type && c.provider === preset.provider && isTokensatuConfig(c))
       )
+      const otherMaxPriority = Math.max(
+        0,
+        ...byType(preset.service_type)
+          .filter(c => !existing || c.id !== existing.id)
+          .map(c => c.priority || 0),
+      )
+      const targetPriority = Math.max(preset.priority, otherMaxPriority + 1)
       if (existing) {
         const mergedModels = [...new Set([...preset.model, ...(Array.isArray(existing.model) ? existing.model : [])])]
         const payload = {
           ...preset,
+          priority: targetPriority,
           model: mergedModels,
           is_active: true,
           ...(apiKey ? { api_key: apiKey } : {}),
@@ -1818,10 +2033,12 @@ async function applyTokensatuQuickConfig() {
       } else {
         const payload = {
           ...preset,
+          priority: targetPriority,
           ...(apiKey ? { api_key: apiKey } : { reuse_key_from_config_id: donor?.id }),
         }
         await aiConfigAPI.create(payload)
       }
+      clearStoredModelOverride(preset.service_type)
     }
     toast.success(t('settings.ai.quickApplied'))
     tokensatuApiKey.value = ''
@@ -1953,6 +2170,7 @@ const agentSaved = ref(null)
 const agentForm = reactive({ system_prompt: '' })
 
 const agentDefs = computed(() => [
+  { type: 'external_agents', label: isZhUi.value ? '外部 Agent 接管' : 'External Agents', icon: '🔌' },
   { type: 'library', label: isZhUi.value ? '全局扩展技能库' : 'Shared Skill Library', icon: '🧩' },
   { type: 'studio_director', label: isZhUi.value ? '全局导演助手' : t('settings.agents.studioDirector'), icon: '🤖' },
   { type: 'script_rewriter', label: t('settings.agents.scriptRewriter'), icon: '📝' },
@@ -1961,6 +2179,93 @@ const agentDefs = computed(() => [
   { type: 'prompt_generator', label: t('settings.agents.promptGenerator'), icon: '🖼' },
   { type: 'video_editor', label: isZhUi.value ? '智能精剪师' : 'Smart Video Editor', icon: '✂️' },
 ])
+
+// ===== 外部 Agent 接管 (.agents/skills) =====
+const externalStatus = ref(null)
+const externalLoading = ref(false)
+const externalInstalling = ref(false)
+const externalInstallSource = ref('bundled')
+const selectedExternalAgents = ref([])
+const externalInstalledSkillCount = computed(() =>
+  (externalStatus.value?.skills || []).filter(s => s.status !== 'not_installed').length,
+)
+
+async function loadExternalSkillsStatus(forceRefresh = false) {
+  externalLoading.value = true
+  try {
+    if (!externalStatus.value) {
+      const localRes = await skillsAPI.externalStatus()
+      externalStatus.value = localRes
+      if (!selectedExternalAgents.value.length && Array.isArray(localRes?.agents)) {
+        selectedExternalAgents.value = localRes.agents
+          .filter(a => a.is_canonical || a.detected || a.installed_count > 0)
+          .map(a => a.id)
+      }
+    }
+    const remoteRes = await skillsAPI.externalStatus({ checkRemote: true, refresh: forceRefresh })
+    externalStatus.value = remoteRes
+    if (!selectedExternalAgents.value.length && Array.isArray(remoteRes?.agents)) {
+      selectedExternalAgents.value = remoteRes.agents
+        .filter(a => a.is_canonical || a.detected || a.installed_count > 0)
+        .map(a => a.id)
+    }
+  } catch (e) {
+    toastError(e)
+  } finally {
+    externalLoading.value = false
+  }
+}
+
+function toggleExternalAgentSelection(agentId) {
+  if (agentId === 'universal') return
+  const idx = selectedExternalAgents.value.indexOf(agentId)
+  if (idx >= 0) selectedExternalAgents.value.splice(idx, 1)
+  else selectedExternalAgents.value.push(agentId)
+}
+
+async function installExternalSkills(source = 'bundled') {
+  if (externalInstalling.value) return
+  externalInstalling.value = true
+  externalInstallSource.value = source
+  try {
+    const res = await skillsAPI.installExternal({
+      source,
+      agents: [...selectedExternalAgents.value],
+    })
+    if (res?.status) externalStatus.value = res.status
+    else await loadExternalSkillsStatus(source === 'github')
+    const skillCount = res?.installed_skills?.length || 0
+    const skippedCount = res?.skipped_skills?.length || 0
+    const agentCount = res?.synced_agents?.length || 0
+    if (skillCount === 0 && skippedCount > 0) {
+      toast.success(
+        isZhUi.value
+          ? `本地全部 ${skippedCount} 个技能版本均不低于${source === 'github' ? '远程仓库' : '内置版本'}，无需覆盖（已校验 ${agentCount} 个 Agent 目录与 pds CLI）`
+          : `All ${skippedCount} local skills are already up to date (verified ${agentCount} targets & pds CLI)`,
+      )
+    } else {
+      toast.success(
+        isZhUi.value
+          ? `已${source === 'github' ? '从官方仓库更新' : '安装/更新'} ${skillCount} 个技能${skippedCount ? `（跳过 ${skippedCount} 个不低于目标版本的技能）` : ''}，并同步到 ${agentCount} 个外部 Agent 目录`
+          : `Updated ${skillCount} skills${skippedCount ? ` (skipped ${skippedCount} up-to-date)` : ''} across ${agentCount} agent targets`,
+      )
+    }
+  } catch (e) {
+    toastError(e)
+  } finally {
+    externalInstalling.value = false
+  }
+}
+
+async function copyPlainText(text, label = '') {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    toast.success(isZhUi.value ? `已复制${label ? ` ${label}` : ''}` : `Copied${label ? ` ${label}` : ''}`)
+  } catch {
+    toast.error(isZhUi.value ? '复制失败，请手动选中复制' : 'Copy failed')
+  }
+}
 
 function getAgentCfg(type) {
   return agentCfgs.value.find(a => a.agent_type === type)
@@ -1973,6 +2278,7 @@ async function loadAgents() {
 }
 
 async function loadAgentPrompt(type) {
+  if (type === 'library' || type === 'external_agents') return
   try {
     const cfg = await promptAPI.get(type, editLang.value)
     if (selectedAgent.value === type) {
@@ -2044,8 +2350,8 @@ const skillContentFallback = ref(false)  // 同上，skill 编辑器
 const promptFileName = computed(() => `workspace/prompts/${selectedAgent.value}${editLang.value !== 'zh' ? `.${editLang.value}` : ''}.md`)
 const skillFileName = computed(() => `SKILL${editLang.value !== 'zh' ? `.${editLang.value}` : ''}.md`)
 
-// Agent 编辑语言 = 全局内容语言的只读镜像（改语言请到「通用」页）
-const editLang = computed(() => contentLanguage.value)
+// Agent 编辑语言固定为中文主版本（全语种统一运行中文主提示词 + 目标市场双轨指令）
+const editLang = computed(() => 'zh')
 const contentLangLabel = computed(() =>
   contentLangOptions.find(l => l.value === contentLanguage.value)?.label || contentLanguage.value)
 
@@ -2111,8 +2417,25 @@ async function setContentLanguage(lang) {
     toastError(e)
   }
 }
+const { floatingAssistantEnabled, loadFloatingAssistantSetting, setFloatingAssistant } = useFloatingAssistant()
+const floatingAssistantSaving = ref(false)
+async function toggleFloatingAssistant(next) {
+  if (floatingAssistantSaving.value || floatingAssistantEnabled.value === next) return
+  floatingAssistantSaving.value = true
+  try {
+    const saved = await setFloatingAssistant(next)
+    toast.success(isZhUi.value
+      ? (saved ? '工作台悬浮助手已开启' : '工作台悬浮助手已关闭')
+      : (saved ? 'Floating Studio Assistant enabled' : 'Floating Studio Assistant hidden'))
+  } catch (e) {
+    toastError(e)
+  } finally {
+    floatingAssistantSaving.value = false
+  }
+}
 onMounted(loadContentLanguage)
 onMounted(loadBannedWords)
+onMounted(() => { void loadFloatingAssistantSetting(true) })
 
 // agent type 用下划线（script_rewriter），skill 目录按 Mastra 规范用连字符（script-rewriter）
 const skillDirOf = (type) => type.replace(/_/g, '-')
@@ -2212,6 +2535,10 @@ async function selectAgent(type) {
     editingSkill.value = null
     previewRefPath.value = ''
     previewRefContent.value = ''
+  }
+  if (type === 'external_agents') {
+    await loadExternalSkillsStatus()
+    return
   }
   if (type === 'library') {
     agentPane.value = 'skills'
@@ -2571,6 +2898,7 @@ watch(tab, (t) => {
   if (t === 'agents') {
     loadAgentPrompt(selectedAgent.value)
     loadAllSkills()
+    loadExternalSkillsStatus()
   }
 })
 
@@ -3902,6 +4230,30 @@ onBeforeUnmount(stopUsagePoll)
 .skill-ref-chip:hover, .skill-ref-chip.active { border-color: var(--accent); color: var(--accent-text); background: var(--accent-bg); }
 .skill-ref-preview { margin-top: 8px; max-height: 240px; overflow: auto; padding: 10px 12px; border-radius: 10px; background: var(--bg-0); border: 1px solid var(--border-subtle); font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 
+/* External Agent Skills Installer */
+.ext-agents-wrap { display: flex; flex-direction: column; gap: 14px; }
+.ext-section { padding: 16px 18px; border-radius: 20px; display: flex; flex-direction: column; gap: 12px; }
+.ext-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ext-section-title { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 650; color: var(--text-0); }
+.ext-cli-grid { display: flex; flex-direction: column; gap: 8px; }
+.ext-cli-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; background: var(--bg-2); border: 1px solid var(--border-subtle); }
+.ext-cli-label { font-size: 11.5px; color: var(--text-2); width: 116px; flex-shrink: 0; }
+.ext-cli-code { flex: 1; min-width: 0; font-size: 11.5px; color: var(--text-0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ext-agent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.ext-agent-tile { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 14px; border: 1px solid var(--border-subtle); background: var(--bg-1); cursor: pointer; transition: all 0.15s; }
+.ext-agent-tile:hover { border-color: var(--border); background: var(--bg-hover); }
+.ext-agent-tile.selected { border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 6%, var(--bg-1)); }
+.ext-agent-tile input[type="checkbox"] { margin-top: 3px; accent-color: var(--accent); cursor: pointer; }
+.ext-agent-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ext-agent-name-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ext-agent-name { font-size: 12.5px; font-weight: 600; color: var(--text-0); }
+.ext-agent-path { font-size: 10.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ext-agent-state { font-size: 11px; margin-top: 2px; }
+.ext-state-ok { color: var(--success, #16a34a); font-weight: 550; }
+.ext-state-warn { color: var(--accent-text); font-weight: 550; }
+.ext-skill-list { display: flex; flex-direction: column; gap: 10px; }
+.ext-skill-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px 12px; border-radius: 14px; background: var(--bg-1); border: 1px solid var(--border-subtle); }
+
 /* Shared Fields & Dialogs */
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field-label { font-size: 12.5px; font-weight: 600; color: var(--text-1); }
@@ -3975,6 +4327,24 @@ onBeforeUnmount(stopUsagePoll)
   border-radius: 99px;
   background: var(--accent);
   transition: width 0.2s ease;
+}
+
+.assistant-float-switch-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+}
+.assistant-float-switch-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
 }
 
 @media (max-width: 860px) {

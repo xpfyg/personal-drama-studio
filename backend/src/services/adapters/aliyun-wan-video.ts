@@ -20,15 +20,22 @@ import { joinProviderUrl } from './url'
 
 const SUPPORTED_MODELS = new Set(['wan3.0-video-prime', 'wan3.0-video', 'happywan-prime', 'happywan'])
 
+export function isHappyWanModel(model: string): boolean {
+  return /^happywan(?:-[\w.]+)?$/i.test(String(model || '').trim())
+}
+
 function isSupportedWan3Model(model: string): boolean {
   return SUPPORTED_MODELS.has(model) || /^(?:wan3\.0-video|happywan)(?:-[\w.]+)?$/i.test(model)
 }
 const DEFAULT_MODEL = 'wan3.0-video'
 const PROMPT_MAX_CHARS = 20_000
 const MAX_SEED = 2_147_483_647
-const REF_LIMITS = { images: 10, videos: 5, audios: 5, total: 20 } as const
-const VALID_RATIOS = new Set(['adaptive', '16:9', '4:3', '1:1', '3:4', '9:16'])
+const WAN3_REF_LIMITS = { images: 10, videos: 5, audios: 5, total: 20 } as const
+const HAPPYWAN_REF_LIMITS = { images: 50, videos: 10, audios: 10, total: 70 } as const
+const WAN3_VALID_RATIOS = new Set(['adaptive', '16:9', '4:3', '1:1', '3:4', '9:16'])
+const HAPPYWAN_VALID_RATIOS = new Set(['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'])
 const VALID_RESOLUTIONS = new Set(['480P', '720P', '1080P'])
+const VALID_HAPPYWAN_TASK_TYPES = new Set(['auto', 'reference', 'edit', 'extend'])
 
 type WanMediaType =
   | 'first_frame'
@@ -99,10 +106,14 @@ export class AliyunWanVideoAdapter implements VideoProviderAdapter {
     if (!isSupportedWan3Model(model)) {
       throw new Error(`Wan 3.0 仅支持 wan3.0-video / wan3.0-video-prime / happywan* 系列模型，当前: ${model}`)
     }
+    const happyWan = isHappyWanModel(model)
+    const rawMode = cleanUrl(record.referenceMode).toLowerCase()
+    const happyWanTaskType = happyWan && VALID_HAPPYWAN_TASK_TYPES.has(rawMode) ? rawMode : null
 
-    // 官方对超过 20000 字符的部分自动截断；同时将项目内部 @图片N / 音色参考音频N 标记转为官方的 图N / 音频N 引用。
+    // 官方对超过 20000 字符的部分自动截断；同时将项目内部 @图片N/@ImageN / 参考视频N/@VideoN / 音色参考音频N 标记转为官方的 图N / 视频N / 音频N 引用。
     const prompt = cleanUrl(record.prompt)
-      .replace(/@图片(\d+)/g, '图$1')
+      .replace(/@(?:图片|Image|图)(\d+)/gi, '图$1')
+      .replace(/(?:参考视频|@(?:Video|视频))(\d+)/gi, '视频$1')
       .replace(/音色参考音频(\d+)/g, '音频$1')
       .slice(0, PROMPT_MAX_CHARS)
 
@@ -118,7 +129,7 @@ export class AliyunWanVideoAdapter implements VideoProviderAdapter {
     const file = cleanUrl(record.referenceFileUrl)
     const link = cleanUrl(record.referenceLinkUrl)
 
-    this.validateMedia({ refImages, refVideos, refAudios, firstFrame, lastFrame, file, link })
+    this.validateMedia({ refImages, refVideos, refAudios, firstFrame, lastFrame, file, link }, happyWan, happyWanTaskType)
 
     const media: WanMedia[] = []
     if (firstFrame) media.push({ type: 'first_frame', url: firstFrame })
@@ -138,13 +149,31 @@ export class AliyunWanVideoAdapter implements VideoProviderAdapter {
     if (prompt) input.prompt = prompt
     if (media.length) input.media = media
 
+    const isEditMode = happyWanTaskType === 'edit'
+    const isExtendMode = happyWanTaskType === 'extend'
+    const ratio = (isEditMode || isExtendMode)
+      ? 'adaptive'
+      : this.normalizeRatio(record.aspectRatio, happyWan)
+    const duration = isEditMode
+      ? -1
+      : this.normalizeDuration(record.duration, happyWan)
+
     const parameters: Record<string, string | number | boolean> = {
       resolution: this.normalizeResolution(record.resolution),
-      ratio: this.normalizeRatio(record.aspectRatio),
-      duration: this.normalizeDuration(record.duration),
+      ratio,
+      duration,
       audio: booleanValue(record.generateAudio, true),
-      prompt_extend: booleanValue(record.promptExtend, true),
       watermark: booleanValue(record.watermark, false),
+    }
+
+    if (happyWan) {
+      if (isEditMode || isExtendMode) {
+        parameters.reference_task_type = happyWanTaskType!
+      } else if (happyWanTaskType === 'reference' && (refImages.length || refVideos.length || refAudios.length)) {
+        parameters.reference_task_type = 'reference'
+      }
+    } else {
+      parameters.prompt_extend = booleanValue(record.promptExtend, true)
     }
 
     if (record.seed !== null && record.seed !== undefined) {
@@ -219,38 +248,51 @@ export class AliyunWanVideoAdapter implements VideoProviderAdapter {
     return result?.output?.video_url || null
   }
 
-  private validateMedia(input: {
-    refImages: string[]
-    refVideos: string[]
-    refAudios: string[]
-    firstFrame: string
-    lastFrame: string
-    file: string
-    link: string
-  }) {
+  private validateMedia(
+    input: {
+      refImages: string[]
+      refVideos: string[]
+      refAudios: string[]
+      firstFrame: string
+      lastFrame: string
+      file: string
+      link: string
+    },
+    happyWan: boolean,
+    happyWanTaskType: string | null,
+  ) {
     const { refImages, refVideos, refAudios, firstFrame, lastFrame, file, link } = input
-    if (refImages.length > REF_LIMITS.images || refVideos.length > REF_LIMITS.videos || refAudios.length > REF_LIMITS.audios) {
-      throw new Error(`Wan 3.0 参考素材超限：图片≤${REF_LIMITS.images}、视频≤${REF_LIMITS.videos}、音频≤${REF_LIMITS.audios}`)
+    const limits = happyWan ? HAPPYWAN_REF_LIMITS : WAN3_REF_LIMITS
+    const label = happyWan ? 'HappyWan' : 'Wan 3.0'
+    if (refImages.length > limits.images || refVideos.length > limits.videos || refAudios.length > limits.audios) {
+      throw new Error(`${label} 参考素材超限：图片≤${limits.images}、视频≤${limits.videos}、音频≤${limits.audios}`)
     }
-    if (lastFrame && !firstFrame) throw new Error('Wan 3.0 尾帧必须与首帧同时传入')
-    if (file && link) throw new Error('Wan 3.0 file 与 link 不能同时传入')
+    if (lastFrame && !firstFrame) throw new Error(`${label} 尾帧必须与首帧同时传入`)
+    if (file && link) throw new Error(`${label} file 与 link 不能同时传入`)
 
     const hasFrameMode = Boolean(firstFrame || lastFrame)
     const hasReferenceMode = Boolean(refImages.length || refVideos.length || refAudios.length || file || link)
     if (hasFrameMode && hasReferenceMode) {
-      throw new Error('Wan 3.0 的 first_frame/last_frame 不能与 reference_image/reference_video/reference_audio/file/link 混用')
+      throw new Error(`${label} 的 first_frame/last_frame 不能与 reference_image/reference_video/reference_audio/file/link 混用`)
+    }
+    if (happyWanTaskType === 'edit' && refVideos.length === 0) {
+      throw new Error('HappyWan 视频编辑模式（edit）必须至少传入 1 段 reference_video')
+    }
+    if (happyWanTaskType === 'extend' && refVideos.length === 0) {
+      throw new Error('HappyWan 视频延长模式（extend）必须至少传入 1 段 reference_video')
     }
 
     const total = refImages.length + refVideos.length + refAudios.length + (firstFrame ? 1 : 0)
       + (lastFrame ? 1 : 0) + (file ? 1 : 0) + (link ? 1 : 0)
-    if (total > REF_LIMITS.total) throw new Error(`Wan 3.0 input.media 最多 ${REF_LIMITS.total} 项`)
+    if (total > limits.total) throw new Error(`${label} input.media 最多 ${limits.total} 项`)
   }
 
-  private normalizeDuration(duration?: number | null): number {
+  private normalizeDuration(duration?: number | null, happyWan = false): number {
     if (duration === null || duration === undefined) return 5
     const value = Number(duration)
-    if (!Number.isInteger(value) || (value !== -1 && (value < 2 || value > 30))) {
-      throw new Error('Wan 3.0 duration 必须为 -1 或 2~30 的整数')
+    const maxSec = happyWan ? 45 : 30
+    if (!Number.isInteger(value) || (value !== -1 && (value < 2 || value > maxSec))) {
+      throw new Error(`${happyWan ? 'HappyWan' : 'Wan 3.0'} duration 必须为 -1 或 2~${maxSec} 的整数`)
     }
     return value
   }
@@ -263,10 +305,11 @@ export class AliyunWanVideoAdapter implements VideoProviderAdapter {
     return value
   }
 
-  private normalizeRatio(ratio?: string | null): string {
+  private normalizeRatio(ratio?: string | null, happyWan = false): string {
     const value = cleanUrl(ratio) || 'adaptive'
-    if (!VALID_RATIOS.has(value)) {
-      throw new Error('Wan 3.0 ratio 仅支持 adaptive、16:9、4:3、1:1、3:4 或 9:16')
+    const valid = happyWan ? HAPPYWAN_VALID_RATIOS : WAN3_VALID_RATIOS
+    if (!valid.has(value)) {
+      throw new Error(`${happyWan ? 'HappyWan' : 'Wan 3.0'} ratio 仅支持 ${Array.from(valid).join('、')}`)
     }
     return value
   }

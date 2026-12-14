@@ -16,6 +16,18 @@ import {
   getDramaId,
   getEpisodeId,
 } from '../context.js'
+import { eq, and, isNull } from 'drizzle-orm'
+import { db, schema } from '../../db/index.js'
+import {
+  pdsManageAsset,
+  pdsManageBgmExtra,
+  pdsManageProject,
+  pdsManageSfx,
+  pdsManageStoryboard,
+  pdsManageStudio,
+  pdsManageVoices,
+  pdsQaStoryboards,
+} from '../../services/pds-studio-ops.js'
 import {
   auditAndRepairNextShotPrompt,
   pdsAdvancePipeline,
@@ -33,6 +45,9 @@ import {
   pdsInspectWorkspace,
   pdsManageBgm,
   pdsManageSkills,
+  pdsGetTimeline,
+  pdsEditTimeline,
+  pdsSwitchTake,
   pdsPatchClip,
   pdsQaAssets,
   pdsQaVideos,
@@ -420,21 +435,363 @@ const pdsInspectVisualTool = createTool({
 
 const pdsManageBgmTool = createTool({
   id: 'pds_manage_bgm',
-  description: '查看配乐库、同步 60 首短剧精选纯音乐，或调用真实 AI 配乐服务生成情绪 BGM。',
+  description: '完整管理工作台配乐库：查看(list)、调用真实 AI 配乐服务生成情绪 BGM(generate)、导入本地音频(import_local)、修改标题/情绪/标签/BPM(update)、删除曲目(delete)。',
   inputSchema: z.object({
-    action: z.enum(['list', 'sync_curated', 'generate']),
+    action: z.enum(['list', 'sync_curated', 'generate', 'import_local', 'update', 'delete']),
+    bgm_id: z.number().optional(),
+    file_path: z.string().optional(),
     mood: z.string().optional(),
     prompt: z.string().optional(),
     title: z.string().optional(),
+    tags: z.string().optional(),
+    bpm: z.number().optional(),
     duration_sec: z.number().optional(),
   }),
-  execute: async (input) => pdsManageBgm({
-    action: input.action,
-    mood: input.mood,
-    prompt: input.prompt,
-    title: input.title,
-    durationSec: input.duration_sec,
+  execute: async (input, context) => {
+    if (input.action === 'import_local' || input.action === 'update' || input.action === 'delete') {
+      return pdsManageBgmExtra({
+        action: input.action,
+        bgmId: input.bgm_id,
+        filePath: input.file_path,
+        title: input.title,
+        mood: input.mood,
+        tags: input.tags,
+        bpm: input.bpm,
+      }, getAssistantCallbacksFromRC(context?.requestContext))
+    }
+    return pdsManageBgm({
+      action: input.action,
+      mood: input.mood,
+      prompt: input.prompt,
+      title: input.title,
+      durationSec: input.duration_sec,
+    })
+  },
+})
+
+const pdsManageVoicesTool = createTool({
+  id: 'pds_manage_voices',
+  description: '完整管理跨剧角色音色库：列出音色库(list)、直接将内置/已有音色绑定到指定角色(bind)、解绑/删除角色音色(unbind)、导入本地音频(import_local)、改名或标签(update)、删除音色(delete)。',
+  inputSchema: z.object({
+    action: z.enum(['list', 'bind', 'unbind', 'import_local', 'update', 'delete']),
+    voice_id: z.number().optional(),
+    character_id: z.number().optional(),
+    file_path: z.string().optional(),
+    title: z.string().optional(),
+    gender: z.string().optional(),
+    language: z.string().optional(),
+    tags: z.string().optional(),
   }),
+  execute: async (input, context) => pdsManageVoices({
+    action: input.action,
+    voiceId: input.voice_id,
+    characterId: input.character_id,
+    filePath: input.file_path,
+    title: input.title,
+    gender: input.gender,
+    language: input.language,
+    tags: input.tags,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsManageSfxTool = createTool({
+  id: 'pds_manage_sfx',
+  description: '完整管理短剧音效库：按分类查看(list)、导入本地音效(import_local)、修改标题/分类/标签(update)、删除音效(delete)。',
+  inputSchema: z.object({
+    action: z.enum(['list', 'import_local', 'update', 'delete']),
+    sfx_id: z.number().optional(),
+    category: z.string().optional(),
+    file_path: z.string().optional(),
+    title: z.string().optional(),
+    tags: z.string().optional(),
+  }),
+  execute: async (input, context) => pdsManageSfx({
+    action: input.action,
+    sfxId: input.sfx_id,
+    category: input.category,
+    filePath: input.file_path,
+    title: input.title,
+    tags: input.tags,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsManageStoryboardTool = createTool({
+  id: 'pds_manage_storyboard',
+  description: '精细操作分镜：新增分镜(create，未传 storyboard_number 时自动追加到末尾 最大镜号+1)、修改结构化字段含镜号 storyboard_number/时长/台词/场景/子区域/绑定角色场景道具(update)、删除分镜并自动连续补号(delete)、整集一键连续重排镜号为 1..N(reorder)、手动衔接上一镜尾帧(sync_prev_tail)、同场次站位一键同步(sync_sequence_staging)、看多格故事板图重写视频词(rewrite_video_prompt)、删除3D灰模(delete_clay_render)。',
+  inputSchema: z.object({
+    action: z.enum([
+      'create',
+      'update',
+      'delete',
+      'reorder',
+      'sync_prev_tail',
+      'sync_sequence_staging',
+      'rewrite_video_prompt',
+      'delete_clay_render',
+    ]),
+    episode_id: z.number().nullish(),
+    storyboard_id: z.number().optional(),
+    ordered_storyboard_ids: z.array(z.number()).optional().describe('action=reorder 时按期望叙事顺序排列的分镜 ID 列表；不传则按现有镜号+ID顺序自动消除断号重排为 1..N'),
+    vision_model: z.string().optional(),
+    fields: z.record(z.string(), z.any()).optional().describe('要写入的分镜字段（如 storyboard_number / shot_number, title, description, video_prompt, location, atmosphere, duration, character_ids, scene_id, prop_ids 等）'),
+  }),
+  execute: async (input, context) => pdsManageStoryboard({
+    action: input.action,
+    episodeId: input.episode_id ?? getEpisodeId(context?.requestContext) ?? undefined,
+    storyboardId: input.storyboard_id,
+    orderedStoryboardIds: input.ordered_storyboard_ids,
+    visionModel: input.vision_model,
+    fields: input.fields,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsQaStoryboardsTool = createTool({
+  id: 'pds_qa_storyboards',
+  description: '运行多格故事板质检，生成故事板参考对比联排图与硬指标体检报告。',
+  inputSchema: z.object({
+    episode_id: z.number().nullish(),
+    shot_numbers: z.array(z.number()).optional(),
+  }),
+  execute: async (input, context) => pdsQaStoryboards({
+    episodeId: resolveEpId(input.episode_id, context),
+    shotNumbers: input.shot_numbers,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsManageAssetTool = createTool({
+  id: 'pds_manage_asset',
+  description: '全权管理剧集资产与角色多造型变体卡：对 character / scene / prop / styling 执行查询(list)、新建(create)、编辑(update)、删除(delete)、重写提示词(generate_prompt)、单张生图(generate_image)。',
+  inputSchema: z.object({
+    target_type: z.enum(['character', 'scene', 'prop', 'styling']),
+    action: z.enum(['list', 'create', 'update', 'delete', 'generate_prompt', 'generate_image']),
+    id: z.number().optional().describe('角色/场景/道具 ID'),
+    character_id: z.number().optional().describe('target_type=styling 时必填所属角色 ID'),
+    styling_id: z.number().optional().describe('target_type=styling 且 update/delete/generate_* 时必填造型卡 ID'),
+    drama_id: z.number().nullish(),
+    episode_id: z.number().nullish(),
+    fields: z.record(z.string(), z.any()).optional(),
+  }),
+  execute: async (input, context) => pdsManageAsset({
+    targetType: input.target_type,
+    action: input.action,
+    id: input.id,
+    characterId: input.character_id,
+    stylingId: input.styling_id,
+    dramaId: input.drama_id ?? getDramaId(context?.requestContext) ?? undefined,
+    episodeId: input.episode_id ?? getEpisodeId(context?.requestContext) ?? undefined,
+    fields: input.fields,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsManageProjectTool = createTool({
+  id: 'pds_manage_project',
+  description: '管理剧目与剧集生命周期及导出：修改/删除剧目(update_drama/delete_drama)、修改/删除剧集(update_episode/delete_episode)、版本快照列表/创建/一键回滚(list_snapshots/create_snapshot/restore_snapshot)、导出字幕(export_subtitles)与剪映草稿包(export_jianying_draft)。',
+  inputSchema: z.object({
+    action: z.enum([
+      'update_drama',
+      'delete_drama',
+      'update_episode',
+      'delete_episode',
+      'list_snapshots',
+      'create_snapshot',
+      'restore_snapshot',
+      'export_subtitles',
+      'export_jianying_draft',
+    ]),
+    drama_id: z.number().nullish(),
+    episode_id: z.number().nullish(),
+    snapshot_id: z.number().optional(),
+    note: z.string().optional(),
+    format: z.enum(['srt', 'ass']).optional(),
+    out_path: z.string().optional(),
+    fields: z.record(z.string(), z.any()).optional(),
+  }),
+  execute: async (input, context) => pdsManageProject({
+    action: input.action,
+    dramaId: input.drama_id ?? getDramaId(context?.requestContext) ?? undefined,
+    episodeId: input.episode_id ?? getEpisodeId(context?.requestContext) ?? undefined,
+    snapshotId: input.snapshot_id,
+    note: input.note,
+    format: input.format,
+    outPath: input.out_path,
+    fields: input.fields,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsManageStudioTool = createTool({
+  id: 'pds_manage_studio',
+  description: '工作台全局设置与运维全权限工具：管理画风预设(list/create/update/delete_style)、读写内容语言与违禁词(get_settings/set_content_language/set_banned_words)、读写重置 Agent System Prompt(list/get/update/reset_prompt)、新建编辑删除自定义 Skill(create/update/delete_skill)、管理 AI 渠道配置(list/create/update/delete/test_ai_config)、存储与孤立媒体清理及云中转(get_storage/scan_orphans/run_gc/get_relay/save_relay/test_relay)、后台任务查/恢复/删(list/recover/delete_task)。',
+  inputSchema: z.object({
+    action: z.enum([
+      'list_styles',
+      'create_style',
+      'update_style',
+      'delete_style',
+      'get_settings',
+      'set_content_language',
+      'set_banned_words',
+      'list_prompts',
+      'get_prompt',
+      'update_prompt',
+      'reset_prompt',
+      'create_skill',
+      'update_skill',
+      'delete_skill',
+      'list_ai_configs',
+      'create_ai_config',
+      'update_ai_config',
+      'delete_ai_config',
+      'test_ai_config',
+      'get_storage',
+      'scan_orphans',
+      'run_gc',
+      'get_relay',
+      'save_relay',
+      'test_relay',
+      'list_tasks',
+      'recover_task',
+      'delete_task',
+    ]),
+    id: z.union([z.number(), z.string()]).optional(),
+    agent_type: z.string().optional(),
+    lang: z.string().optional(),
+    fields: z.record(z.string(), z.any()).optional(),
+  }),
+  execute: async (input, context) => pdsManageStudio({
+    action: input.action,
+    id: input.id,
+    agentType: input.agent_type,
+    lang: input.lang,
+    fields: input.fields,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsGetTimelineTool = createTool({
+  id: 'pds_get_timeline',
+  description: '读取当前集内部剪辑台已保存的完整精剪时间线（含 video_clips、bgm_clips、sfx_clips、subtitles、ducking、字幕预设）、每镜探针信号（vocal_bursts / freeze_windows / internal_scene_cuts / orphan_tail_cut_sec / available_takes）以及完整可用配乐库与音效库。设 reanalyze=true 可强制重新跑三层探针分析。',
+  inputSchema: z.object({
+    episode_id: z.number().nullish(),
+    reanalyze: z.boolean().nullish().describe('可选：是否强制重新跑探针分析覆盖现有时间线（默认 false，直接读取当前已保存时间线）'),
+    subtitle_preset: z.enum(['comic_cinema', 'drama_karaoke', 'clean_minimal']).nullish(),
+  }),
+  execute: async (input, context) => pdsGetTimeline({
+    episodeId: resolveEpId(input.episode_id, context),
+    reanalyze: input.reanalyze ?? false,
+    subtitlePreset: input.subtitle_preset ?? undefined,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsClipEditItemSchema = z.object({
+  clip_id: z.string().optional(),
+  storyboard_id: z.number().optional(),
+  shot_number: z.number().optional(),
+  in_sec: z.number().optional(),
+  out_sec: z.number().optional(),
+  speed: z.number().optional(),
+  volume: z.number().optional(),
+  reverse: z.boolean().optional().describe('是否倒放本镜视频与原声'),
+  mirror: z.boolean().optional().describe('是否水平镜像翻转（救 AIGC 左右跳轴）'),
+  freeze_tail_sec: z.number().optional().describe('片尾定格延长秒数（0~5s）'),
+  keyframes: z.array(z.object({
+    offset: z.number().min(0).max(1),
+    scale: z.number().min(1).max(2.4),
+    x: z.number().min(-50).max(50).optional(),
+    y: z.number().min(-50).max(50).optional(),
+    opacity: z.number().min(0).max(1).optional(),
+  })).optional().describe('多点自由关键帧变换（offset 0~1, scale 1~2.4, x/y -50~50, opacity 0~1）'),
+  brightness: z.number().optional(),
+  contrast: z.number().optional(),
+  saturation: z.number().optional(),
+  temperature: z.number().optional(),
+  deflicker: z.boolean().optional(),
+  audio_lead_in_sec: z.number().optional().describe('J-Cut：原声提前进入上一镜画面的秒数（0~1.5s）'),
+  audio_tail_out_sec: z.number().optional().describe('L-Cut：原声延续覆盖下一镜画面的秒数（0~2.0s）'),
+  transition_in: z.enum([
+    'cut', 'fade_black', 'flash_white', 'blur_in', 'zoom_in',
+    'dissolve', 'wipe_left', 'wipe_right', 'slide_left', 'slide_right', 'circle_open',
+  ]).optional(),
+  transition_sec: z.number().optional(),
+  video_effect: z.enum(['none', 'shake', 'pulse_zoom', 'slow_push', 'vignette_dark']).optional(),
+  effect_intensity: z.number().optional(),
+  qa_note: z.string().optional(),
+})
+
+const pdsEditTimelineTool = createTool({
+  id: 'pds_edit_timeline',
+  description: '直接编辑并保存当前集内部剪辑台的完整精剪时间线（实时落库并刷新前端剪辑台面板）：支持全量替换/合并/清空 bgm_segments 与 sfx_segments、批量修改 clip_overrides 或按 clip_sequence 重排/拆镜/做 Cold Open、视频倒放、水平镜像救跳轴、片尾定格延长、多点自由关键帧运镜、单镜调色与去频闪、J-Cut/L-Cut 声画分离、11种语义/xfade双镜转场、画面微特效、全局微锐化与响度标准化。改完后调用 pds_render_final_cut(rebuild_timeline=false) 即可按最新时间线渲染出片。',
+  inputSchema: z.object({
+    episode_id: z.number().nullish(),
+    subtitle_preset: z.enum(['comic_cinema', 'drama_karaoke', 'clean_minimal']).nullish(),
+    burn_subtitles: z.boolean().nullish(),
+    enable_ducking: z.boolean().nullish(),
+    loudnorm: z.boolean().nullish(),
+    sharpen: z.number().nullish(),
+    ducking: z.object({
+      threshold: z.number().optional(),
+      ratio: z.number().optional(),
+      attack_ms: z.number().optional(),
+      release_ms: z.number().optional(),
+    }).nullish(),
+    clip_overrides: z.array(pdsClipEditItemSchema).nullish(),
+    clip_sequence: z.array(pdsClipEditItemSchema).nullish().describe('可选：按新顺序重组视频轨（支持倒叙 Cold Open、调换压轴顺序、拆镜插过渡镜）'),
+    bgm_segments: z.array(z.object({
+      bgm_id: z.number(),
+      start_sec: z.number(),
+      end_sec: z.number(),
+      source_offset_sec: z.number().optional(),
+      volume: z.number().optional(),
+      fade_in_sec: z.number().optional(),
+      fade_out_sec: z.number().optional(),
+    })).nullish().describe('传入数组则全量替换当前 BGM 轨（传 [] 表示清空配乐；可通过两段之间留空实现反转前 BGM 骤停抽空）'),
+    sfx_segments: z.array(z.object({
+      sfx_id: z.number(),
+      start_sec: z.number(),
+      end_sec: z.number().optional(),
+      source_offset_sec: z.number().optional(),
+      volume: z.number().optional(),
+      fade_in_sec: z.number().optional(),
+      fade_out_sec: z.number().optional(),
+    })).nullish().describe('传入数组则全量替换当前 SFX 音效轨（传 [] 表示清空音效）'),
+    subtitles: z.array(z.object({
+      id: z.string().optional(),
+      storyboard_id: z.number().optional(),
+      speaker: z.string().optional(),
+      track: z.enum(['dialogue', 'narration']).optional(),
+      text: z.string(),
+      start_sec: z.number(),
+      end_sec: z.number(),
+      detached: z.boolean().optional(),
+    })).nullish(),
+  }),
+  execute: async (input, context) => pdsEditTimeline({
+    episodeId: resolveEpId(input.episode_id, context),
+    subtitlePreset: input.subtitle_preset ?? undefined,
+    burnSubtitles: input.burn_subtitles ?? undefined,
+    enableDucking: input.enable_ducking ?? undefined,
+    loudnorm: input.loudnorm ?? undefined,
+    sharpen: input.sharpen ?? undefined,
+    ducking: input.ducking ?? undefined,
+    clipOverrides: input.clip_overrides ?? undefined,
+    clipSequence: input.clip_sequence ?? undefined,
+    bgmSegments: input.bgm_segments ?? undefined,
+    sfxSegments: input.sfx_segments ?? undefined,
+    subtitles: input.subtitles ?? undefined,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
+})
+
+const pdsSwitchTakeTool = createTool({
+  id: 'pds_switch_take',
+  description: '将指定分镜切换回更优的历史视频 Take（task_id 可从 pds_get_timeline 的 available_takes 获取），零成本替代废片。',
+  inputSchema: z.object({
+    episode_id: z.number().nullish(),
+    storyboard_id: z.number(),
+    task_id: z.number(),
+  }),
+  execute: async (input, context) => pdsSwitchTake({
+    episodeId: resolveEpId(input.episode_id, context),
+    storyboardId: input.storyboard_id,
+    taskId: input.task_id,
+  }, getAssistantCallbacksFromRC(context?.requestContext)),
 })
 
 const pdsPatchClipTool = createTool({
@@ -460,10 +817,10 @@ const pdsPatchClipTool = createTool({
 
 const pdsRenderFinalCutTool = createTool({
   id: 'pds_render_final_cut',
-  description: '渲染并输出本集最终精剪成片 MP4，并在对话中返回可直接预览的成片卡片。无需用户在页面手工确认分镜——当已有时间线片段数与当前已生成分镜不一致或有分镜重抽时，本工具会自动先同步重建全集精剪时间线再渲染全部镜头。',
+  description: '渲染并输出本集最终精剪成片 MP4，并在对话中返回可直接预览的成片卡片。若刚通过 pds_edit_timeline 修改了 BGM/SFX/片段，请传 rebuild_timeline=false 严格按已保存时间线渲染；若需丢弃手工改动重新自动分析则传 rebuild_timeline=true。',
   inputSchema: z.object({
     episode_id: z.number().nullish(),
-    rebuild_timeline: z.boolean().nullish().describe('可选：是否强制重新分析并重建整集时间线后再渲染（默认当时间线过期时已自动重建）'),
+    rebuild_timeline: z.boolean().nullish().describe('false=严格使用当前已保存时间线渲染（保留 BGM/SFX/剪辑修改）；true=强制重新分析覆盖时间线后再渲染'),
   }),
   execute: async (input, context) => pdsRenderFinalCut({
     episodeId: resolveEpId(input.episode_id, context),
@@ -656,9 +1013,19 @@ export const pdsDirectorTools = {
   pds_generate_storyboard_visual: pdsGenerateStoryboardVisualTool,
   pds_generate_videos: pdsGenerateVideosTool,
   pds_qa_assets: pdsQaAssetsTool,
+  pds_qa_storyboards: pdsQaStoryboardsTool,
   pds_qa_videos: pdsQaVideosTool,
   pds_inspect_visual: pdsInspectVisualTool,
   pds_manage_bgm: pdsManageBgmTool,
+  pds_manage_voices: pdsManageVoicesTool,
+  pds_manage_sfx: pdsManageSfxTool,
+  pds_manage_storyboard: pdsManageStoryboardTool,
+  pds_manage_asset: pdsManageAssetTool,
+  pds_manage_project: pdsManageProjectTool,
+  pds_manage_studio: pdsManageStudioTool,
+  pds_get_timeline: pdsGetTimelineTool,
+  pds_edit_timeline: pdsEditTimelineTool,
+  pds_switch_take: pdsSwitchTakeTool,
   pds_patch_clip: pdsPatchClipTool,
   pds_render_final_cut: pdsRenderFinalCutTool,
   pds_manage_skills: pdsManageSkillsTool,

@@ -97,6 +97,11 @@ export interface VideoGenerationRecord {
   id: number
   model?: string | null
   prompt?: string | null
+  /**
+   * 参考模式：
+   * - 通用：'auto' | 'reference'
+   * - HappyWan 扩展：'edit'（视频编辑） | 'extend'（视频延长）
+   */
   referenceMode?: string | null
   imageUrl?: string | null
   firstFrameUrl?: string | null

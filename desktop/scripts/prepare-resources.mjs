@@ -61,6 +61,30 @@ if (fs.existsSync(curatedMediaSrc)) {
   console.warn('提示: 未找到 backend/assets/curated，跳过内置媒体拷贝')
 }
 
+// 2c. 外部 Agent 技能包（.agents/skills）与独立 pds CLI bundle
+const agentSkillsSrc = path.join(REPO, '.agents', 'skills')
+if (fs.existsSync(agentSkillsSrc)) {
+  fs.cpSync(agentSkillsSrc, path.join(RES, 'agent-skills'), {
+    recursive: true,
+    filter: (src) => {
+      const base = path.basename(src)
+      return base !== '.DS_Store' && base !== '__pycache__' && !base.endsWith('.pyc')
+    },
+  })
+  console.log('resources/agent-skills ✓')
+} else {
+  console.warn('提示: 未找到 .agents/skills，跳过外部 Agent 技能包拷贝')
+}
+
+const pdsCliSrc = path.join(DESKTOP, 'build', 'pds.mjs')
+if (!fs.existsSync(pdsCliSrc)) {
+  console.error('缺少 pds CLI 产物：请先在 desktop/ 执行 npm run build:backend')
+  process.exit(1)
+}
+fs.mkdirSync(path.join(RES, 'pds-cli'), { recursive: true })
+fs.copyFileSync(pdsCliSrc, path.join(RES, 'pds-cli', 'pds.mjs'))
+console.log('resources/pds-cli/pds.mjs ✓')
+
 // 3. macOS 两种架构独立准备；ffprobe-static 的 arm64 目录实际可能含 x64 二进制，
 //    因此两种媒体工具统一使用 ffmpeg-static 对应版本的官方发布产物。
 const req = createRequire(import.meta.url)

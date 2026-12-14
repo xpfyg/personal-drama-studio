@@ -28,17 +28,20 @@ import props from './routes/props.js'
 import settings from './routes/settings.js'
 import storage from './routes/storage.js'
 import serverUpdate from './routes/serverUpdate.js'
+import replace from './routes/replace.js'
 import auth from './routes/auth.js'
 import { apiAuthMiddleware, staticAuthMiddleware } from './middleware/auth.js'
 import { requestLogger, errorHandler } from './middleware/logger.js'
 import { resumeInterruptedTasks } from './services/generation.js'
 import { resumeInterruptedVideoChains } from './services/video-chain.js'
+import { resumeInterruptedReplaceTasks } from './services/replace/runner.js'
 import { registerInternalAppFetch } from './services/pds-client.js'
 import { recoverStaleAssistantSessions } from './services/assistant-runner.js'
 import { ensureBundledBgmTracks } from './services/bgm-library.js'
 import { ensureBundledCharacterVoices } from './services/voice-library.js'
 import { ensureBundledSfxTracks } from './services/sfx-library.js'
 import { DATA_ROOT } from './utils/paths.js'
+import { writeRuntimeManifest } from './utils/runtime-manifest.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // 兼容 tsx src/index.ts（上两级）与 node dist/entry/server.mjs（上三级）两种运行深度
@@ -93,6 +96,7 @@ api.route('/props', props)
 api.route('/storage', storage)
 api.route('/settings', settings)
 api.route('/server-update', serverUpdate)
+api.route('/replace', replace)
 
 app.route('/api/v1', api)
 registerInternalAppFetch(app.fetch)
@@ -116,6 +120,7 @@ console.log(`🚀 Tuotu Drama Studio server on http://localhost:${port}`)
 
 await resumeInterruptedTasks()
 await resumeInterruptedVideoChains()
+await resumeInterruptedReplaceTasks()
 await recoverStaleAssistantSessions()
 await Promise.all([
   ensureBundledBgmTracks(),
@@ -125,4 +130,11 @@ await Promise.all([
   console.warn('⚠️ 内置离线音频装载失败（不影响服务启动）:', err?.message || err)
 })
 
-serve({ fetch: app.fetch, port })
+serve({ fetch: app.fetch, port }, (info) => {
+  writeRuntimeManifest({
+    port: info?.port || port,
+    dataDir: DATA_ROOT,
+    version: process.env.HUOBAO_VERSION || undefined,
+    mode: process.env.HUOBAO_DESKTOP === '1' ? 'desktop' : 'server',
+  })
+})

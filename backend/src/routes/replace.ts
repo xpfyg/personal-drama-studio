@@ -1,0 +1,1970 @@
+/**
+ * 替换工作室（Replace Studio）HTTP API 路由
+ *
+ * 挂载路径：/api/v1/replace
+ * 覆盖完整五步工作流：项目 CRUD → 流式上传原片(2GB) → 智能切镜/手动改切点 →
+ * 视觉识别角色/场景 → 目标形象管理 → 关键帧定妆 → 费用预估与 HappyWan 视频编辑 →
+ * 多版本采用/可选视觉质检 → 成片 MP4 + 分段 ZIP 导出
+ */
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm'
+import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
+import { db, schema } from '../db/index.js'
+import { createZipArchiveBuffer, type ZipEntryInput } from '../services/jianying-export.js'
+import { estimateReplaceSubmission, listAvailableHappyWanConfigs, parseConfigModels } from '../services/replace/estimate.js'
+import {
+  concatSegmentsAndMuxAudio,
+  cropCharacterThumb,
+  cropCharacterThumbFromVideoAtTime,
+  cutSegmentClip,
+  detectHardSceneBreakCuts,
+  detectSceneCuts,
+  extractSegmentKeyframe,
+  extractSourceAudio,
+  probeSourceVideo,
+} from '../services/replace/ffmpeg-ops.js'
+import { streamMultipartFileToDisk } from '../services/replace/multipart-stream.js'
+import { cancelProjectJob, setProjectJobIfActive, startProjectJobToken } from '../services/replace/job-control.js'
+import {
+  enqueueVideoEditTakes,
+  previewSegmentVideoEditPrompt,
+  startCharacterTargetGeneration,
+  startSceneTargetGeneration,
+  submitKeyframeTakes,
+} from '../services/replace/runner.js'
+import { deriveSubShotsFromCuts, planSegments, validateManualCutPoints } from '../services/replace/segment-planner.js'
+import {
+  DEFAULT_REPLACE_SETTINGS,
+  normalizeOrientation8,
+  parseReplaceSettings,
+  type ReplaceJobState,
+  type ReplaceSegmentBinding,
+  type ReplaceSegmentMode,
+  type ReplaceSubShot,
+} from '../services/replace/types.js'
+import { redetectSegmentWithCast, runProjectDetection, runVideoTakeVisionQa } from '../services/replace/vision.js'
+import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
+import { badRequest, created, notFound, now, success } from '../utils/response.js'
+import { generateImageThumb } from '../utils/storage.js'
+
+const app = new Hono()
+
+const SOURCE_VIDEO_MAX = 2 * 1024 * 1024 * 1024 // 2GB
+const SOURCE_VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm'])
+
+function toAbsPath(rel: string): string {
+  if (path.isAbsolute(rel)) return rel
+  return path.join(DATA_ROOT, rel.replace(/^\/+/, ''))
+}
+
+function toRelPath(abs: string): string {
+  return path.relative(DATA_ROOT, abs).replace(/\\/g, '/')
+}
+
+function parseJsonSafe<T>(raw?: string | null, fallback?: T): T {
+  if (!raw) return fallback as T
+  try {
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback as T
+  }
+}
+
+function formatEpisode(
+  ep: typeof schema.replaceEpisodes.$inferSelect,
+  stats?: { segmentCount?: number; adoptedCount?: number },
+) {
+  return {
+    id: ep.id,
+    project_id: ep.projectId,
+    episode_no: ep.episodeNo,
+    title: ep.title,
+    source_path: ep.sourcePath,
+    source_audio_path: ep.sourceAudioPath,
+    poster_path: ep.posterPath,
+    duration_sec: ep.durationSec,
+    fps: ep.fps,
+    width: ep.width,
+    height: ep.height,
+    aspect_ratio: ep.aspectRatio,
+    has_audio: Boolean(ep.hasAudio),
+    export_path: ep.exportPath,
+    export_zip_path: ep.exportZipPath,
+    segment_count: stats?.segmentCount ?? 0,
+    adopted_count: stats?.adoptedCount ?? 0,
+    created_at: ep.createdAt,
+    updated_at: ep.updatedAt,
+  }
+}
+
+function formatProject(
+  row: typeof schema.replaceProjects.$inferSelect,
+  activeEp?: typeof schema.replaceEpisodes.$inferSelect | null,
+  extra?: { episodeCount?: number },
+) {
+  return {
+    id: row.id,
+    title: row.title,
+    active_episode_id: activeEp?.id ?? null,
+    episode_count: extra?.episodeCount ?? 1,
+    source_path: activeEp ? activeEp.sourcePath : row.sourcePath,
+    source_audio_path: activeEp ? activeEp.sourceAudioPath : row.sourceAudioPath,
+    poster_path: activeEp?.posterPath ?? row.posterPath,
+    duration_sec: activeEp ? activeEp.durationSec : row.durationSec,
+    fps: activeEp ? activeEp.fps : row.fps,
+    width: activeEp ? activeEp.width : row.width,
+    height: activeEp ? activeEp.height : row.height,
+    aspect_ratio: activeEp ? activeEp.aspectRatio : row.aspectRatio,
+    has_audio: activeEp ? Boolean(activeEp.hasAudio) : Boolean(row.hasAudio),
+    settings: parseReplaceSettings(row.settingsJson),
+    job: parseJsonSafe<ReplaceJobState | null>(row.jobJson, null),
+    export_path: activeEp ? activeEp.exportPath : row.exportPath,
+    export_zip_path: activeEp ? activeEp.exportZipPath : row.exportZipPath,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
+  }
+}
+
+function formatSegment(row: typeof schema.replaceSegments.$inferSelect) {
+  const dur = Math.round((row.endSec - row.startSec) * 1000) / 1000
+  const parsedSubShots = parseJsonSafe<ReplaceSubShot[]>(row.subShotsJson, [])
+  const subShots = parsedSubShots.length ? parsedSubShots : [{ startSec: 0, endSec: dur }]
+  return {
+    id: row.id,
+    project_id: row.projectId,
+    episode_id: row.episodeId ?? null,
+    idx: row.idx,
+    start_sec: row.startSec,
+    end_sec: row.endSec,
+    duration_sec: dur,
+    clip_path: row.clipPath,
+    keyframe_path: row.keyframePath,
+    scene_id: row.sceneId,
+    scene_override_mode: row.sceneOverrideMode || 'inherit',
+    sub_shots: subShots,
+    bindings: parseJsonSafe<ReplaceSegmentBinding[]>(row.bindingsJson, []),
+    prompt_extra: row.promptExtra || '',
+    skip_keyframe: Boolean(row.skipKeyframe),
+    adopted_keyframe_take_id: row.adoptedKeyframeTakeId,
+    adopted_video_take_id: row.adoptedVideoTakeId,
+    selected: row.selected !== false,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
+  }
+}
+
+function formatCharacter(row: typeof schema.replaceCharacters.$inferSelect) {
+  return {
+    id: row.id,
+    project_id: row.projectId,
+    name: row.name,
+    thumb_path: row.thumbPath,
+    original_appearance: row.originalAppearance || '',
+    default_orientation: normalizeOrientation8(row.defaultOrientation),
+    appearances: parseJsonSafe<any[]>(row.appearancesJson, []),
+    replace_enabled: row.replaceEnabled !== false,
+    target_image_path: row.targetImagePath,
+    target_description: row.targetDescription || '',
+    target_origin: row.targetOrigin,
+    library_character_id: row.libraryCharacterId,
+    target_task_id: row.targetTaskId,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
+  }
+}
+
+function formatScene(row: typeof schema.replaceScenes.$inferSelect) {
+  return {
+    id: row.id,
+    project_id: row.projectId,
+    name: row.name,
+    thumb_path: row.thumbPath,
+    original_description: row.originalDescription || '',
+    replace_enabled: Boolean(row.replaceEnabled),
+    target_image_path: row.targetImagePath,
+    target_description: row.targetDescription || '',
+    target_origin: row.targetOrigin,
+    library_scene_id: row.librarySceneId,
+    target_task_id: row.targetTaskId,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
+  }
+}
+
+function formatTake(row: typeof schema.replaceTakes.$inferSelect) {
+  return {
+    id: row.id,
+    project_id: row.projectId,
+    episode_id: row.episodeId ?? null,
+    segment_id: row.segmentId,
+    kind: row.kind,
+    sys_task_id: row.sysTaskId,
+    status: row.status,
+    prompt: row.prompt || '',
+    raw_path: row.rawPath,
+    normalized_path: row.normalizedPath,
+    actual_duration_sec: row.actualDurationSec,
+    duration_fix: row.durationFix,
+    cost: parseJsonSafe<any>(row.costJson, null),
+    qa: parseJsonSafe<any>(row.qaJson, null),
+    error_msg: row.errorMsg,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
+  }
+}
+
+async function setProjectJob(projectId: number, job: ReplaceJobState | null) {
+  await db.update(schema.replaceProjects)
+    .set({ jobJson: job ? JSON.stringify(job) : null, updatedAt: now() })
+    .where(eq(schema.replaceProjects.id, projectId))
+}
+
+async function copyImageIntoProjectTargets(projectId: number, srcRelPath: string, prefix: string): Promise<string> {
+  const cleanRel = srcRelPath.trim().replace(/^\/+/, '')
+  const srcAbs = toAbsPath(cleanRel)
+  if (!fs.existsSync(srcAbs)) throw new Error('源图片文件不存在')
+  const ext = path.extname(srcAbs) || '.png'
+  const destDir = path.join(STORAGE_ROOT, 'replace', String(projectId), 'targets')
+  await fsp.mkdir(destDir, { recursive: true })
+  const destAbs = path.join(destDir, `${prefix}_${Date.now()}${ext}`)
+  await fsp.copyFile(srcAbs, destAbs)
+  const rel = toRelPath(destAbs)
+  await generateImageThumb(rel).catch(() => {})
+  return rel
+}
+
+async function resolveEpisodeForProject(
+  projectId: number,
+  rawEpisodeId?: unknown,
+): Promise<typeof schema.replaceEpisodes.$inferSelect> {
+  const explicitId = Number(rawEpisodeId)
+  if (Number.isInteger(explicitId) && explicitId > 0) {
+    const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, explicitId))
+    if (ep && ep.projectId === projectId) return ep
+    throw new Error('所选剧集不存在')
+  }
+  const eps = await db.select().from(schema.replaceEpisodes)
+    .where(eq(schema.replaceEpisodes.projectId, projectId))
+    .orderBy(schema.replaceEpisodes.episodeNo, schema.replaceEpisodes.id)
+  if (eps.length) return eps[0]
+
+  const ts = now()
+  return db.insert(schema.replaceEpisodes).values({
+    projectId,
+    episodeNo: 1,
+    title: '第 1 集',
+    createdAt: ts,
+    updatedAt: ts,
+  }).returning().get()
+}
+
+async function stripEpisodeAppearancesFromCharacters(projectId: number, episodeId: number, segmentIds: number[]) {
+  const segIdSet = new Set(segmentIds)
+  const chars = await db.select().from(schema.replaceCharacters)
+    .where(eq(schema.replaceCharacters.projectId, projectId))
+  const ts = now()
+  for (const ch of chars) {
+    const apps = parseJsonSafe<any[]>(ch.appearancesJson, [])
+    const filtered = apps.filter(a => {
+      if (Number(a?.episodeId) === episodeId) return false
+      if (segIdSet.size && segIdSet.has(Number(a?.segmentId))) return false
+      return true
+    })
+    if (filtered.length !== apps.length) {
+      await db.update(schema.replaceCharacters)
+        .set({ appearancesJson: JSON.stringify(filtered), updatedAt: ts })
+        .where(eq(schema.replaceCharacters.id, ch.id))
+    }
+  }
+}
+
+// ─── 工作台资产库与 HappyWan 配置只读列表 ───
+
+app.get('/library/assets', async (c) => {
+  const activeDramas = await db.select().from(schema.dramas).where(isNull(schema.dramas.deletedAt))
+  const dramaMap = new Map(activeDramas.map(d => [d.id, d.title]))
+
+  const chars = (await db.select().from(schema.characters).where(isNull(schema.characters.deletedAt)))
+    .filter(ch => dramaMap.has(ch.dramaId) && Boolean(ch.imageUrl))
+    .map(ch => ({
+      id: ch.id,
+      drama_id: ch.dramaId,
+      drama_title: dramaMap.get(ch.dramaId) || '',
+      name: ch.name,
+      appearance: ch.appearance || ch.description || '',
+      image_url: ch.imageUrl,
+    }))
+
+  const scenes = (await db.select().from(schema.scenes).where(isNull(schema.scenes.deletedAt)))
+    .filter(sc => dramaMap.has(sc.dramaId) && Boolean(sc.imageUrl))
+    .map(sc => ({
+      id: sc.id,
+      drama_id: sc.dramaId,
+      drama_title: dramaMap.get(sc.dramaId) || '',
+      name: sc.location || '未命名场景',
+      description: sc.prompt || '',
+      image_url: sc.imageUrl,
+    }))
+
+  const happywanConfigs = await listAvailableHappyWanConfigs()
+  const imageConfigs = (await db.select().from(schema.aiServiceConfigs)
+    .where(eq(schema.aiServiceConfigs.serviceType, 'image')))
+    .filter(r => Boolean(String(r.apiKey || '').trim()))
+    .map(r => {
+      const firstModel = parseConfigModels(r.model)[0] || ''
+      return {
+        id: r.id,
+        name: String(r.name || firstModel).trim(),
+        provider: r.provider,
+        model: firstModel,
+        is_active: Boolean(r.isActive),
+      }
+    })
+
+  return success(c, {
+    characters: chars,
+    scenes,
+    happywan_configs: happywanConfigs,
+    image_configs: imageConfigs,
+  })
+})
+
+// ─── 项目 CRUD ───
+
+app.get('/', async (c) => {
+  const projects = await db.select().from(schema.replaceProjects).orderBy(desc(schema.replaceProjects.updatedAt))
+  const allEpisodes = await db.select().from(schema.replaceEpisodes)
+    .orderBy(schema.replaceEpisodes.episodeNo, schema.replaceEpisodes.id)
+  const allSegs = await db.select().from(schema.replaceSegments)
+
+  const epsByProject = new Map<number, Array<typeof schema.replaceEpisodes.$inferSelect>>()
+  for (const ep of allEpisodes) {
+    const list = epsByProject.get(ep.projectId) || []
+    list.push(ep)
+    epsByProject.set(ep.projectId, list)
+  }
+
+  const segStats = new Map<number, { total: number; adopted: number }>()
+  for (const s of allSegs) {
+    const cur = segStats.get(s.projectId) || { total: 0, adopted: 0 }
+    cur.total += 1
+    if (s.adoptedVideoTakeId) cur.adopted += 1
+    segStats.set(s.projectId, cur)
+  }
+
+  return success(c, {
+    items: projects.map(p => {
+      const eps = epsByProject.get(p.id) || []
+      const coverEp = eps.find(e => Boolean(e.posterPath)) || eps[0] || null
+      return {
+        ...formatProject(p, coverEp, { episodeCount: eps.length || 1 }),
+        episode_count: eps.length || 1,
+        segment_count: segStats.get(p.id)?.total || 0,
+        adopted_count: segStats.get(p.id)?.adopted || 0,
+      }
+    }),
+  })
+})
+
+app.post('/', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const title = String(body.title || '').trim() || `替换项目 ${new Date().toLocaleDateString('zh-CN')}`
+  const settings = parseReplaceSettings(body.settings ? JSON.stringify(body.settings) : JSON.stringify(DEFAULT_REPLACE_SETTINGS))
+  const ts = now()
+  const inserted = db.insert(schema.replaceProjects).values({
+    title,
+    settingsJson: JSON.stringify(settings),
+    createdAt: ts,
+    updatedAt: ts,
+  }).returning().get()
+
+  const ep1 = db.insert(schema.replaceEpisodes).values({
+    projectId: inserted.id,
+    episodeNo: 1,
+    title: '第 1 集',
+    createdAt: ts,
+    updatedAt: ts,
+  }).returning().get()
+
+  return created(c, formatProject(inserted, ep1, { episodeCount: 1 }))
+})
+
+app.get('/:id', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id) || id <= 0) return badRequest(c, '无效的项目 ID')
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+
+  const rawEpId = c.req.query('episode_id')
+  let activeEp: typeof schema.replaceEpisodes.$inferSelect
+  try {
+    activeEp = await resolveEpisodeForProject(id, rawEpId)
+  } catch (err: any) {
+    return notFound(c, err?.message || '剧集不存在')
+  }
+
+  const allEpisodes = await db.select().from(schema.replaceEpisodes)
+    .where(eq(schema.replaceEpisodes.projectId, id))
+    .orderBy(schema.replaceEpisodes.episodeNo, schema.replaceEpisodes.id)
+
+  const allProjectSegs = await db.select().from(schema.replaceSegments)
+    .where(eq(schema.replaceSegments.projectId, id))
+    .orderBy(schema.replaceSegments.idx)
+
+  const epStats = new Map<number, { segmentCount: number; adoptedCount: number }>()
+  for (const s of allProjectSegs) {
+    const eid = s.episodeId ?? activeEp.id
+    const cur = epStats.get(eid) || { segmentCount: 0, adoptedCount: 0 }
+    cur.segmentCount += 1
+    if (s.adoptedVideoTakeId) cur.adoptedCount += 1
+    epStats.set(eid, cur)
+  }
+
+  const segments = allProjectSegs.filter(s => s.episodeId === activeEp.id)
+  const characters = await db.select().from(schema.replaceCharacters)
+    .where(eq(schema.replaceCharacters.projectId, id))
+    .orderBy(schema.replaceCharacters.id)
+  const scenes = await db.select().from(schema.replaceScenes)
+    .where(eq(schema.replaceScenes.projectId, id))
+    .orderBy(schema.replaceScenes.id)
+  const allTakes = await db.select().from(schema.replaceTakes)
+    .where(eq(schema.replaceTakes.projectId, id))
+    .orderBy(desc(schema.replaceTakes.id))
+  const segIdSet = new Set(segments.map(s => s.id))
+  const takes = allTakes.filter(t => t.episodeId === activeEp.id || segIdSet.has(t.segmentId))
+
+  return success(c, {
+    project: formatProject(project, activeEp, { episodeCount: allEpisodes.length }),
+    episodes: allEpisodes.map(ep => formatEpisode(ep, epStats.get(ep.id))),
+    active_episode: formatEpisode(activeEp, epStats.get(activeEp.id)),
+    segments: segments.map(formatSegment),
+    characters: characters.map(formatCharacter),
+    scenes: scenes.map(formatScene),
+    takes: takes.map(formatTake),
+  })
+})
+
+// ─── 剧集 CRUD（一个替换项目下辖多集，共享角色与场景定妆库）───
+
+app.post('/:id/episodes', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  const existing = await db.select().from(schema.replaceEpisodes)
+    .where(eq(schema.replaceEpisodes.projectId, id))
+    .orderBy(schema.replaceEpisodes.episodeNo, schema.replaceEpisodes.id)
+  const nextNo = existing.length ? Math.max(...existing.map(e => e.episodeNo || 0)) + 1 : 1
+  const title = String(body.title || '').trim().slice(0, 60) || `第 ${nextNo} 集`
+  const ts = now()
+
+  const inserted = db.insert(schema.replaceEpisodes).values({
+    projectId: id,
+    episodeNo: nextNo,
+    title,
+    createdAt: ts,
+    updatedAt: ts,
+  }).returning().get()
+
+  await db.update(schema.replaceProjects).set({ updatedAt: ts }).where(eq(schema.replaceProjects.id, id))
+  return created(c, formatEpisode(inserted))
+})
+
+app.patch('/:id/episodes/:eid', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+  if (!ep || ep.projectId !== id) return notFound(c, '剧集不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const updates: Record<string, any> = { updatedAt: now() }
+  if (typeof body.title === 'string' && body.title.trim()) {
+    updates.title = body.title.trim().slice(0, 60)
+  }
+  await db.update(schema.replaceEpisodes).set(updates).where(eq(schema.replaceEpisodes.id, eid))
+  const [updated] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+  return success(c, formatEpisode(updated))
+})
+
+app.delete('/:id/episodes/:eid', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const allEps = await db.select().from(schema.replaceEpisodes)
+    .where(eq(schema.replaceEpisodes.projectId, id))
+  const target = allEps.find(e => e.id === eid)
+  if (!target) return notFound(c, '剧集不存在')
+  if (allEps.length <= 1) {
+    return badRequest(c, '替换项目至少需保留 1 集')
+  }
+
+  const epSegs = await db.select({ id: schema.replaceSegments.id }).from(schema.replaceSegments)
+    .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, eid)))
+  const epSegIds = epSegs.map(s => s.id)
+  if (epSegIds.length) {
+    await db.delete(schema.replaceTakes).where(inArray(schema.replaceTakes.segmentId, epSegIds))
+  }
+  await db.delete(schema.replaceTakes)
+    .where(and(eq(schema.replaceTakes.projectId, id), eq(schema.replaceTakes.episodeId, eid)))
+  await db.delete(schema.replaceSegments)
+    .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, eid)))
+  await db.delete(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+
+  await stripEpisodeAppearancesFromCharacters(id, eid, epSegIds)
+  const epDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${eid}`)
+  await fsp.rm(epDir, { recursive: true, force: true }).catch(() => {})
+
+  return success(c, { deleted: true })
+})
+
+app.patch('/:id', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  const updates: Record<string, any> = { updatedAt: now() }
+  if (typeof body.title === 'string' && body.title.trim()) {
+    updates.title = body.title.trim().slice(0, 120)
+  }
+  if (body.settings && typeof body.settings === 'object') {
+    const merged = { ...parseReplaceSettings(project.settingsJson), ...body.settings }
+    updates.settingsJson = JSON.stringify(parseReplaceSettings(JSON.stringify(merged)))
+  }
+
+  await db.update(schema.replaceProjects).set(updates).where(eq(schema.replaceProjects.id, id))
+  const [updated] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  return success(c, formatProject(updated))
+})
+
+app.delete('/:id', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+
+  await db.delete(schema.replaceTakes).where(eq(schema.replaceTakes.projectId, id))
+  await db.delete(schema.replaceSegments).where(eq(schema.replaceSegments.projectId, id))
+  await db.delete(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.projectId, id))
+  await db.delete(schema.replaceCharacters).where(eq(schema.replaceCharacters.projectId, id))
+  await db.delete(schema.replaceScenes).where(eq(schema.replaceScenes.projectId, id))
+  await db.delete(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+
+  const projectDir = path.join(STORAGE_ROOT, 'replace', String(id))
+  await fsp.rm(projectDir, { recursive: true, force: true }).catch(() => {})
+
+  return success(c, { deleted: true })
+})
+
+// ─── 阶段 ①：流式上传原片（上限 2GB）───
+
+app.post(
+  '/:id/source',
+  bodyLimit({
+    maxSize: SOURCE_VIDEO_MAX + 1024 * 1024,
+    onError: c => badRequest(c, '原片大小不能超过 2GB'),
+  }),
+  async (c) => {
+    const id = Number(c.req.param('id'))
+    const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+    if (!project) return notFound(c, '替换项目不存在')
+
+    let ep: typeof schema.replaceEpisodes.$inferSelect
+    try {
+      ep = await resolveEpisodeForProject(id, c.req.query('episode_id'))
+    } catch (err: any) {
+      return notFound(c, err?.message || '剧集不存在')
+    }
+
+    const sourceDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${ep.id}`, 'source')
+    let uploaded
+    try {
+      uploaded = await streamMultipartFileToDisk(c.req.raw, {
+        destDir: sourceDir,
+        allowedExt: SOURCE_VIDEO_EXT,
+        maxBytes: SOURCE_VIDEO_MAX,
+        targetBaseName: `source_${Date.now()}`,
+      })
+    } catch (err: any) {
+      return badRequest(c, err?.message || '原片上传失败')
+    }
+
+    let probe
+    try {
+      probe = await probeSourceVideo(uploaded.destPath)
+    } catch (err: any) {
+      await fsp.rm(uploaded.destPath, { force: true }).catch(() => {})
+      return badRequest(c, err?.message || '无法解析上传的视频文件')
+    }
+
+    if (probe.durationSec < 2.0) {
+      await fsp.rm(uploaded.destPath, { force: true }).catch(() => {})
+      return badRequest(c, `原片总时长仅 ${probe.durationSec.toFixed(2)} 秒，低于 HappyWan 最低 2 秒要求`)
+    }
+
+    // 提取封面帧
+    const posterAbs = path.join(sourceDir, `poster_${Date.now()}.jpg`)
+    let posterRel: string | null = null
+    try {
+      await extractSegmentKeyframe(uploaded.destPath, posterAbs, Math.min(0.5, probe.durationSec * 0.1))
+      posterRel = toRelPath(posterAbs)
+    } catch {
+      posterRel = null
+    }
+
+    // 仅清空当前集的旧分段与旧 takes，完整保留全剧共享的角色与场景定妆库
+    const oldSegs = await db.select({ id: schema.replaceSegments.id }).from(schema.replaceSegments)
+      .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, ep.id)))
+    const oldSegIds = oldSegs.map(s => s.id)
+    if (oldSegIds.length) {
+      await db.delete(schema.replaceTakes).where(inArray(schema.replaceTakes.segmentId, oldSegIds))
+    }
+    await db.delete(schema.replaceTakes)
+      .where(and(eq(schema.replaceTakes.projectId, id), eq(schema.replaceTakes.episodeId, ep.id)))
+    await db.delete(schema.replaceSegments)
+      .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, ep.id)))
+    await stripEpisodeAppearancesFromCharacters(id, ep.id, oldSegIds)
+
+    const sourceRel = toRelPath(uploaded.destPath)
+    const ts = now()
+    await db.update(schema.replaceEpisodes).set({
+      sourcePath: sourceRel,
+      sourceAudioPath: null,
+      posterPath: posterRel,
+      durationSec: probe.durationSec,
+      fps: probe.workingFps,
+      width: probe.width,
+      height: probe.height,
+      aspectRatio: probe.aspectRatio,
+      hasAudio: probe.hasAudio,
+      exportPath: null,
+      exportZipPath: null,
+      updatedAt: ts,
+    }).where(eq(schema.replaceEpisodes.id, ep.id))
+
+    const projUpdates: Record<string, any> = { jobJson: null, updatedAt: ts }
+    if (!project.posterPath && posterRel) projUpdates.posterPath = posterRel
+    if (!project.sourcePath) {
+      projUpdates.sourcePath = sourceRel
+      projUpdates.durationSec = probe.durationSec
+      projUpdates.fps = probe.workingFps
+      projUpdates.width = probe.width
+      projUpdates.height = probe.height
+      projUpdates.aspectRatio = probe.aspectRatio
+      projUpdates.hasAudio = probe.hasAudio
+    }
+    await db.update(schema.replaceProjects).set(projUpdates).where(eq(schema.replaceProjects.id, id))
+
+    const [updatedProj] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+    const [updatedEp] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, ep.id))
+    return success(c, formatProject(updatedProj, updatedEp))
+  },
+)
+
+// ─── 阶段 ①：智能切镜分析与切段（异步作业）───
+
+async function executeAnalyzeProject(
+  projectId: number,
+  episodeId: number,
+  opts: { maxSegmentSec?: number; threshold?: number; segmentMode?: ReplaceSegmentMode },
+) {
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, projectId))
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, episodeId))
+  if (!project || !ep || !ep.sourcePath) throw new Error('请先上传本集原片视频')
+  const sourceAbs = toAbsPath(ep.sourcePath)
+  if (!fs.existsSync(sourceAbs)) throw new Error('原片文件不存在')
+
+  const settings = parseReplaceSettings(project.settingsJson)
+  const maxSec = opts.maxSegmentSec ?? settings.maxSegmentSec
+  const threshold = opts.threshold ?? settings.sceneThreshold ?? 0.22
+  const segmentMode: ReplaceSegmentMode = opts.segmentMode ?? settings.segmentMode ?? 'per_shot'
+  const ctl = startProjectJobToken(projectId)
+
+  await setProjectJobIfActive(projectId, ctl.token, {
+    type: 'analyze',
+    status: 'running',
+    progress: 10,
+    episodeId: ep.id,
+    message: `正在检测 ${ep.title} 原片镜头切换点…`,
+    updatedAt: now(),
+  })
+
+  try {
+    const probe = await probeSourceVideo(sourceAbs)
+    if (ctl.isCancelled()) return
+    const cuts = await detectSceneCuts(sourceAbs, threshold)
+    if (ctl.isCancelled()) return
+
+    let hardBreakCuts: number[] = []
+    if (segmentMode === 'merged' && cuts.length > 0) {
+      await setProjectJobIfActive(projectId, ctl.token, {
+        type: 'analyze',
+        status: 'running',
+        progress: 22,
+        episodeId: ep.id,
+        message: `检测到 ${cuts.length} 处切镜，正在分析同场景镜头合并边界（目标 ≤${maxSec}s）…`,
+        updatedAt: now(),
+      })
+      hardBreakCuts = await detectHardSceneBreakCuts(sourceAbs, cuts, probe.durationSec)
+      if (ctl.isCancelled()) return
+    }
+
+    const planned = planSegments(cuts, probe.durationSec, maxSec, {
+      mode: segmentMode,
+      hardBreakCutsSec: hardBreakCuts,
+    })
+
+    await setProjectJobIfActive(projectId, ctl.token, {
+      type: 'analyze',
+      status: 'running',
+      progress: 30,
+      episodeId: ep.id,
+      message: segmentMode === 'merged'
+        ? `检测到 ${cuts.length} 处切镜（${hardBreakCuts.length} 处大场景切换），已智能合并为 ${planned.length} 个长段，正在切段…`
+        : `检测到 ${cuts.length} 处切镜，已规划 ${planned.length} 个逐镜处理段，正在抽取音轨与切段…`,
+      updatedAt: now(),
+    })
+
+    const epRoot = path.join(STORAGE_ROOT, 'replace', String(projectId), `ep_${ep.id}`)
+    const clipsDir = path.join(epRoot, 'clips')
+    const keyframesDir = path.join(epRoot, 'keyframes')
+    await fsp.rm(clipsDir, { recursive: true, force: true }).catch(() => {})
+    await fsp.rm(keyframesDir, { recursive: true, force: true }).catch(() => {})
+    await fsp.mkdir(clipsDir, { recursive: true })
+    await fsp.mkdir(keyframesDir, { recursive: true })
+
+    // 抽取本集完整原音轨
+    let audioRel: string | null = null
+    if (probe.hasAudio) {
+      const audioDir = path.join(epRoot, 'source')
+      await fsp.mkdir(audioDir, { recursive: true })
+      const audioAbs = path.join(audioDir, 'source_audio.m4a')
+      const ok = await extractSourceAudio(sourceAbs, audioAbs)
+      if (ok) audioRel = toRelPath(audioAbs)
+    }
+
+    // 仅清空本集旧分段与旧 takes，完整保留全剧共享角色与场景定妆库
+    const oldSegs = await db.select({ id: schema.replaceSegments.id }).from(schema.replaceSegments)
+      .where(and(eq(schema.replaceSegments.projectId, projectId), eq(schema.replaceSegments.episodeId, ep.id)))
+    const oldSegIds = oldSegs.map(s => s.id)
+    if (oldSegIds.length) {
+      await db.delete(schema.replaceTakes).where(inArray(schema.replaceTakes.segmentId, oldSegIds))
+    }
+    await db.delete(schema.replaceTakes)
+      .where(and(eq(schema.replaceTakes.projectId, projectId), eq(schema.replaceTakes.episodeId, ep.id)))
+    await db.delete(schema.replaceSegments)
+      .where(and(eq(schema.replaceSegments.projectId, projectId), eq(schema.replaceSegments.episodeId, ep.id)))
+    await stripEpisodeAppearancesFromCharacters(projectId, ep.id, oldSegIds)
+
+    const ts = now()
+    for (let i = 0; i < planned.length; i++) {
+      if (ctl.isCancelled()) return
+      const seg = planned[i]
+      const idx = i + 1
+      const pad = String(idx).padStart(3, '0')
+      const clipAbs = path.join(clipsDir, `seg_${pad}.mp4`)
+      const kfAbs = path.join(keyframesDir, `seg_${pad}.jpg`)
+
+      await cutSegmentClip(sourceAbs, clipAbs, {
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.workingFps,
+      })
+      if (ctl.isCancelled()) return
+      await extractSegmentKeyframe(clipAbs, kfAbs, Math.min(0.12, (seg.endSec - seg.startSec) * 0.05))
+
+      db.insert(schema.replaceSegments).values({
+        projectId,
+        episodeId: ep.id,
+        idx,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        clipPath: toRelPath(clipAbs),
+        keyframePath: toRelPath(kfAbs),
+        subShotsJson: JSON.stringify(seg.subShots),
+        bindingsJson: '[]',
+        selected: true,
+        createdAt: ts,
+        updatedAt: ts,
+      }).run()
+
+      const progress = Math.min(95, 30 + Math.round(((i + 1) / planned.length) * 65))
+      await setProjectJobIfActive(projectId, ctl.token, {
+        type: 'analyze',
+        status: 'running',
+        progress,
+        episodeId: ep.id,
+        message: `正在切出 ${ep.title} 第 ${idx}/${planned.length} 段与关键帧…`,
+        updatedAt: now(),
+      })
+    }
+
+    if (ctl.isCancelled()) return
+
+    await db.update(schema.replaceEpisodes).set({
+      sourceAudioPath: audioRel,
+      durationSec: probe.durationSec,
+      fps: probe.workingFps,
+      width: probe.width,
+      height: probe.height,
+      aspectRatio: probe.aspectRatio,
+      hasAudio: probe.hasAudio,
+      updatedAt: now(),
+    }).where(eq(schema.replaceEpisodes.id, ep.id))
+
+    await setProjectJobIfActive(projectId, ctl.token, {
+      type: 'analyze',
+      status: 'completed',
+      progress: 100,
+      episodeId: ep.id,
+      message: `${ep.title} 切镜完成：共 ${planned.length} 个处理段（${probe.durationSec.toFixed(1)}s · ${probe.workingFps}fps）`,
+      updatedAt: now(),
+    })
+  } catch (err: any) {
+    await setProjectJobIfActive(projectId, ctl.token, {
+      type: 'analyze',
+      status: 'failed',
+      progress: 0,
+      episodeId: ep.id,
+      message: '智能切镜分析失败',
+      error: err?.message || String(err),
+      updatedAt: now(),
+    })
+    throw err
+  }
+}
+
+app.post('/:id/analyze', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  let ep: typeof schema.replaceEpisodes.$inferSelect
+  try {
+    ep = await resolveEpisodeForProject(id, body.episode_id)
+  } catch (err: any) {
+    return notFound(c, err?.message || '剧集不存在')
+  }
+  if (!ep.sourcePath) return badRequest(c, '请先上传本集原片视频')
+
+  const maxSegmentSec = Number.isFinite(Number(body.max_segment_sec))
+    ? Math.min(45, Math.max(4, Math.round(Number(body.max_segment_sec))))
+    : undefined
+  const threshold = Number.isFinite(Number(body.threshold))
+    ? Math.round(Math.min(0.6, Math.max(0.1, Number(body.threshold))) * 100) / 100
+    : undefined
+  const segmentMode: ReplaceSegmentMode | undefined =
+    body.segment_mode === 'merged' || body.segment_mode === 'per_shot' ? body.segment_mode : undefined
+
+  if (maxSegmentSec || threshold !== undefined || segmentMode) {
+    const merged = {
+      ...parseReplaceSettings(project.settingsJson),
+      ...(maxSegmentSec ? { maxSegmentSec } : {}),
+      ...(threshold !== undefined ? { sceneThreshold: threshold } : {}),
+      ...(segmentMode ? { segmentMode } : {}),
+    }
+    await db.update(schema.replaceProjects)
+      .set({ settingsJson: JSON.stringify(merged), updatedAt: now() })
+      .where(eq(schema.replaceProjects.id, id))
+  }
+
+  // 支持 sync=true 供自动化测试同步等待
+  if (body.sync === true) {
+    await executeAnalyzeProject(id, ep.id, { maxSegmentSec, threshold, segmentMode })
+    const segments = await db.select().from(schema.replaceSegments)
+      .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, ep.id)))
+      .orderBy(schema.replaceSegments.idx)
+    return success(c, { segments: segments.map(formatSegment) })
+  }
+
+  void executeAnalyzeProject(id, ep.id, { maxSegmentSec, threshold, segmentMode }).catch(() => {})
+  return success(c, { started: true, episode_id: ep.id })
+})
+
+// ─── 阶段 ①：手动调整切点并重切 ───
+
+app.put('/:id/segments', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const body = await c.req.json().catch(() => ({}))
+  let ep: typeof schema.replaceEpisodes.$inferSelect
+  try {
+    ep = await resolveEpisodeForProject(id, body.episode_id)
+  } catch (err: any) {
+    return notFound(c, err?.message || '剧集不存在')
+  }
+  if (!ep.sourcePath || !ep.durationSec) {
+    return badRequest(c, '请先上传并分析本集原片视频')
+  }
+  if (!Array.isArray(body.cut_points)) {
+    return badRequest(c, 'cut_points 必须为时间点（秒）数组')
+  }
+
+  let planned
+  try {
+    planned = validateManualCutPoints(body.cut_points, ep.durationSec)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '切点校验失败')
+  }
+
+  const sourceAbs = toAbsPath(ep.sourcePath)
+  const existingSegs = await db.select().from(schema.replaceSegments)
+    .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, ep.id)))
+    .orderBy(schema.replaceSegments.idx)
+
+  const matchedExistingIds = new Set<number>()
+  const planWithReuse = planned.map(seg => {
+    const match = existingSegs.find(e =>
+      !matchedExistingIds.has(e.id)
+      && Math.abs(e.startSec - seg.startSec) < 0.02
+      && Math.abs(e.endSec - seg.endSec) < 0.02
+      && Boolean(e.clipPath && fs.existsSync(toAbsPath(e.clipPath))),
+    )
+    if (match) matchedExistingIds.add(match.id)
+    return { seg, match }
+  })
+
+  // 删除失效旧分段及其 takes
+  const obsoleteSegIds = existingSegs.filter(e => !matchedExistingIds.has(e.id)).map(e => e.id)
+  if (obsoleteSegIds.length) {
+    await db.delete(schema.replaceTakes).where(inArray(schema.replaceTakes.segmentId, obsoleteSegIds))
+    await db.delete(schema.replaceSegments).where(inArray(schema.replaceSegments.id, obsoleteSegIds))
+  }
+
+  const clipsDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${ep.id}`, 'clips')
+  const keyframesDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${ep.id}`, 'keyframes')
+  await fsp.mkdir(clipsDir, { recursive: true })
+  await fsp.mkdir(keyframesDir, { recursive: true })
+
+  const ts = now()
+  const stamp = Date.now()
+  for (let i = 0; i < planWithReuse.length; i++) {
+    const idx = i + 1
+    const { seg, match } = planWithReuse[i]
+    if (match) {
+      await db.update(schema.replaceSegments)
+        .set({ idx, startSec: seg.startSec, endSec: seg.endSec, updatedAt: ts })
+        .where(eq(schema.replaceSegments.id, match.id))
+      continue
+    }
+
+    const pad = String(idx).padStart(3, '0')
+    const clipAbs = path.join(clipsDir, `seg_${pad}_${stamp}.mp4`)
+    const kfAbs = path.join(keyframesDir, `seg_${pad}_${stamp}.jpg`)
+    await cutSegmentClip(sourceAbs, clipAbs, {
+      startSec: seg.startSec,
+      endSec: seg.endSec,
+      width: ep.width || project.width || 1280,
+      height: ep.height || project.height || 720,
+      fps: Math.min(60, Math.max(24, Math.round(ep.fps || project.fps || 24))),
+    })
+    await extractSegmentKeyframe(clipAbs, kfAbs, Math.min(0.12, (seg.endSec - seg.startSec) * 0.05))
+
+    db.insert(schema.replaceSegments).values({
+      projectId: id,
+      episodeId: ep.id,
+      idx,
+      startSec: seg.startSec,
+      endSec: seg.endSec,
+      clipPath: toRelPath(clipAbs),
+      keyframePath: toRelPath(kfAbs),
+      subShotsJson: JSON.stringify(seg.subShots),
+      bindingsJson: '[]',
+      selected: true,
+      createdAt: ts,
+      updatedAt: ts,
+    }).run()
+  }
+
+  const updatedSegs = await db.select().from(schema.replaceSegments)
+    .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, ep.id)))
+    .orderBy(schema.replaceSegments.idx)
+
+  return success(c, { segments: updatedSegs.map(formatSegment) })
+})
+
+// ─── 阶段 ①：对单个长段一键拆分（按内部子镜头拆成短镜头 / 按指定暂停时刻切开）───
+
+app.post('/:id/segments/:sid/split', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const [seg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  if (!seg || seg.projectId !== id) return notFound(c, '分段不存在')
+  const ep = await resolveEpisodeForProject(id, seg.episodeId)
+  if (!ep.sourcePath) return badRequest(c, '原片信息不完整')
+
+  const body = await c.req.json().catch(() => ({}))
+  const mode = String(body.mode || 'sub_shots')
+  const segDur = Math.round((seg.endSec - seg.startSec) * 1000) / 1000
+  if (segDur < 4.0) {
+    return badRequest(c, `该段时长仅 ${segDur.toFixed(1)}s，无法拆分为两段 ≥2s 的镜头`)
+  }
+
+  let childSpecs: Array<{ startSec: number; endSec: number; subShots: ReplaceSubShot[] }> = []
+  const existingSubShots = parseJsonSafe<ReplaceSubShot[]>(seg.subShotsJson, [])
+
+  if (mode === 'at_time') {
+    const relTime = Math.round(Number(body.time_sec) * 1000) / 1000
+    if (!Number.isFinite(relTime) || relTime < 2.0 || segDur - relTime < 2.0) {
+      return badRequest(c, `切分时刻必须在 [2.0s, ${(segDur - 2.0).toFixed(1)}s] 之间，以确保拆分后的每段均 ≥2 秒`)
+    }
+    const absCut = Math.round((seg.startSec + relTime) * 1000) / 1000
+    const allAbsInteriorCuts = existingSubShots.slice(0, -1).map(s => seg.startSec + s.endSec)
+    childSpecs = [
+      {
+        startSec: seg.startSec,
+        endSec: absCut,
+        subShots: deriveSubShotsFromCuts(seg.startSec, absCut, allAbsInteriorCuts),
+      },
+      {
+        startSec: absCut,
+        endSec: seg.endSec,
+        subShots: deriveSubShotsFromCuts(absCut, seg.endSec, allAbsInteriorCuts),
+      },
+    ]
+  } else {
+    // mode === 'sub_shots'：按段内真实子镜头边界拆分为短镜头
+    let interiorRelCuts = existingSubShots.slice(0, -1).map(s => s.endSec)
+    if (!interiorRelCuts.length && seg.clipPath && fs.existsSync(toAbsPath(seg.clipPath))) {
+      const settings = parseReplaceSettings(project.settingsJson)
+      interiorRelCuts = await detectSceneCuts(toAbsPath(seg.clipPath), settings.sceneThreshold ?? 0.22)
+    }
+    if (!interiorRelCuts.length) {
+      // 无内部切镜点时按中点一分为二
+      interiorRelCuts = [Math.round((segDur / 2) * 1000) / 1000]
+    }
+    const plannedLocal = planSegments(interiorRelCuts, segDur, segDur, { mode: 'per_shot' })
+    if (plannedLocal.length < 2) {
+      // 若子镜头因 <2s 都被并回 1 段，则按中点均分为 2 段
+      const midRel = Math.round((segDur / 2) * 1000) / 1000
+      const absMid = Math.round((seg.startSec + midRel) * 1000) / 1000
+      childSpecs = [
+        { startSec: seg.startSec, endSec: absMid, subShots: [{ startSec: 0, endSec: midRel }] },
+        { startSec: absMid, endSec: seg.endSec, subShots: [{ startSec: 0, endSec: Math.round((segDur - midRel) * 1000) / 1000 }] },
+      ]
+    } else {
+      childSpecs = plannedLocal.map(p => ({
+        startSec: Math.round((seg.startSec + p.startSec) * 1000) / 1000,
+        endSec: Math.round((seg.startSec + p.endSec) * 1000) / 1000,
+        subShots: p.subShots,
+      }))
+      // 保证首尾与原段完全闭合
+      childSpecs[0].startSec = seg.startSec
+      childSpecs[childSpecs.length - 1].endSec = seg.endSec
+    }
+  }
+
+  // 迁移原有 bindings 到对应子段（同步平移 anchorTimeSec）
+  const oldBindings = parseJsonSafe<ReplaceSegmentBinding[]>(seg.bindingsJson, [])
+  const sourceAbs = toAbsPath(ep.sourcePath)
+  const clipsDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${ep.id}`, 'clips')
+  const keyframesDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${ep.id}`, 'keyframes')
+  await fsp.mkdir(clipsDir, { recursive: true })
+  await fsp.mkdir(keyframesDir, { recursive: true })
+
+  // 清除被拆原段的 takes 和记录
+  await db.delete(schema.replaceTakes).where(eq(schema.replaceTakes.segmentId, sid))
+  await db.delete(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+
+  const ts = now()
+  const stamp = Date.now()
+  const insertedIds: number[] = []
+  for (let i = 0; i < childSpecs.length; i++) {
+    const child = childSpecs[i]
+    const relStart = child.startSec - seg.startSec
+    const relEnd = child.endSec - seg.startSec
+    const childBindings = oldBindings
+      .filter(b => {
+        const t = Number(b.anchorTimeSec ?? 0)
+        if (i === childSpecs.length - 1) return t >= relStart - 0.05 && t <= relEnd + 0.1
+        return t >= relStart - 0.05 && t < relEnd - 0.05
+      })
+      .map(b => ({
+        ...b,
+        anchorTimeSec: Math.round(Math.max(0, Number(b.anchorTimeSec ?? 0) - relStart) * 100) / 100,
+        subShotIndex: 0,
+      }))
+
+    const clipAbs = path.join(clipsDir, `seg_split_${stamp}_${i + 1}.mp4`)
+    const kfAbs = path.join(keyframesDir, `seg_split_${stamp}_${i + 1}.jpg`)
+    await cutSegmentClip(sourceAbs, clipAbs, {
+      startSec: child.startSec,
+      endSec: child.endSec,
+      width: ep.width || project.width || 1280,
+      height: ep.height || project.height || 720,
+      fps: Math.min(60, Math.max(24, Math.round(ep.fps || project.fps || 24))),
+    })
+    await extractSegmentKeyframe(clipAbs, kfAbs, Math.min(0.12, (child.endSec - child.startSec) * 0.05))
+
+    const inserted = db.insert(schema.replaceSegments).values({
+      projectId: id,
+      episodeId: ep.id,
+      idx: seg.idx + i,
+      startSec: child.startSec,
+      endSec: child.endSec,
+      clipPath: toRelPath(clipAbs),
+      keyframePath: toRelPath(kfAbs),
+      sceneId: seg.sceneId,
+      sceneOverrideMode: seg.sceneOverrideMode || 'inherit',
+      subShotsJson: JSON.stringify(child.subShots),
+      bindingsJson: JSON.stringify(childBindings),
+      promptExtra: seg.promptExtra,
+      skipKeyframe: seg.skipKeyframe,
+      selected: seg.selected !== false,
+      createdAt: ts,
+      updatedAt: ts,
+    }).returning().get()
+    insertedIds.push(inserted.id)
+  }
+
+  // 按 startSec 重新编号本集所有分段的 idx（1..N）
+  const allSegs = await db.select().from(schema.replaceSegments)
+    .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, ep.id)))
+    .orderBy(schema.replaceSegments.startSec, schema.replaceSegments.id)
+  for (let i = 0; i < allSegs.length; i++) {
+    if (allSegs[i].idx !== i + 1) {
+      await db.update(schema.replaceSegments)
+        .set({ idx: i + 1, updatedAt: ts })
+        .where(eq(schema.replaceSegments.id, allSegs[i].id))
+    }
+  }
+
+  const finalSegs = await db.select().from(schema.replaceSegments)
+    .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, ep.id)))
+    .orderBy(schema.replaceSegments.idx)
+  return success(c, {
+    split_count: insertedIds.length,
+    new_segment_ids: insertedIds,
+    segments: finalSegs.map(formatSegment),
+  })
+})
+
+// ─── 取消 / 重置项目级后台作业（切镜 / 视觉识别 / 导出）───
+
+app.post('/:id/cancel-job', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  await cancelProjectJob(id)
+  const [updated] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  return success(c, { cancelled: true, project: formatProject(updated) })
+})
+
+// ─── 阶段 ①：视觉 LLM 识别人物与场景（异步并行）───
+
+app.post('/:id/detect', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  let ep: typeof schema.replaceEpisodes.$inferSelect
+  try {
+    ep = await resolveEpisodeForProject(id, body.episode_id)
+  } catch (err: any) {
+    return notFound(c, err?.message || '剧集不存在')
+  }
+
+  const epSegs = await db.select({ id: schema.replaceSegments.id }).from(schema.replaceSegments)
+    .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, ep.id)))
+  if (!epSegs.length) return badRequest(c, '请先执行「智能切镜分析」后再识别人物与场景')
+
+  let requestedIds: number[] | undefined
+  if ('segment_ids' in body && body.segment_ids !== undefined) {
+    if (!Array.isArray(body.segment_ids)) {
+      return badRequest(c, 'segment_ids 必须为分段 ID 数组')
+    }
+    requestedIds = Array.from(
+      new Set(body.segment_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)),
+    )
+    if (!requestedIds.length) {
+      return badRequest(c, '请先在左侧勾选至少 1 个需要识别的分段')
+    }
+    const validSet = new Set(epSegs.map(s => s.id))
+    requestedIds = requestedIds.filter(sid => validSet.has(sid))
+    if (!requestedIds.length) {
+      return badRequest(c, '所选分段不存在，请刷新后重试')
+    }
+  }
+
+  if (body.sync === true) {
+    try {
+      await runProjectDetection(id, requestedIds, ep.id)
+      return success(c, { completed: true, count: requestedIds?.length ?? epSegs.length, episode_id: ep.id })
+    } catch (err: any) {
+      return badRequest(c, err?.message || '人物与场景识别失败')
+    }
+  }
+
+  void runProjectDetection(id, requestedIds, ep.id).catch(() => {})
+  return success(c, { started: true, count: requestedIds?.length ?? epSegs.length, episode_id: ep.id })
+})
+
+// ─── 角色清单 CRUD、合并与目标定妆图 ───
+
+app.post('/:id/characters', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const name = String(body.name || '').trim() || '新角色'
+  const ts = now()
+  const inserted = db.insert(schema.replaceCharacters).values({
+    projectId: id,
+    name,
+    originalAppearance: String(body.original_appearance || '').trim(),
+    defaultOrientation: normalizeOrientation8(body.default_orientation),
+    appearancesJson: '[]',
+    replaceEnabled: body.replace_enabled !== false,
+    targetDescription: String(body.target_description || '').trim(),
+    createdAt: ts,
+    updatedAt: ts,
+  }).returning().get()
+  return created(c, formatCharacter(inserted))
+})
+
+app.patch('/:id/characters/:cid', async (c) => {
+  const cid = Number(c.req.param('cid'))
+  const [ch] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+  if (!ch) return notFound(c, '角色不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  const updates: Record<string, any> = { updatedAt: now() }
+  if (typeof body.name === 'string' && body.name.trim()) updates.name = body.name.trim().slice(0, 60)
+  if (typeof body.original_appearance === 'string') updates.originalAppearance = body.original_appearance.trim()
+  if (typeof body.default_orientation === 'string') updates.defaultOrientation = normalizeOrientation8(body.default_orientation)
+  if (typeof body.replace_enabled === 'boolean') updates.replaceEnabled = body.replace_enabled
+  if (typeof body.target_description === 'string') updates.targetDescription = body.target_description.trim()
+  if (body.target_image_path === null) {
+    updates.targetImagePath = null
+    updates.targetOrigin = null
+  }
+
+  await db.update(schema.replaceCharacters).set(updates).where(eq(schema.replaceCharacters.id, cid))
+  const [updated] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+  return success(c, formatCharacter(updated))
+})
+
+app.delete('/:id/characters/:cid', async (c) => {
+  const id = Number(c.req.param('id'))
+  const cid = Number(c.req.param('cid'))
+  await db.delete(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+  // 清理各段对该角色的绑定
+  const segs = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.projectId, id))
+  for (const s of segs) {
+    const bindings = parseJsonSafe<ReplaceSegmentBinding[]>(s.bindingsJson, [])
+    const filtered = bindings.filter(b => b.characterId !== cid)
+    if (filtered.length !== bindings.length) {
+      await db.update(schema.replaceSegments)
+        .set({ bindingsJson: JSON.stringify(filtered), updatedAt: now() })
+        .where(eq(schema.replaceSegments.id, s.id))
+    }
+  }
+  return success(c, { deleted: true })
+})
+
+app.post('/:id/characters/merge', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const sourceId = Number(body.source_id)
+  const targetId = Number(body.target_id)
+  if (!sourceId || !targetId || sourceId === targetId) {
+    return badRequest(c, '请选择两个不同的角色进行合并')
+  }
+  const [src] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, sourceId))
+  const [dst] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, targetId))
+  if (!src || !dst || src.projectId !== id || dst.projectId !== id) {
+    return notFound(c, '待合并的角色不存在')
+  }
+
+  const mergedApps = [
+    ...parseJsonSafe<any[]>(dst.appearancesJson, []),
+    ...parseJsonSafe<any[]>(src.appearancesJson, []),
+  ]
+  await db.update(schema.replaceCharacters)
+    .set({ appearancesJson: JSON.stringify(mergedApps), updatedAt: now() })
+    .where(eq(schema.replaceCharacters.id, targetId))
+
+  const segs = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.projectId, id))
+  for (const s of segs) {
+    const bindings = parseJsonSafe<ReplaceSegmentBinding[]>(s.bindingsJson, [])
+    let changed = false
+    const next: ReplaceSegmentBinding[] = []
+    for (const b of bindings) {
+      const nextCid = b.characterId === sourceId ? targetId : b.characterId
+      if (b.characterId === sourceId) changed = true
+      if (!next.some(item => item.characterId === nextCid)) {
+        next.push({ ...b, characterId: nextCid })
+      }
+    }
+    if (changed) {
+      await db.update(schema.replaceSegments)
+        .set({ bindingsJson: JSON.stringify(next), updatedAt: now() })
+        .where(eq(schema.replaceSegments.id, s.id))
+    }
+  }
+
+  await db.delete(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, sourceId))
+  const [updated] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, targetId))
+  return success(c, formatCharacter(updated))
+})
+
+app.post('/:id/characters/:cid/target', async (c) => {
+  const id = Number(c.req.param('id'))
+  const cid = Number(c.req.param('cid'))
+  const [ch] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+  if (!ch || ch.projectId !== id) return notFound(c, '角色不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const mode = String(body.mode || '')
+
+  try {
+    if (mode === 'upload') {
+      const imagePath = String(body.image_path || '').trim()
+      if (!imagePath) return badRequest(c, '缺少上传图片路径')
+      const rel = await copyImageIntoProjectTargets(id, imagePath, `char_${cid}`)
+      await db.update(schema.replaceCharacters).set({
+        targetImagePath: rel,
+        targetDescription: typeof body.target_description === 'string' ? body.target_description.trim() : ch.targetDescription,
+        targetOrigin: 'upload',
+        targetTaskId: null,
+        replaceEnabled: true,
+        updatedAt: now(),
+      }).where(eq(schema.replaceCharacters.id, cid))
+    } else if (mode === 'library') {
+      const libId = Number(body.library_character_id)
+      const [libChar] = await db.select().from(schema.characters).where(eq(schema.characters.id, libId))
+      if (!libChar || !libChar.imageUrl) return notFound(c, '角色库角色不存在或暂无定妆图')
+      const rel = await copyImageIntoProjectTargets(id, libChar.imageUrl, `char_${cid}_lib`)
+      await db.update(schema.replaceCharacters).set({
+        targetImagePath: rel,
+        targetDescription: String(body.target_description || libChar.appearance || libChar.description || libChar.name).trim(),
+        targetOrigin: 'library',
+        libraryCharacterId: libChar.id,
+        targetTaskId: null,
+        replaceEnabled: true,
+        updatedAt: now(),
+      }).where(eq(schema.replaceCharacters.id, cid))
+    } else if (mode === 'generate') {
+      const promptText = String(body.prompt || body.target_description || ch.targetDescription || '').trim()
+      if (!promptText) return badRequest(c, '请先输入目标角色形象描述')
+      const res = await startCharacterTargetGeneration(cid, promptText, body.config_id ? Number(body.config_id) : undefined)
+      const [updated] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+      return success(c, { character: formatCharacter(updated), task_id: res.taskId })
+    } else {
+      return badRequest(c, '不支持的 mode，仅支持 upload / library / generate')
+    }
+  } catch (err: any) {
+    return badRequest(c, err?.message || '设置目标形象失败')
+  }
+
+  const [updated] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+  return success(c, { character: formatCharacter(updated) })
+})
+
+// ─── 场景清单 CRUD 与目标图（可选替换）───
+
+app.post('/:id/scenes', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const name = String(body.name || '').trim() || '新场景'
+  const ts = now()
+  const inserted = db.insert(schema.replaceScenes).values({
+    projectId: id,
+    name,
+    originalDescription: String(body.original_description || '').trim(),
+    replaceEnabled: Boolean(body.replace_enabled),
+    targetDescription: String(body.target_description || '').trim(),
+    createdAt: ts,
+    updatedAt: ts,
+  }).returning().get()
+  return created(c, formatScene(inserted))
+})
+
+app.patch('/:id/scenes/:sid', async (c) => {
+  const sid = Number(c.req.param('sid'))
+  const [sc] = await db.select().from(schema.replaceScenes).where(eq(schema.replaceScenes.id, sid))
+  if (!sc) return notFound(c, '场景不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  const updates: Record<string, any> = { updatedAt: now() }
+  if (typeof body.name === 'string' && body.name.trim()) updates.name = body.name.trim().slice(0, 60)
+  if (typeof body.original_description === 'string') updates.originalDescription = body.original_description.trim()
+  if (typeof body.replace_enabled === 'boolean') updates.replaceEnabled = body.replace_enabled
+  if (typeof body.target_description === 'string') updates.targetDescription = body.target_description.trim()
+  if (body.target_image_path === null) {
+    updates.targetImagePath = null
+    updates.targetOrigin = null
+  }
+
+  await db.update(schema.replaceScenes).set(updates).where(eq(schema.replaceScenes.id, sid))
+  const [updated] = await db.select().from(schema.replaceScenes).where(eq(schema.replaceScenes.id, sid))
+  return success(c, formatScene(updated))
+})
+
+app.delete('/:id/scenes/:sid', async (c) => {
+  const sid = Number(c.req.param('sid'))
+  await db.delete(schema.replaceScenes).where(eq(schema.replaceScenes.id, sid))
+  await db.update(schema.replaceSegments).set({ sceneId: null, updatedAt: now() }).where(eq(schema.replaceSegments.sceneId, sid))
+  return success(c, { deleted: true })
+})
+
+app.post('/:id/scenes/:sid/target', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  const [sc] = await db.select().from(schema.replaceScenes).where(eq(schema.replaceScenes.id, sid))
+  if (!sc || sc.projectId !== id) return notFound(c, '场景不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const mode = String(body.mode || '')
+
+  try {
+    if (mode === 'upload') {
+      const imagePath = String(body.image_path || '').trim()
+      if (!imagePath) return badRequest(c, '缺少上传图片路径')
+      const rel = await copyImageIntoProjectTargets(id, imagePath, `scene_${sid}`)
+      await db.update(schema.replaceScenes).set({
+        targetImagePath: rel,
+        targetDescription: typeof body.target_description === 'string' ? body.target_description.trim() : sc.targetDescription,
+        targetOrigin: 'upload',
+        targetTaskId: null,
+        replaceEnabled: true,
+        updatedAt: now(),
+      }).where(eq(schema.replaceScenes.id, sid))
+    } else if (mode === 'library') {
+      const libId = Number(body.library_scene_id)
+      const [libScene] = await db.select().from(schema.scenes).where(eq(schema.scenes.id, libId))
+      if (!libScene || !libScene.imageUrl) return notFound(c, '场景库场景不存在或暂无空景图')
+      const rel = await copyImageIntoProjectTargets(id, libScene.imageUrl, `scene_${sid}_lib`)
+      await db.update(schema.replaceScenes).set({
+        targetImagePath: rel,
+        targetDescription: String(body.target_description || libScene.prompt || libScene.location || '').trim(),
+        targetOrigin: 'library',
+        librarySceneId: libScene.id,
+        targetTaskId: null,
+        replaceEnabled: true,
+        updatedAt: now(),
+      }).where(eq(schema.replaceScenes.id, sid))
+    } else if (mode === 'generate') {
+      const promptText = String(body.prompt || body.target_description || sc.targetDescription || '').trim()
+      if (!promptText) return badRequest(c, '请先输入目标场景描述')
+      const res = await startSceneTargetGeneration(sid, promptText, body.config_id ? Number(body.config_id) : undefined)
+      const [updated] = await db.select().from(schema.replaceScenes).where(eq(schema.replaceScenes.id, sid))
+      return success(c, { scene: formatScene(updated), task_id: res.taskId })
+    } else {
+      return badRequest(c, '不支持的 mode，仅支持 upload / library / generate')
+    }
+  } catch (err: any) {
+    return badRequest(c, err?.message || '设置目标场景失败')
+  }
+
+  const [updated] = await db.select().from(schema.replaceScenes).where(eq(schema.replaceScenes.id, sid))
+  return success(c, { scene: formatScene(updated) })
+})
+
+// ─── 单段配置与 HappyWan 提示词预览 ───
+
+app.patch('/:id/segments/:sid', async (c) => {
+  const sid = Number(c.req.param('sid'))
+  const [seg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  if (!seg) return notFound(c, '分段不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  const updates: Record<string, any> = { updatedAt: now() }
+  if (Array.isArray(body.bindings)) {
+    const cleaned: ReplaceSegmentBinding[] = body.bindings
+      .filter((b: any) => b && Number.isInteger(Number(b.characterId)))
+      .map((b: any) => ({
+        characterId: Number(b.characterId),
+        orientation: normalizeOrientation8(b.orientation),
+        originalAppearance: b.originalAppearance ? String(b.originalAppearance).trim() : undefined,
+        screenPosition: b.screenPosition ? String(b.screenPosition).trim() : undefined,
+        bbox: Array.isArray(b.bbox) && b.bbox.length === 4 ? b.bbox.map(Number) as [number, number, number, number] : undefined,
+        anchorTimeSec: Number.isFinite(Number(b.anchorTimeSec)) && Number(b.anchorTimeSec) >= 0
+          ? Math.round(Number(b.anchorTimeSec) * 100) / 100
+          : undefined,
+      }))
+    updates.bindingsJson = JSON.stringify(cleaned)
+  }
+  if ('scene_id' in body) {
+    updates.sceneId = body.scene_id ? Number(body.scene_id) : null
+  }
+  if (typeof body.scene_override_mode === 'string' && ['inherit', 'keep_original', 'custom'].includes(body.scene_override_mode)) {
+    updates.sceneOverrideMode = body.scene_override_mode
+  }
+  if (typeof body.prompt_extra === 'string') updates.promptExtra = body.prompt_extra.trim()
+  if (typeof body.skip_keyframe === 'boolean') updates.skipKeyframe = body.skip_keyframe
+  if (typeof body.selected === 'boolean') updates.selected = body.selected
+
+  await db.update(schema.replaceSegments).set(updates).where(eq(schema.replaceSegments.id, sid))
+  const [updated] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  return success(c, formatSegment(updated))
+})
+
+app.get('/:id/segments/:sid/prompt-preview', async (c) => {
+  const sid = Number(c.req.param('sid'))
+  try {
+    const preview = await previewSegmentVideoEditPrompt(sid)
+    return success(c, preview)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '无法生成提示词预览')
+  }
+})
+
+// 按需抽取并缓存某分段任意时刻的原片全分辨率单帧（供角色/场景小图点击放大查看 1080P 高清帧）
+app.get('/:id/segments/:sid/frame', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(sid) || sid <= 0) {
+    return badRequest(c, '无效的项目或分段 ID')
+  }
+  const [seg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  if (!seg || seg.projectId !== id) return notFound(c, '分段不存在')
+  if (!seg.clipPath || !fs.existsSync(toAbsPath(seg.clipPath))) {
+    return badRequest(c, '该分段视频文件不存在')
+  }
+
+  const segDur = Math.max(0.2, seg.endSec - seg.startSec)
+  const rawT = Number(c.req.query('t'))
+  const safeT = Math.min(Math.max(0, Number.isFinite(rawT) ? rawT : 0), Math.max(0, segDur - 0.08))
+  const snapT = Math.round(safeT * 20) / 20
+  const tTag = snapT.toFixed(2).replace('.', '_')
+  const frameAbs = path.join(STORAGE_ROOT, 'replace', String(id), 'frames', `seg_${sid}_t${tTag}.jpg`)
+
+  try {
+    if (!fs.existsSync(frameAbs)) {
+      await extractSegmentKeyframe(toAbsPath(seg.clipPath), frameAbs, snapT)
+    }
+    return success(c, {
+      frame_path: toRelPath(frameAbs),
+      time_sec: snapT,
+      segment_idx: seg.idx,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '抽取高清帧失败')
+  }
+})
+
+// 带演员头像对照表的单段重识别（不清除已有角色与目标图）
+app.post('/:id/segments/:sid/redetect', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  const [seg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  if (!seg || seg.projectId !== id) return notFound(c, '分段不存在')
+  try {
+    const res = await redetectSegmentWithCast(sid)
+    const [updatedSeg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+    const characters = await db.select().from(schema.replaceCharacters)
+      .where(eq(schema.replaceCharacters.projectId, id))
+      .orderBy(schema.replaceCharacters.id)
+    return success(c, {
+      ...res,
+      segment: formatSegment(updatedSeg),
+      characters: characters.map(formatCharacter),
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '单段重识别失败')
+  }
+})
+
+// 在画面上手动画框补人 / 更新已有角色框位
+app.post('/:id/segments/:sid/draw-character', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  const [seg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  if (!seg || seg.projectId !== id) return notFound(c, '分段不存在')
+
+  const body = await c.req.json().catch(() => ({}))
+  if (!Array.isArray(body.bbox) || body.bbox.length !== 4) {
+    return badRequest(c, 'bbox 必须为 [x, y, w, h] 归一化数组')
+  }
+  const nums = body.bbox.map(Number)
+  if (nums.some((n: number) => !Number.isFinite(n))) {
+    return badRequest(c, 'bbox 坐标无效')
+  }
+  const x = Math.max(0, Math.min(0.98, nums[0]))
+  const y = Math.max(0, Math.min(0.98, nums[1]))
+  const w = Math.max(0.02, Math.min(1 - x, nums[2]))
+  const h = Math.max(0.02, Math.min(1 - y, nums[3]))
+  const bbox: [number, number, number, number] = [
+    Math.round(x * 1000) / 1000,
+    Math.round(y * 1000) / 1000,
+    Math.round(w * 1000) / 1000,
+    Math.round(h * 1000) / 1000,
+  ]
+
+  const centerX = x + w / 2
+  const screenPosition = centerX < 0.28
+    ? '左侧'
+    : centerX < 0.44
+      ? '左中'
+      : centerX < 0.56
+        ? '居中'
+        : centerX < 0.72
+          ? '右中'
+          : '右侧'
+  const orientation = normalizeOrientation8(body.orientation)
+  const segDur = Math.max(0.5, seg.endSec - seg.startSec)
+  const rawAnchor = Number(body.anchor_time_sec)
+  const anchorTimeSec = Number.isFinite(rawAnchor) && rawAnchor >= 0
+    ? Math.round(Math.min(rawAnchor, segDur) * 100) / 100
+    : 0
+  const ts = now()
+
+  const cropFromAnchorFrame = async (thumbAbs: string): Promise<boolean> => {
+    if (anchorTimeSec > 0.2 && seg.clipPath && fs.existsSync(toAbsPath(seg.clipPath))) {
+      try {
+        await cropCharacterThumbFromVideoAtTime(toAbsPath(seg.clipPath), anchorTimeSec, segDur, bbox, thumbAbs)
+        return true
+      } catch {}
+    }
+    if (seg.keyframePath && fs.existsSync(toAbsPath(seg.keyframePath))) {
+      try {
+        await cropCharacterThumb(toAbsPath(seg.keyframePath), bbox, thumbAbs)
+        return true
+      } catch {}
+    }
+    return false
+  }
+
+  let charRow: typeof schema.replaceCharacters.$inferSelect | undefined
+  const explicitCharId = Number(body.character_id)
+  if (Number.isInteger(explicitCharId) && explicitCharId > 0) {
+    const [found] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, explicitCharId))
+    if (!found || found.projectId !== id) return notFound(c, '所选角色不存在')
+    charRow = found
+    // 若角色尚无缩略图，按当前暂停帧裁切头像
+    if (!charRow.thumbPath) {
+      const thumbsDir = path.join(STORAGE_ROOT, 'replace', String(id), 'thumbs')
+      const thumbAbs = path.join(thumbsDir, `char_draw_${charRow.id}_${Date.now()}.jpg`)
+      if (await cropFromAnchorFrame(thumbAbs)) {
+        await db.update(schema.replaceCharacters)
+          .set({ thumbPath: toRelPath(thumbAbs), updatedAt: ts })
+          .where(eq(schema.replaceCharacters.id, charRow.id))
+        const [reloaded] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, charRow.id))
+        charRow = reloaded
+      }
+    }
+  } else {
+    const newName = String(body.new_name || '').trim().slice(0, 60) || `手动补框角色 ${Date.now() % 1000}`
+    let thumbRel: string | null = seg.keyframePath
+    const thumbsDir = path.join(STORAGE_ROOT, 'replace', String(id), 'thumbs')
+    const thumbAbs = path.join(thumbsDir, `char_draw_${Date.now()}.jpg`)
+    if (await cropFromAnchorFrame(thumbAbs)) {
+      thumbRel = toRelPath(thumbAbs)
+    }
+    charRow = db.insert(schema.replaceCharacters).values({
+      projectId: id,
+      name: newName,
+      thumbPath: thumbRel,
+      originalAppearance: String(body.original_appearance || '').trim(),
+      defaultOrientation: orientation,
+      appearancesJson: JSON.stringify([{
+        segmentId: seg.id,
+        segmentIdx: seg.idx,
+        orientation,
+        screenPosition,
+        bbox,
+        anchorTimeSec,
+      }]),
+      replaceEnabled: true,
+      createdAt: ts,
+      updatedAt: ts,
+    }).returning().get()
+  }
+
+  const bindings = parseJsonSafe<ReplaceSegmentBinding[]>(seg.bindingsJson, [])
+  const existingIdx = bindings.findIndex(b => b.characterId === charRow!.id)
+  const nextBinding: ReplaceSegmentBinding = {
+    characterId: charRow!.id,
+    orientation,
+    screenPosition,
+    originalAppearance: String(body.original_appearance || charRow!.originalAppearance || '').trim() || undefined,
+    bbox,
+    anchorTimeSec,
+  }
+  if (existingIdx >= 0) bindings[existingIdx] = nextBinding
+  else bindings.push(nextBinding)
+
+  await db.update(schema.replaceSegments)
+    .set({ bindingsJson: JSON.stringify(bindings), updatedAt: ts })
+    .where(eq(schema.replaceSegments.id, sid))
+
+  const [updatedSeg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  return success(c, {
+    segment: formatSegment(updatedSeg),
+    character: formatCharacter(charRow!),
+  })
+})
+
+// ─── 阶段 ②：关键帧定妆生成（可选/可跳过）───
+
+app.post('/:id/keyframes', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const segmentIds: number[] = Array.isArray(body.segment_ids)
+    ? body.segment_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : []
+  if (!segmentIds.length) return badRequest(c, '请至少选择 1 个分段')
+
+  try {
+    const takes = await submitKeyframeTakes(id, segmentIds, body.config_id ? Number(body.config_id) : undefined)
+    return success(c, { takes })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '提交关键帧定妆失败')
+  }
+})
+
+// ─── 阶段 ③：费用预估与批量提交 HappyWan 视频编辑 ───
+
+app.post('/:id/estimate', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const segmentIds: number[] = Array.isArray(body.segment_ids)
+    ? body.segment_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : []
+  try {
+    const est = await estimateReplaceSubmission(id, segmentIds)
+    return success(c, est)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '费用预估失败')
+  }
+})
+
+app.post('/:id/video-takes', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  if (body.confirm !== true) {
+    return badRequest(c, '提交 HappyWan 视频编辑将按输入与输出双向计费，必须传 confirm: true 确认提交')
+  }
+  const segmentIds: number[] = Array.isArray(body.segment_ids)
+    ? body.segment_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : []
+  if (!segmentIds.length) return badRequest(c, '请至少勾选 1 个分段')
+
+  try {
+    const queued = await enqueueVideoEditTakes(id, segmentIds)
+    return success(c, { queued })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '提交视频替换失败')
+  }
+})
+
+// ─── 阶段 ④：版本采用/取消采用 与 可选 AI 视觉质检 ───
+
+app.post('/takes/:tid/adopt', async (c) => {
+  const tid = Number(c.req.param('tid'))
+  const [take] = await db.select().from(schema.replaceTakes).where(eq(schema.replaceTakes.id, tid))
+  if (!take) return notFound(c, '版本记录不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  if (take.status === 'mismatch' && body.force !== true) {
+    return badRequest(c, '该版本时长与原段不符（超出 ±8% 变速区间），强行采用可能导致音画错位；如确认仍要采用请传 force: true')
+  }
+  if (take.status !== 'completed' && !(take.status === 'mismatch' && body.force === true)) {
+    return badRequest(c, '仅已完成的生成版本可采用')
+  }
+
+  const updateCol = take.kind === 'keyframe'
+    ? { adoptedKeyframeTakeId: take.id, updatedAt: now() }
+    : { adoptedVideoTakeId: take.id, updatedAt: now() }
+  await db.update(schema.replaceSegments).set(updateCol).where(eq(schema.replaceSegments.id, take.segmentId))
+  return success(c, { adopted: true, take_id: take.id, segment_id: take.segmentId })
+})
+
+app.delete('/takes/:tid/adopt', async (c) => {
+  const tid = Number(c.req.param('tid'))
+  const [take] = await db.select().from(schema.replaceTakes).where(eq(schema.replaceTakes.id, tid))
+  if (!take) return notFound(c, '版本记录不存在')
+
+  const updateCol = take.kind === 'keyframe'
+    ? { adoptedKeyframeTakeId: null, updatedAt: now() }
+    : { adoptedVideoTakeId: null, updatedAt: now() }
+  await db.update(schema.replaceSegments).set(updateCol).where(eq(schema.replaceSegments.id, take.segmentId))
+  return success(c, { adopted: false, segment_id: take.segmentId })
+})
+
+app.post('/takes/:tid/qa', async (c) => {
+  const tid = Number(c.req.param('tid'))
+  try {
+    const report = await runVideoTakeVisionQa(tid)
+    return success(c, report)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '视觉质检失败')
+  }
+})
+
+// ─── 阶段 ⑤：拼接合成与验收导出（成片 MP4 + 可选分段 ZIP）───
+
+async function executeExportProject(projectId: number, episodeId: number, includeZip: boolean) {
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, projectId))
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, episodeId))
+  if (!project || !ep || !ep.durationSec) throw new Error('项目或本集原片信息不完整')
+
+  const segments = await db.select().from(schema.replaceSegments)
+    .where(and(eq(schema.replaceSegments.projectId, projectId), eq(schema.replaceSegments.episodeId, ep.id)))
+    .orderBy(schema.replaceSegments.idx)
+  if (!segments.length) throw new Error('当前剧集没有可导出的分段')
+
+  const ctl = startProjectJobToken(projectId)
+  await setProjectJobIfActive(projectId, ctl.token, {
+    type: 'export',
+    status: 'running',
+    progress: 15,
+    episodeId: ep.id,
+    message: `正在汇总 ${ep.title} 各段采用版本并准备拼接…`,
+    updatedAt: now(),
+  })
+
+  try {
+    const adoptedIds = segments.map(s => s.adoptedVideoTakeId).filter((v): v is number => Boolean(v))
+    const takes = adoptedIds.length
+      ? await db.select().from(schema.replaceTakes).where(inArray(schema.replaceTakes.id, adoptedIds))
+      : []
+    const takeMap = new Map(takes.map(t => [t.id, t]))
+
+    const resolvedClips: Array<{ idx: number; absPath: string; source: 'replaced' | 'original' }> = []
+    for (const seg of segments) {
+      const adopted = seg.adoptedVideoTakeId ? takeMap.get(seg.adoptedVideoTakeId) : null
+      const repRel = adopted?.normalizedPath || adopted?.rawPath
+      if (repRel && fs.existsSync(toAbsPath(repRel))) {
+        resolvedClips.push({ idx: seg.idx, absPath: toAbsPath(repRel), source: 'replaced' })
+      } else if (seg.clipPath && fs.existsSync(toAbsPath(seg.clipPath))) {
+        resolvedClips.push({ idx: seg.idx, absPath: toAbsPath(seg.clipPath), source: 'original' })
+      } else {
+        throw new Error(`分段 #${seg.idx} 缺少可用视频文件`)
+      }
+    }
+
+    if (ctl.isCancelled()) return { export_path: null, export_zip_path: null }
+
+    const exportDir = path.join(STORAGE_ROOT, 'replace', String(projectId), `ep_${ep.id}`, 'export')
+    await fsp.mkdir(exportDir, { recursive: true })
+    const stamp = Date.now()
+    const finalAbs = path.join(exportDir, `final_ep${ep.episodeNo}_${stamp}.mp4`)
+
+    await setProjectJobIfActive(projectId, ctl.token, {
+      type: 'export',
+      status: 'running',
+      progress: 50,
+      episodeId: ep.id,
+      message: `正在无缝拼接 ${ep.title} 的 ${resolvedClips.length} 段视频并铺回原片音轨…`,
+      updatedAt: now(),
+    })
+
+    const audioAbs = ep.sourceAudioPath && fs.existsSync(toAbsPath(ep.sourceAudioPath))
+      ? toAbsPath(ep.sourceAudioPath)
+      : null
+
+    await concatSegmentsAndMuxAudio({
+      segmentVideoAbsPaths: resolvedClips.map(c => c.absPath),
+      absAudioPath: audioAbs,
+      totalDurationSec: ep.durationSec,
+      absOutputMp4: finalAbs,
+    })
+
+    if (ctl.isCancelled()) return { export_path: null, export_zip_path: null }
+
+    const finalRel = toRelPath(finalAbs)
+    let zipRel: string | null = null
+
+    if (includeZip) {
+      await setProjectJobIfActive(projectId, ctl.token, {
+        type: 'export',
+        status: 'running',
+        progress: 82,
+        episodeId: ep.id,
+        message: '正在打包分段素材 ZIP…',
+        updatedAt: now(),
+      })
+
+      const entries: ZipEntryInput[] = []
+      entries.push({
+        name: 'final_merged.mp4',
+        data: await fsp.readFile(finalAbs),
+      })
+      for (const clip of resolvedClips) {
+        const tag = clip.source === 'replaced' ? 'replaced' : 'original'
+        entries.push({
+          name: `segments/seg_${String(clip.idx).padStart(3, '0')}_${tag}.mp4`,
+          data: await fsp.readFile(clip.absPath),
+        })
+      }
+      if (audioAbs) {
+        entries.push({
+          name: 'source_audio.m4a',
+          data: await fsp.readFile(audioAbs),
+        })
+      }
+      const zipBuf = createZipArchiveBuffer(entries)
+      const zipAbs = path.join(exportDir, `segments_ep${ep.episodeNo}_${stamp}.zip`)
+      await fsp.writeFile(zipAbs, zipBuf)
+      zipRel = toRelPath(zipAbs)
+    }
+
+    if (ctl.isCancelled()) return { export_path: null, export_zip_path: null }
+
+    const replacedCount = resolvedClips.filter(c => c.source === 'replaced').length
+    const fallbackCount = resolvedClips.length - replacedCount
+
+    await db.update(schema.replaceEpisodes).set({
+      exportPath: finalRel,
+      exportZipPath: zipRel,
+      updatedAt: now(),
+    }).where(eq(schema.replaceEpisodes.id, ep.id))
+
+    await setProjectJobIfActive(projectId, ctl.token, {
+      type: 'export',
+      status: 'completed',
+      progress: 100,
+      episodeId: ep.id,
+      message: `${ep.title} 导出完成（${replacedCount} 段替换版 + ${fallbackCount} 段原片回退）`,
+      updatedAt: now(),
+    })
+
+    return { export_path: finalRel, export_zip_path: zipRel }
+  } catch (err: any) {
+    await setProjectJobIfActive(projectId, ctl.token, {
+      type: 'export',
+      status: 'failed',
+      progress: 0,
+      episodeId: ep.id,
+      message: '合成导出失败',
+      error: err?.message || String(err),
+      updatedAt: now(),
+    })
+    throw err
+  }
+}
+
+app.post('/:id/export', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const includeZip = Boolean(body.include_zip)
+
+  let ep: typeof schema.replaceEpisodes.$inferSelect
+  try {
+    ep = await resolveEpisodeForProject(id, body.episode_id)
+  } catch (err: any) {
+    return notFound(c, err?.message || '剧集不存在')
+  }
+
+  if (body.sync === true) {
+    try {
+      const res = await executeExportProject(id, ep.id, includeZip)
+      return success(c, res)
+    } catch (err: any) {
+      return badRequest(c, err?.message || '合成导出失败')
+    }
+  }
+
+  void executeExportProject(id, ep.id, includeZip).catch(() => {})
+  return success(c, { started: true, episode_id: ep.id })
+})
+
+export default app

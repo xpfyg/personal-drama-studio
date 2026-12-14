@@ -5,7 +5,7 @@
 import { createTool } from '@mastra/core/tools'
 import { z } from 'zod'
 import { logTaskProgress } from '../../utils/task-logger.js'
-import { getContentLanguageFromRC, recordInvokedSkill } from '../context.js'
+import { recordInvokedSkill } from '../context.js'
 import { readSkillBody, readSkillReferenceFile } from '../skills.js'
 
 const activateEnabledSkill = createTool({
@@ -17,8 +17,7 @@ const activateEnabledSkill = createTool({
   }),
   execute: async ({ skill_id, reason }, context) => {
     try {
-      const lang = getContentLanguageFromRC(context?.requestContext)
-      const { meta, instructions } = readSkillBody(skill_id, { lang })
+      const { meta, instructions } = readSkillBody(skill_id, { lang: 'zh' })
       recordInvokedSkill(context?.requestContext, { id: meta.id, name: meta.name })
       logTaskProgress('AgentSkill', 'activate', {
         skillId: meta.id,

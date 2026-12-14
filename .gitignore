@@ -63,3 +63,13 @@ desktop/build/
 desktop/dist/
 desktop/release/
 desktop/resources/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local previs / scratch outputs
+/clay-previs/
+/shuohao-output/
+/personal-drama-studio.zip
+/skills-lock.json

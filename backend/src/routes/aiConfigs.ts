@@ -136,13 +136,16 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
   }
 
   if (p === 'volcengine') {
-    const isTaskApi = serviceType === 'video' || serviceType === 'tts' || serviceType === 'music'
-    const path = isTaskApi
+    const isVideoTaskApi = serviceType === 'video'
+    const isAudioGenApi = serviceType === 'tts' || serviceType === 'music'
+    const path = isVideoTaskApi
       ? '/contents/generations/tasks'
-      : serviceType === 'text'
-        ? '/chat/completions'
-        : '/images/generations'
-    const defaultModel = serviceType === 'tts' || serviceType === 'music'
+      : isAudioGenApi
+        ? '/contents/generations'
+        : serviceType === 'text'
+          ? '/chat/completions'
+          : '/images/generations'
+    const defaultModel = isAudioGenApi
       ? 'doubao-seed-audio-1-5-261128'
       : ''
     const probeModel = m || defaultModel
@@ -150,7 +153,7 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
       method: 'POST',
       url: joinProviderUrl(baseUrl, '/api/v3', path),
       headers: bearerHeaders(apiKey, true),
-      body: isTaskApi && probeModel ? { model: probeModel, content: [] } : {},
+      body: (isVideoTaskApi || isAudioGenApi) && probeModel ? { model: probeModel, content: [] } : {},
     }
   }
 
@@ -430,9 +433,13 @@ app.post('/test', async (c) => {
       return success(c, payload)
     }
 
-    const reachable = isModelNotOpen || [200, 204, 400, 401, 403].includes(resp.status)
+    const isVolcZeroCostProbeOk =
+      body.provider.toLowerCase() === 'volcengine'
+      && resp.status === 400
+      && /content is required|content field cannot be empty/i.test(text)
+    const reachable = isModelNotOpen || isVolcZeroCostProbeOk || [200, 204, 400, 401, 403].includes(resp.status)
     const payload = {
-      ok: resp.ok,
+      ok: resp.ok || isVolcZeroCostProbeOk,
       reachable,
       code: isModelNotOpen ? 'ModelNotOpen' : undefined,
       status: resp.status,
@@ -441,9 +448,11 @@ app.post('/test', async (c) => {
       url: probeUrl,
       message: isModelNotOpen
         ? '鉴权与端点正常，但当前火山方舟账号尚未开通该模型，请前往火山方舟控制台「开通管理」(https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement) 启用该模型'
-        : reachable
-          ? (resp.ok ? '端点可访问，认证与路径基本正常' : '端点已响应，请根据状态码判断认证或路径是否正确')
-          : '端点未按预期响应，请检查 Base URL 和代理前缀',
+        : isVolcZeroCostProbeOk
+          ? '端点可访问，鉴权与火山方舟模型开通状态正常'
+          : reachable
+            ? (resp.ok ? '端点可访问，认证与路径基本正常' : '端点已响应，请根据状态码判断认证或路径是否正确')
+            : '端点未按预期响应，请检查 Base URL 和代理前缀',
       response_preview: text.slice(0, 240),
     }
     if (reachable) {

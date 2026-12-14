@@ -61,8 +61,8 @@ test('single, batch and initial-breakdown agents get voice rules in every conten
       const instructions = String(await agentRegistry[type].getInstructions({ requestContext: rc }))
       assert.match(instructions, /available_voice_references/)
       assert.match(instructions, /voice_reference/)
-      assert.match(instructions, /#(?:林小雨|Alex|太郎|민수)/)
-      if (language !== 'zh') assert.match(instructions, /copy the complete voice_reference value exactly/)
+      assert.match(instructions, /#林小雨/)
+      assert.match(instructions, /直接复制 voice_reference 的完整值/)
     }
   }
   const extractor = String(await agentRegistry.extractor.getInstructions({ requestContext }))

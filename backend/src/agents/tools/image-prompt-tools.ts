@@ -15,6 +15,7 @@ import { and, eq, isNull } from 'drizzle-orm'
 import { now } from '../../utils/response.js'
 import { getDramaStyleInfo, getDramaStylePrompt } from '../../services/style-preset.js'
 import { getStylingsByCharacterIds } from '../../services/character-stylings.js'
+import { validateChineseDirectorialText } from '../../services/prompt-language-guard.js'
 import { getDramaId } from '../context.js'
 
 // ─── 角色提示词 ───────────────────────────────────────
@@ -32,11 +33,11 @@ const readCharacters = createTool({
     const styleInfo = await getDramaStyleInfo(dramaId)
     const visualMode = styleInfo.isLiveAction ? 'live_action' : 'stylized'
     const castingGuidance = styleInfo.liveVariant === 'western'
-      ? 'Live-action Western drama casting: describe original non-celebrity Western actors, natural human bone structure, skin pores, hair texture, authentic fabric weave and drape, natural relaxed upright studio posture (not rigid anime A-pose).'
+      ? '欧美真人短剧选角规范（用简体中文撰写）：必须刻画原创非明星欧美真人演员，显式写清欧美立体面部骨相、自然人类皮肤毛孔与肌理、真实发质、考究服饰面料织纹垂坠感，以及自然放松的直立棚拍站姿（非僵硬动漫 A-pose）。'
       : styleInfo.liveVariant === 'urban'
-        ? 'Live-action modern urban drama casting: describe original non-celebrity East Asian actors, natural human bone structure, skin pores, realistic hair strands, tailored contemporary wardrobe fabric drape, natural relaxed upright studio posture (not rigid anime A-pose).'
+        ? '现代都市真人剧选角规范（用简体中文撰写）：必须刻画原创非明星东亚真人影视演员，显式写清自然面部骨相、真实皮肤毛孔、真实发丝、剪裁考究的当代服饰面料垂坠感，以及自然放松的直立棚拍站姿（非僵硬动漫 A-pose）。'
         : styleInfo.isLiveAction
-          ? 'Live-action drama casting: describe original non-celebrity live-action actors, natural human skin texture and bone structure, authentic fabric drape, natural relaxed upright studio posture.'
+          ? '真人实拍短剧选角规范（用简体中文撰写）：必须刻画原创非明星真人演员，显式写清真实人类肤质骨相、真实面料垂坠感与自然直立棚拍站姿。'
           : ''
     const stylingsMap = await getStylingsByCharacterIds(chars.map(c => c.id))
     return {
@@ -76,6 +77,9 @@ const saveCharacterFinalPrompt = createTool({
       .where(eq(schema.characters.id, character_id))
     if (!c) return { error: 'Character not found' }
 
+    const langErr = validateChineseDirectorialText(prompt, `角色「${c.name}」的 final_prompt`, [c.name])
+    if (langErr) return { error: langErr }
+
     const stylePrompt = await getDramaStylePrompt(dramaId)
     const finalPrompt = stylePrompt ? `${stylePrompt}, ${prompt}` : prompt
     await db.update(schema.characters)
@@ -104,6 +108,9 @@ const saveCharacterStylingFinalPrompt = createTool({
     const [card] = await db.select().from(schema.characterStylings)
       .where(and(eq(schema.characterStylings.id, styling_id), isNull(schema.characterStylings.deletedAt)))
     if (!card || card.dramaId !== dramaId) return { error: 'Character styling card not found' }
+
+    const langErr = validateChineseDirectorialText(prompt, `造型卡「${card.name}」的 final_prompt`, [card.name])
+    if (langErr) return { error: langErr }
 
     const stylePrompt = await getDramaStylePrompt(dramaId)
     const finalPrompt = stylePrompt ? `${stylePrompt}, ${prompt}` : prompt
@@ -160,6 +167,9 @@ const saveSceneFinalPrompt = createTool({
       .where(eq(schema.scenes.id, scene_id))
     if (!s) return { error: 'Scene not found' }
 
+    const langErr = validateChineseDirectorialText(prompt, `场景「${s.location}」的 final_prompt`, [s.location])
+    if (langErr) return { error: langErr }
+
     const stylePrompt = await getDramaStylePrompt(dramaId)
     const finalPrompt = stylePrompt ? `${stylePrompt}, ${prompt}` : prompt
     await db.update(schema.scenes)
@@ -212,6 +222,9 @@ const savePropFinalPrompt = createTool({
     const [p] = await db.select().from(schema.props)
       .where(eq(schema.props.id, prop_id))
     if (!p) return { error: 'Prop not found' }
+
+    const langErr = validateChineseDirectorialText(prompt, `道具「${p.name}」的 final_prompt`, [p.name])
+    if (langErr) return { error: langErr }
 
     const stylePrompt = await getDramaStylePrompt(dramaId)
     const finalPrompt = stylePrompt ? `${stylePrompt}, ${prompt}` : prompt

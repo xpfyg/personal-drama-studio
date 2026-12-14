@@ -117,6 +117,8 @@ test('AI config probe uses provider-specific auth schemes', () => {
   assert.match(route, /function bearerHeaders/)
   assert.match(route, /p === 'openai'/)
   assert.match(route, /p === 'volcengine'/)
+  assert.match(route, /isVideoTaskApi[\s\S]*'\/contents\/generations\/tasks'/)
+  assert.match(route, /isAudioGenApi[\s\S]*'\/contents\/generations'/)
   assert.match(route, /p === 'minimax'/)
   assert.match(route, /p === 'aliyun'/)
   assert.match(route, /X-DashScope-Async': 'enable'/)

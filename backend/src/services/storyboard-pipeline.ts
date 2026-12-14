@@ -1089,7 +1089,8 @@ export async function collectStoryboardAssetContext(storyboardId: number): Promi
 
   const panelCount = countStoryboardPanels(sb.description)
   const language = drama.language || 'zh'
-  const isZh = language.startsWith('zh')
+  // 工作台站位/分镜/提示词模板全语种统一走简体中文，仅引号内台词与画面文字按 language 本土化
+  const isZh = true
   const parsedStaging = parseStagingJson(sb.stagingJson)
   const prevParsedStaging = prevStoryboard ? parseStagingJson(prevStoryboard.stagingJson) : null
   const prevCharIds = prevStoryboard
@@ -1188,7 +1189,7 @@ function summarizePanelCaption(rawBeat: string, isZh: boolean): string {
 
 /** 将分镜描述拆解为带镜号、景别、精确时间码与动作场记的图1 结构化分格清单 */
 export function parseSubShotPanels(ctx: StoryboardAssetContext): ParsedStoryboardPanel[] {
-  const isZh = ctx.language.startsWith('zh')
+  const isZh = true
   const duration = Math.max(2, Number(ctx.storyboard.duration) || 8)
   const rawDesc = String(ctx.storyboard.description || '').trim()
 
@@ -1278,7 +1279,7 @@ export async function buildAnchoredStoryboardSheetPrompt(
   panels: ParsedStoryboardPanel[]
   usedPrevTail: boolean
 }> {
-  const isZh = ctx.language.startsWith('zh')
+  const isZh = true
   const stylePrompt = await getDramaStylePrompt(ctx.drama.id)
   const layoutDesc = describeStoryboardLayout(ctx.aspectRatio, ctx.panelCount, isZh)
   const size = resolveStoryboardSheetSize(ctx.aspectRatio, ctx.panelCount)
@@ -1446,7 +1447,7 @@ export function buildBlockingStoryboardPrompt(
   size: string
   stagingPlan: StagingPlanSpec
 } {
-  const isZh = ctx.language.startsWith('zh')
+  const isZh = true
   const plan = planOverride || ctx.stagingPlan
   const includePrevTail = opts.includePrevTail !== false
   const sameSceneAsPrev = Boolean(
@@ -1672,7 +1673,7 @@ export function sanitizeRewrittenVideoPrompt(
     if (!hasAnchor) {
       const anchor = opts.language.startsWith('zh')
         ? '参考 @故事板 的多格连续构图、景别切镜与人物走位，'
-        : 'Following the sequential multi-panel framing, cuts, and blocking in @Storyboard, '
+        : '参考 @Storyboard 的多格连续构图、景别切镜与人物走位，'
       text = `${anchor}${text}`
     }
   }
@@ -1796,7 +1797,8 @@ export async function synthesizeDirectorStoryboardPrompt(
   opts: { model?: string | null; configId?: number | null } = {},
 ): Promise<{ storyboard_id: number; image_prompt: string; panel_count: number }> {
   const ctx = await collectStoryboardAssetContext(storyboardId)
-  const isZh = ctx.language.startsWith('zh')
+  const isZh = true
+  const marketLangDirective = buildLanguageDirective(ctx.language)
   const panels = parseSubShotPanels(ctx)
   const layoutDesc = describeStoryboardLayout(ctx.aspectRatio, ctx.panelCount, isZh)
   const charList = ctx.refs.filter(r => r.kind === 'character').map(r => r.description).join('\n')
@@ -1827,9 +1829,10 @@ export async function synthesizeDirectorStoryboardPrompt(
       const tailDataUrl = await readImageAsCompressedDataUrl(ctx.prevTailFrameUrl, { maxWidth: 768, maxHeight: 768, quality: 78 })
       if (tailDataUrl) {
         const cand = visionCandidates[0]
-        const sys = isZh
-          ? '你是顶级电影分镜台本美术指导。请结合附图（上一镜头视频的真实结尾帧）与本镜剧情，输出可直接驱动多参生图模型的「电影级多格连续分镜故事板台本提示词（image_prompt）」：每格包含「镜号 01..N」「景别（特写/近景/中近景/中景/全景，相邻格景别递进）」「底部时间码 HH:MM:SS + 一句凝练场记」与高密度电影构图描写，且镜号 01 必须精准承接附图中上一镜结尾的人物姿态、左右站位与光影。严禁在画面人物区写漫画对话气泡。只输出最终提示词正文。'
-          : 'You are a cinema storyboard art director. Inspect the attached previous shot ending frame and write a studio-grade multi-panel storyboard sheet prompt (image_prompt) with SHOT 01..N, shot scale progression, bottom HH:MM:SS caption bar, and SHOT 01 directly continuing the posture, left/right blocking, and lighting seen in the previous ending frame. No speech bubbles over faces. Output ONLY the prompt.'
+        const sys = [
+          '你是顶级电影分镜台本美术指导。请结合附图（上一镜头视频的真实结尾帧）与本镜剧情，输出可直接驱动多参生图模型的「电影级多格连续分镜故事板台本提示词（image_prompt）」：每格包含「镜号 01..N」「景别（特写/近景/中近景/中景/全景，相邻格景别递进）」「底部时间码 HH:MM:SS + 一句凝练场记」与高密度电影构图描写，且镜号 01 必须精准承接附图中上一镜结尾的人物姿态、左右站位与光影。严禁在画面人物区写漫画对话气泡。全部画面与构图描写必须使用简体中文。只输出最终提示词正文。',
+          marketLangDirective,
+        ].filter(Boolean).join('\n\n')
         const usr = [
           `布局：${layoutDesc}，总时长 ${ctx.storyboard.duration || 8}s，起始时间码 ${formatTimecodeHMS(ctx.episodeStartSec)}`,
           prevNote,
@@ -1861,9 +1864,10 @@ export async function synthesizeDirectorStoryboardPrompt(
   if (finalPrompt === deterministicFallback && textCfg) {
     try {
       const model = opts.model || textCfg.model
-      const sys = isZh
-        ? '你是顶级电影分镜台本美术指导。请将用户提供的分镜描述重写为可直接驱动生图模型的「电影级多格连续分镜故事板台本提示词（image_prompt）」，严格达到电影台本标准：每格包含「镜号 01..N」「景别（特写/近景/中近景/中景/全景，禁止相邻格机械同景别）」「底部时间码 HH:MM:SS + 一句凝练场记」与高密度电影构图描写（含角色完整外观服装锚点、180° 轴线左右站位、景深光影层次），严禁在画面人物区写漫画对话气泡。只输出最终提示词正文，不要解释或代码块。'
-        : 'You are an elite cinema storyboard art director. Rewrite the shot description into a studio-grade multi-panel sequential storyboard sheet prompt (image_prompt). Each panel MUST specify SHOT 01..N, distinct shot scale progression (Close-Up / Medium / Wide), bottom timecode HH:MM:SS + concise 1-line director caption, full character appearance/costume anchors, 180° left/right blocking, and cinematic lighting/DOF. Strictly NO speech bubbles over faces. Output ONLY the final prompt text.'
+      const sys = [
+        '你是顶级电影分镜台本美术指导。请将用户提供的分镜描述重写为可直接驱动生图模型的「电影级多格连续分镜故事板台本提示词（image_prompt）」，严格达到电影台本标准：每格包含「镜号 01..N」「景别（特写/近景/中近景/中景/全景，禁止相邻格机械同景别）」「底部时间码 HH:MM:SS + 一句凝练场记」与高密度电影构图描写（含角色完整外观服装锚点、180° 轴线左右站位、景深光影层次），严禁在画面人物区写漫画对话气泡。全部画面与构图描写必须使用简体中文。只输出最终提示词正文，不要解释或代码块。',
+        marketLangDirective,
+      ].filter(Boolean).join('\n\n')
       const usr = [
         `布局：${layoutDesc}，总时长 ${ctx.storyboard.duration || 8}s，起始时间码 ${formatTimecodeHMS(ctx.episodeStartSec)}`,
         prevNote,
@@ -1904,7 +1908,7 @@ export async function deriveStoryboardStagingPlan(
   is_complex_blocking: boolean
 }> {
   const ctx = await collectStoryboardAssetContext(storyboardId)
-  const isZh = ctx.language.startsWith('zh')
+  const isZh = true
   let plan: StagingPlanSpec = { ...ctx.stagingPlan, is_complex: true }
 
   if (opts.useAi !== false) {
@@ -1996,8 +2000,8 @@ export async function matchEnabledLibrarySkillsForShot(
   const matched: MatchedLibrarySkill[] = []
   const sections: string[] = []
 
-  // 0. 第一优先级：按当前视频模型自动挂载对应的官方提示词指南 Skill（HappyWan / Wan3 / MiniMax H3 / Seedance 2.0 / 2.5）
-  const modelSkill = loadVideoModelPromptSkill(videoCap, ctx.language)
+  // 0. 第一优先级：按当前视频模型自动挂载对应的官方提示词指南 Skill（HappyWan / Wan3 / MiniMax H3 / Seedance 2.0 / 2.5），统一加载中文版
+  const modelSkill = loadVideoModelPromptSkill(videoCap, 'zh')
   if (modelSkill) {
     matched.push({ id: modelSkill.skillId, name: modelSkill.name, references: [] })
     sections.push(modelSkill.formattedPrompt)
@@ -2093,9 +2097,7 @@ export async function matchEnabledLibrarySkillsForShot(
 
   if (!sections.length) return { matched: [], guidancePrompt: '' }
 
-  const header = ctx.language.startsWith('zh')
-    ? '## 已匹配并激活的专业技能指导（仅从用户已开启技能库动态挑选）\n请在不违背上述硬性格式与 @/# 约束的前提下，将以下专业技能的关键法则自然融入视频提示词：'
-    : '## Dynamically Matched Enabled Skills Guidance\nIncorporate the following enabled skill rules naturally into the video_prompt without violating the hard @/# and timecode rules above:'
+  const header = '## 已匹配并激活的专业技能指导（仅从用户已开启技能库动态挑选）\n请在不违背上述硬性格式与 @/# 约束的前提下，将以下专业技能的关键法则自然融入中文视频提示词：'
 
   return {
     matched,
@@ -2226,7 +2228,7 @@ export async function rewriteVideoPromptFromStoryboard(
   if (ctx.storyboard.composedImage) {
     await tryLoadImage(
       ctx.storyboard.composedImage,
-      ctx.language.startsWith('zh') ? '图1: 多格连续分镜故事板（@故事板）' : 'Image 1: Multi-Panel Storyboard Sheet (@Storyboard)',
+      '图1: 多格连续分镜故事板（@故事板）',
       960,
     )
   }
@@ -2234,7 +2236,7 @@ export async function rewriteVideoPromptFromStoryboard(
     const idx = imageEntries.length + 1
     await tryLoadImage(
       ctx.storyboard.blockingImage,
-      ctx.language.startsWith('zh') ? `图${idx}: 《场景与走位设计》站位骨架图（@站位骨架）` : `Image ${idx}: Scene & Blocking Design (@Blocking)`,
+      `图${idx}: 《场景与走位设计》站位骨架图（@站位骨架）`,
       896,
     )
   }
@@ -2242,7 +2244,7 @@ export async function rewriteVideoPromptFromStoryboard(
     const idx = imageEntries.length + 1
     await tryLoadImage(
       ctx.prevTailFrameUrl,
-      ctx.language.startsWith('zh') ? `图${idx}: 上一镜视频真实结尾帧（@上一镜尾帧）` : `Image ${idx}: Previous Shot Video Ending Frame (@PrevTail)`,
+      `图${idx}: 上一镜视频真实结尾帧（@上一镜尾帧）`,
       768,
     )
   }
@@ -2250,7 +2252,7 @@ export async function rewriteVideoPromptFromStoryboard(
     const idx = imageEntries.length + 1
     await tryLoadImage(
       ref.imageUrl,
-      ctx.language.startsWith('zh') ? `图${idx}: ${ref.kind === 'scene' ? '场景' : ref.kind === 'character' ? '角色' : '道具'} @${ref.name}` : `Image ${idx}: ${ref.kind} @${ref.name}`,
+      `图${idx}: ${ref.kind === 'scene' ? '场景' : ref.kind === 'character' ? '角色' : '道具'} @${ref.name}`,
       640,
     )
   }
@@ -2438,8 +2440,22 @@ export async function syncNextShotPromptWithPrevTail(
     }
   }
 
-  // 若当前分镜尚无 video_prompt，直接走全量看图（含上一镜尾帧）生成一次到位
+  // 若当前分镜尚无 video_prompt：已绑定 3D 白模时直接同步白模映射词，否则走全量看图（含上一镜尾帧）生成
   if (!currentPrompt) {
+    if (String(ctx.storyboard.clayVideoUrl || '').trim()) {
+      try {
+        const { syncClaySceneToVideoPrompt } = await import('./clay-render.js')
+        const synced = await syncClaySceneToVideoPrompt(storyboardId)
+        return {
+          storyboard_id: storyboardId,
+          prev_storyboard_id: ctx.prevStoryboard.id,
+          prev_tail_frame_url: ctx.prevTailFrameUrl,
+          video_prompt: synced.video_prompt,
+          used_vision: false,
+          updated: true,
+        }
+      } catch { /* fall through to standard rewrite */ }
+    }
     try {
       const rewritten = await rewriteVideoPromptFromStoryboard(storyboardId, {
         model: opts.visionModel,
@@ -2459,7 +2475,8 @@ export async function syncNextShotPromptWithPrevTail(
     }
   }
 
-  const isZh = ctx.language.startsWith('zh')
+  // 全语种统一使用简体中文前镜尾帧衔接词（@上一镜尾帧 与 @PrevTail 均映射为同一尾帧参考图）
+  const isZh = true
   const sameScene = Boolean(
     (ctx.storyboard.sceneId && ctx.prevStoryboard.sceneId === ctx.storyboard.sceneId)
     || (ctx.storyboard.location && ctx.prevStoryboard.location === ctx.storyboard.location),

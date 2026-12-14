@@ -32,6 +32,10 @@ export interface VideoModelCapability {
   supportsLongTakeMerge: boolean
   /** 长视频模型推荐的连贯长镜甜蜜区间（秒） */
   longTakeSweetSpotSec?: [number, number]
+  /** 绑定 3D 白模预演（@白模预演）时的多切镜长段落黄金区间（秒） */
+  clayPrevisSweetSpotSec?: [number, number]
+  /** 3D 白模预演引擎单段推荐上限（秒） */
+  clayPrevisMaxSec?: number
 }
 
 export function resolveVideoModelCapabilityBySpec(
@@ -52,10 +56,12 @@ export function resolveVideoModelCapabilityBySpec(
       label,
       minDurationSec: 2,
       maxDurationSec: 45,
-      recommendedMaxSec: 22,
+      recommendedMaxSec: 35,
       maxReferenceImages: 50,
       supportsLongTakeMerge: true,
       longTakeSweetSpotSec: [14, 22],
+      clayPrevisSweetSpotSec: [15, 45],
+      clayPrevisMaxSec: 45,
     }
   }
   if (/(?:doubao-)?seedance-2-5/i.test(m)) {
@@ -71,6 +77,8 @@ export function resolveVideoModelCapabilityBySpec(
       maxReferenceImages: 9,
       supportsLongTakeMerge: true,
       longTakeSweetSpotSec: [14, 20],
+      clayPrevisSweetSpotSec: [15, 25],
+      clayPrevisMaxSec: 30,
     }
   }
   if (/(?:doubao-)?seedance-2-0/i.test(m)) {
@@ -114,6 +122,8 @@ export function resolveVideoModelCapabilityBySpec(
       maxReferenceImages: 10,
       supportsLongTakeMerge: true,
       longTakeSweetSpotSec: [14, 20],
+      clayPrevisSweetSpotSec: [15, 25],
+      clayPrevisMaxSec: 30,
     }
   }
   return {
@@ -180,9 +190,9 @@ export function estimateDialogueSpeechSeconds(description?: string | null): Dial
   const text = String(description || '').trim()
   if (!text) return { speechSec: 0, cjkChars: 0, latinWords: 0, subShotCount: 1 }
 
-  const shotMatches = text.match(/【(?:镜头|分镜|画面)\s*\d+】|\[(?:Shot|Panel|镜头)\s*\d+\]|(?:^|\n)\s*(?:Panel|Shot)\s*\d+\s*[:：]/gim)
+  const shotMatches = text.match(/【(?:镜头|子镜|分镜|画面)\s*\d+[^】]*】|\[(?:Shot|Panel|镜头|子镜)\s*\d+[^\]]*\]|\[\d+(?:\.\d+)?s\s*-\s*\d+(?:\.\d+)?s\]|(?:^|\n)\s*(?:Panel|Shot)\s*\d+\s*[:：]/gim)
   const subShotCount = shotMatches?.length
-    ? Math.min(6, Math.max(1, shotMatches.length))
+    ? Math.min(10, Math.max(1, shotMatches.length))
     : Math.min(4, Math.max(1, text.split(/\n+/).map(l => l.trim()).filter(Boolean).length))
 
   const spokenParts: string[] = []
@@ -216,15 +226,26 @@ export function calibrateStoryboardDuration(input: {
   requestedDuration?: number | null
   description?: string | null
   capability: VideoModelCapability
+  clayPrevisMode?: boolean
 }): number {
   const { capability } = input
   const est = estimateDialogueSpeechSeconds(input.description)
   const actingHeadroom = est.speechSec > 0 ? 1.5 : 0
   const speechFloor = est.speechSec > 0 ? Math.ceil(est.speechSec + actingHeadroom) : 0
-  const subShotFloor = est.subShotCount >= 4 ? 10 : est.subShotCount === 3 ? 7 : 4
+  const subShotFloor = est.subShotCount >= 5
+    ? Math.min(18, est.subShotCount * 3)
+    : est.subShotCount === 4 ? 10 : est.subShotCount === 3 ? 7 : 4
   const structuralFloor = est.subShotCount <= 2 && est.speechSec <= 2.5
     ? capability.minDurationSec
     : Math.max(capability.minDurationSec, subShotFloor)
+
+  const useLongClayCeiling = Boolean(
+    capability.supportsLongTakeMerge
+    && (input.clayPrevisMode || est.subShotCount >= 4 || est.speechSec >= 13),
+  )
+  const effectiveRecMax = useLongClayCeiling
+    ? (capability.clayPrevisMaxSec ?? Math.min(30, capability.maxDurationSec))
+    : capability.recommendedMaxSec
 
   const minAllowed = Math.min(capability.maxDurationSec, Math.max(capability.minDurationSec, speechFloor, structuralFloor))
 
@@ -235,7 +256,7 @@ export function calibrateStoryboardDuration(input: {
   }
 
   const natural = Math.round(Math.max(speechFloor, est.subShotCount * 2.4 + 1.2))
-  return Math.min(capability.recommendedMaxSec, Math.max(minAllowed, natural))
+  return Math.min(effectiveRecMax, Math.max(minAllowed, natural))
 }
 
 /**
@@ -245,6 +266,7 @@ export function calibrateStoryboardDuration(input: {
 export function diversifyUniformDurations<T extends { duration?: number | null; description?: string | null }>(
   items: T[],
   capability: VideoModelCapability,
+  opts?: { clayPrevisMode?: boolean },
 ): T[] {
   if (!items.length) return items
 
@@ -254,6 +276,7 @@ export function diversifyUniformDurations<T extends { duration?: number | null; 
       requestedDuration: item.duration,
       description: item.description,
       capability,
+      clayPrevisMode: opts?.clayPrevisMode,
     }),
   }))
 
@@ -273,13 +296,20 @@ export function diversifyUniformDurations<T extends { duration?: number | null; 
     const actingHeadroom = est.speechSec > 0 ? 1.6 : 0
     const speechFloor = est.speechSec > 0 ? Math.ceil(est.speechSec + actingHeadroom) : 0
     const complexityBonus = Math.min(2.5, descLen / 180)
+    const useLongClayCeiling = Boolean(
+      capability.supportsLongTakeMerge
+      && (opts?.clayPrevisMode || est.subShotCount >= 4 || est.speechSec >= 13),
+    )
+    const effectiveRecMax = useLongClayCeiling
+      ? (capability.clayPrevisMaxSec ?? Math.min(30, capability.maxDurationSec))
+      : capability.recommendedMaxSec
     let natural = Math.round((est.speechSec > 0 ? est.speechSec + 1.6 : 0) + est.subShotCount * 2.1 + complexityBonus)
     // 无台词短促反应镜允许下探到 4~6s
     if (est.speechSec === 0 && est.subShotCount <= 2) {
       natural = Math.min(natural, 6)
     }
-    natural = Math.min(capability.recommendedMaxSec, Math.max(capability.minDurationSec, speechFloor, natural))
-    return { item, est, speechFloor, natural, idx }
+    natural = Math.min(effectiveRecMax, Math.max(capability.minDurationSec, speechFloor, natural))
+    return { item, est, speechFloor, natural, effectiveRecMax, idx }
   })
 
   // 相邻无台词强约束分镜若仍同秒，微调 ±1s 增强呼吸感
@@ -290,7 +320,7 @@ export function diversifyUniformDurations<T extends { duration?: number | null; 
       const floor = Math.max(capability.minDurationSec, curr.speechFloor)
       if (curr.natural - 1 >= floor && i % 2 === 1) {
         curr.natural -= 1
-      } else if (curr.natural + 1 <= capability.recommendedMaxSec) {
+      } else if (curr.natural + 1 <= curr.effectiveRecMax) {
         curr.natural += 1
       }
     }

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "pack_version": "1.2.0",
+  "skills": {
+    "blender-clay-render": {
+      "name": "blender-clay-render",
+      "version": "1.2.0"
+    },
+    "happywan-clay-render": {
+      "name": "happywan-clay-render",
+      "version": "0.7.1"
+    },
+    "personal-drama-studio": {
+      "name": "personal-drama-studio",
+      "version": "1.2.0"
+    },
+    "seed-audio-1-5-pe": {
+      "name": "seed-audio-1-5-pe",
+      "version": "0.0.1"
+    }
+  }
+}

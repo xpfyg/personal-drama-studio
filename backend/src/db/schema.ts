@@ -147,6 +147,8 @@ export const storyboards = sqliteTable('storyboards', {
   composedImage: text('composed_image'),
   blockingImage: text('blocking_image'),
   stagingJson: text('staging_json'),
+  clayVideoUrl: text('clay_video_url'),
+  claySceneJson: text('clay_scene_json'),
   firstFrameImage: text('first_frame_image'),
   lastFrameImage: text('last_frame_image'),
   referenceImages: text('reference_images'),
@@ -408,4 +410,121 @@ export const assistantMessages = sqliteTable('assistant_messages', {
   reasoningText: text('reasoning_text'),
   costJson: text('cost_json'),
   createdAt: text('created_at').notNull(),
+})
+
+// 替换工作室（Replace Studio）独立模块表
+export const replaceProjects = sqliteTable('replace_projects', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  title: text('title').notNull(),
+  sourcePath: text('source_path'),
+  sourceAudioPath: text('source_audio_path'),
+  posterPath: text('poster_path'),
+  durationSec: real('duration_sec'),
+  fps: real('fps'),
+  width: integer('width'),
+  height: integer('height'),
+  aspectRatio: text('aspect_ratio'),
+  hasAudio: integer('has_audio', { mode: 'boolean' }).default(false),
+  settingsJson: text('settings_json'),
+  jobJson: text('job_json'),
+  exportPath: text('export_path'),
+  exportZipPath: text('export_zip_path'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const replaceEpisodes = sqliteTable('replace_episodes', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  episodeNo: integer('episode_no').notNull().default(1),
+  title: text('title').notNull(),
+  sourcePath: text('source_path'),
+  sourceAudioPath: text('source_audio_path'),
+  posterPath: text('poster_path'),
+  durationSec: real('duration_sec'),
+  fps: real('fps'),
+  width: integer('width'),
+  height: integer('height'),
+  aspectRatio: text('aspect_ratio'),
+  hasAudio: integer('has_audio', { mode: 'boolean' }).default(false),
+  exportPath: text('export_path'),
+  exportZipPath: text('export_zip_path'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const replaceSegments = sqliteTable('replace_segments', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  episodeId: integer('episode_id'),
+  idx: integer('idx').notNull(),
+  startSec: real('start_sec').notNull(),
+  endSec: real('end_sec').notNull(),
+  clipPath: text('clip_path'),
+  keyframePath: text('keyframe_path'),
+  sceneId: integer('scene_id'),
+  sceneOverrideMode: text('scene_override_mode').default('inherit'), // 'inherit' | 'keep_original' | 'custom'
+  subShotsJson: text('sub_shots_json'),
+  bindingsJson: text('bindings_json'),
+  promptExtra: text('prompt_extra'),
+  skipKeyframe: integer('skip_keyframe', { mode: 'boolean' }).default(false),
+  adoptedKeyframeTakeId: integer('adopted_keyframe_take_id'),
+  adoptedVideoTakeId: integer('adopted_video_take_id'),
+  selected: integer('selected', { mode: 'boolean' }).default(true),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const replaceCharacters = sqliteTable('replace_characters', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  name: text('name').notNull(),
+  thumbPath: text('thumb_path'),
+  originalAppearance: text('original_appearance'),
+  defaultOrientation: text('default_orientation').default('front'),
+  appearancesJson: text('appearances_json'),
+  replaceEnabled: integer('replace_enabled', { mode: 'boolean' }).default(true),
+  targetImagePath: text('target_image_path'),
+  targetDescription: text('target_description'),
+  targetOrigin: text('target_origin'), // 'upload' | 'generated' | 'library'
+  libraryCharacterId: integer('library_character_id'),
+  targetTaskId: integer('target_task_id'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const replaceScenes = sqliteTable('replace_scenes', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  name: text('name').notNull(),
+  thumbPath: text('thumb_path'),
+  originalDescription: text('original_description'),
+  replaceEnabled: integer('replace_enabled', { mode: 'boolean' }).default(false),
+  targetImagePath: text('target_image_path'),
+  targetDescription: text('target_description'),
+  targetOrigin: text('target_origin'), // 'upload' | 'generated' | 'library'
+  librarySceneId: integer('library_scene_id'),
+  targetTaskId: integer('target_task_id'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const replaceTakes = sqliteTable('replace_takes', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  episodeId: integer('episode_id'),
+  segmentId: integer('segment_id').notNull(),
+  kind: text('kind').notNull(), // 'keyframe' | 'video'
+  sysTaskId: integer('sys_task_id'),
+  status: text('status').notNull().default('queued'), // 'queued' | 'processing' | 'completed' | 'failed' | 'mismatch'
+  prompt: text('prompt'),
+  rawPath: text('raw_path'),
+  normalizedPath: text('normalized_path'),
+  actualDurationSec: real('actual_duration_sec'),
+  durationFix: text('duration_fix'), // 'trim' | 'stretch' | 'mismatch'
+  costJson: text('cost_json'),
+  qaJson: text('qa_json'),
+  errorMsg: text('error_msg'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
 })

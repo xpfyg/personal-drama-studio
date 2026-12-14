@@ -73,6 +73,67 @@ export class InternalStudioClient {
     return await fetch(`${baseUrl}${normalized}`, init)
   }
 
+  async requestRaw(
+    method: string,
+    apiPath: string,
+    body?: any,
+    timeoutMs: number | null = null,
+    abortSignal?: AbortSignal,
+  ): Promise<Response> {
+    const pathWithPrefix = apiPath.startsWith('/api/v1')
+      ? apiPath
+      : `/api/v1${apiPath.startsWith('/') ? apiPath : `/${apiPath}`}`
+    return this.dispatch(method, pathWithPrefix, body, timeoutMs, abortSignal)
+  }
+
+  private async readResponseText(resp: Response, abortSignal?: AbortSignal): Promise<string> {
+    if (!abortSignal || !resp.body) {
+      if (abortSignal?.aborted) {
+        const err = new Error('任务已被用户中止')
+        err.name = 'AbortError'
+        throw err
+      }
+      return await resp.text()
+    }
+    if (abortSignal.aborted) {
+      try { await resp.body.cancel() } catch { /* ignore */ }
+      const err = new Error('任务已被用户中止')
+      err.name = 'AbortError'
+      throw err
+    }
+
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let out = ''
+    let aborted = false
+    const onAbort = () => {
+      aborted = true
+      void reader.cancel().catch(() => {})
+    }
+    abortSignal.addEventListener('abort', onAbort, { once: true })
+    try {
+      while (true) {
+        if (aborted || abortSignal.aborted) {
+          const err = new Error('任务已被用户中止')
+          err.name = 'AbortError'
+          throw err
+        }
+        const { done, value } = await reader.read()
+        if (aborted || abortSignal.aborted) {
+          const err = new Error('任务已被用户中止')
+          err.name = 'AbortError'
+          throw err
+        }
+        if (done) break
+        if (value) out += decoder.decode(value, { stream: true })
+      }
+      out += decoder.decode()
+      return out
+    } finally {
+      abortSignal.removeEventListener('abort', onAbort)
+    }
+  }
+
   async request<T = any>(
     method: string,
     apiPath: string,
@@ -84,7 +145,7 @@ export class InternalStudioClient {
       ? apiPath
       : `/api/v1${apiPath.startsWith('/') ? apiPath : `/${apiPath}`}`
     const resp = await this.dispatch(method, pathWithPrefix, body, timeoutMs, abortSignal)
-    const text = await resp.text()
+    const text = await this.readResponseText(resp, abortSignal)
     let json: any = null
     try {
       json = JSON.parse(text)
@@ -112,7 +173,7 @@ export class InternalStudioClient {
       const t = await resp.text()
       throw new InternalApiError(`Agent ${agentType} 请求失败 (${resp.status}): ${t.slice(0, 240)}`, resp.status)
     }
-    const raw = await resp.text()
+    const raw = await this.readResponseText(resp, abortSignal)
     let finalText = ''
     const toolCalls: string[] = []
     for (const block of raw.split('\n\n')) {

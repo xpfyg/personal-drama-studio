@@ -84,6 +84,7 @@ const analyzeEpisodeClips = createTool({
       subtitle_count: timeline.subtitles.length,
       clips: timeline.videoClips.map((c, idx) => {
         const sb = sbById.get(c.storyboardId)
+        const qr = qaReport[idx]
         const bgmHint = sb?.bgmPrompt || ''
         const sceneCtx = [sb?.title, sb?.location, sb?.atmosphere, sb?.description, sb?.result].filter(Boolean).join(' ')
         return {
@@ -102,8 +103,21 @@ const analyzeEpisodeClips = createTool({
           transition_in: c.transitionIn,
           qa_verdict: c.qaVerdict,
           qa_note: c.qaNote,
-          available_takes_count: qaReport[idx]?.availableTakes?.length || 1,
-          dialogue_lines: qaReport[idx]?.expectedDialogue?.map(d => d.text) || [],
+          // 完整拉片探针时间戳信号（供精剪师做精确气口、删伪切镜与 J/L-Cut 决策）
+          vocal_bursts: qr?.vocalBursts || [],
+          freeze_windows: qr?.freezeWindows || [],
+          internal_scene_cuts: qr?.internalSceneCuts || [],
+          orphan_tail_cut_sec: qr?.orphanTailCutSec ?? null,
+          asr_source: qr?.asrSource || 'none',
+          vlm_visual_score: qr?.vlmVisualScore ?? null,
+          vlm_note: qr?.vlmNote ?? null,
+          available_takes_count: qr?.availableTakes?.length || 1,
+          available_takes: (qr?.availableTakes || []).map(t => ({
+            task_id: t.taskId,
+            created_at: t.createdAt,
+            is_current: t.isCurrent,
+          })),
+          dialogue_lines: qr?.expectedDialogue?.map(d => d.text) || [],
         }
       }),
       draft_bgm_clips: timeline.bgmClips.map(b => ({
@@ -201,21 +215,54 @@ const listOrGenerateBgm = createTool({
   },
 })
 
+const transitionEnum = z.enum([
+  'cut', 'fade_black', 'flash_white', 'blur_in', 'zoom_in',
+  'dissolve', 'wipe_left', 'wipe_right', 'slide_left', 'slide_right', 'circle_open',
+])
+
+const keyframeSchema = z.object({
+  offset: z.number().min(0).max(1),
+  scale: z.number().min(1).max(2.4),
+  x: z.number().min(-50).max(50).optional(),
+  y: z.number().min(-50).max(50).optional(),
+  opacity: z.number().min(0).max(1).optional(),
+})
+
+const clipEditSchema = z.object({
+  storyboard_id: z.number(),
+  in_sec: z.number().optional(),
+  out_sec: z.number().optional(),
+  speed: z.number().optional(),
+  volume: z.number().optional(),
+  reverse: z.boolean().optional().describe('是否倒放本镜视频与原声'),
+  mirror: z.boolean().optional().describe('是否水平镜像翻转（救 AIGC 左右跳轴）'),
+  freeze_tail_sec: z.number().optional().describe('片尾定格延长秒数（0~5s，专救压轴钩子收太急）'),
+  keyframes: z.array(keyframeSchema).optional().describe('多点自由关键帧变换（offset 0~1, scale 1.0~2.4, x/y -50~50, opacity 0~1）'),
+  brightness: z.number().optional().describe('亮度微调 -0.35~0.35'),
+  contrast: z.number().optional().describe('对比度 0.6~1.6'),
+  saturation: z.number().optional().describe('饱和度 0~2.0'),
+  temperature: z.number().optional().describe('色温 3500~9500K（默认 6500）'),
+  deflicker: z.boolean().optional().describe('AIGC 帧间去频闪稳光'),
+  audio_lead_in_sec: z.number().optional().describe('J-Cut：原声提前进入上一镜的秒数（0~1.5s）'),
+  audio_tail_out_sec: z.number().optional().describe('L-Cut：原声延续覆盖下一镜的秒数（0~2.0s，常用于删跳切废画面但保留连续人声）'),
+  transition_in: transitionEnum.optional(),
+  transition_sec: z.number().optional(),
+  video_effect: z.enum(['none', 'shake', 'pulse_zoom', 'slow_push', 'vignette_dark']).optional(),
+  effect_intensity: z.number().optional(),
+  qa_note: z.string().optional(),
+})
+
 const saveEpisodeTimeline = createTool({
   id: 'save_episode_timeline',
-  description: '微调并保存当前集的精剪时间线（可覆盖各镜头的入出点 in_sec/out_sec、倍速 speed、转场 transition_in、审片说明 qa_note、字幕样式与分段 BGM 轨），自动重算主时间轴和字幕对齐。',
+  description: '微调并保存当前集的精剪时间线（支持入出点、倍速、视频倒放、水平镜像救跳轴、片尾定格延长、多点关键帧运镜、调色去频闪、J-Cut/L-Cut 声画分离、11种语义转场与双镜xfade叠化、画面微特效、片段重排/拆镜插过渡镜、分段 BGM 与抽空、SFX 卡点、响度标准化与微锐化），自动重算主时间轴和字幕对齐。',
   inputSchema: z.object({
     subtitle_preset: z.enum(['comic_cinema', 'drama_karaoke', 'clean_minimal']).optional(),
     burn_subtitles: z.boolean().optional(),
     enable_ducking: z.boolean().optional(),
-    clip_overrides: z.array(z.object({
-      storyboard_id: z.number(),
-      in_sec: z.number().optional(),
-      out_sec: z.number().optional(),
-      speed: z.number().optional(),
-      transition_in: z.enum(['cut', 'fade_black']).optional(),
-      qa_note: z.string().optional(),
-    })).optional(),
+    loudnorm: z.boolean().optional(),
+    sharpen: z.number().optional(),
+    clip_overrides: z.array(clipEditSchema).optional(),
+    clip_sequence: z.array(clipEditSchema).optional().describe('可选：按新顺序重组整集视频轨（支持倒叙 Cold Open、调换压轴顺序、或将同一分镜拆成两段并在中间插入过渡/反应镜）'),
     bgm_segments: z.array(z.object({
       bgm_id: z.number(),
       start_sec: z.number(),
@@ -251,20 +298,60 @@ const saveEpisodeTimeline = createTool({
     if (input.subtitle_preset) spec.subtitlePreset = input.subtitle_preset
     if (typeof input.burn_subtitles === 'boolean') spec.burnSubtitles = input.burn_subtitles
     if (typeof input.enable_ducking === 'boolean') spec.ducking = { ...spec.ducking, enabled: input.enable_ducking }
+    if (typeof input.loudnorm === 'boolean') spec.loudnorm = input.loudnorm
+    if (typeof input.sharpen === 'number') spec.sharpen = input.sharpen
 
-    if (input.clip_overrides?.length) {
+    const applyClipPatch = (base: EpisodeTimelineSpec['videoClips'][number], ov: z.infer<typeof clipEditSchema>, idx?: number) => ({
+      ...base,
+      ...(typeof idx === 'number' ? { id: `clip-sb-${base.storyboardId}-${idx}` } : {}),
+      ...(typeof ov.in_sec === 'number' ? { inSec: ov.in_sec } : {}),
+      ...(typeof ov.out_sec === 'number' ? { outSec: ov.out_sec } : {}),
+      ...(typeof ov.speed === 'number' ? { speed: ov.speed } : {}),
+      ...(typeof ov.volume === 'number' ? { volume: ov.volume } : {}),
+      ...(typeof ov.reverse === 'boolean' ? { reverse: ov.reverse } : {}),
+      ...(typeof ov.mirror === 'boolean' ? { mirror: ov.mirror } : {}),
+      ...(typeof ov.freeze_tail_sec === 'number' ? { freezeTailSec: ov.freeze_tail_sec } : {}),
+      ...(Array.isArray(ov.keyframes) ? { keyframes: ov.keyframes.map(k => ({ offset: k.offset, scale: k.scale, x: k.x ?? 0, y: k.y ?? 0, opacity: k.opacity ?? 1 })) } : {}),
+      ...(typeof ov.brightness === 'number' ? { brightness: ov.brightness } : {}),
+      ...(typeof ov.contrast === 'number' ? { contrast: ov.contrast } : {}),
+      ...(typeof ov.saturation === 'number' ? { saturation: ov.saturation } : {}),
+      ...(typeof ov.temperature === 'number' ? { temperature: ov.temperature } : {}),
+      ...(typeof ov.deflicker === 'boolean' ? { deflicker: ov.deflicker } : {}),
+      ...(typeof ov.audio_lead_in_sec === 'number' ? { audioLeadInSec: ov.audio_lead_in_sec } : {}),
+      ...(typeof ov.audio_tail_out_sec === 'number' ? { audioTailOutSec: ov.audio_tail_out_sec } : {}),
+      ...(ov.transition_in
+        ? {
+            transitionIn: ov.transition_in,
+            transitionSec: ov.transition_in === 'cut' ? 0 : (typeof ov.transition_sec === 'number' ? ov.transition_sec : 0.28),
+          }
+        : typeof ov.transition_sec === 'number'
+          ? { transitionSec: ov.transition_sec }
+          : {}),
+      ...(ov.video_effect ? { videoEffect: ov.video_effect } : {}),
+      ...(typeof ov.effect_intensity === 'number' ? { effectIntensity: ov.effect_intensity } : {}),
+      ...(ov.qa_note ? { qaNote: ov.qa_note } : {}),
+    })
+
+    if (input.clip_sequence?.length) {
+      const baseBySb = new Map<number, EpisodeTimelineSpec['videoClips'][number]>()
+      for (const clip of spec.videoClips) {
+        if (!baseBySb.has(clip.storyboardId)) baseBySb.set(clip.storyboardId, clip)
+      }
+      const rebuilt = input.clip_sequence
+        .map((item, idx) => {
+          const base = baseBySb.get(item.storyboard_id)
+          if (!base) return null
+          return applyClipPatch(base, item, idx)
+        })
+        .filter(Boolean) as EpisodeTimelineSpec['videoClips']
+      if (rebuilt.length > 0) {
+        spec.videoClips = rebuilt
+      }
+    } else if (input.clip_overrides?.length) {
       const overrideMap = new Map(input.clip_overrides.map(o => [o.storyboard_id, o]))
       spec.videoClips = spec.videoClips.map(clip => {
         const ov = overrideMap.get(clip.storyboardId)
-        if (!ov) return clip
-        return {
-          ...clip,
-          ...(typeof ov.in_sec === 'number' ? { inSec: ov.in_sec } : {}),
-          ...(typeof ov.out_sec === 'number' ? { outSec: ov.out_sec } : {}),
-          ...(typeof ov.speed === 'number' ? { speed: ov.speed } : {}),
-          ...(ov.transition_in ? { transitionIn: ov.transition_in, transitionSec: ov.transition_in === 'fade_black' ? 0.25 : 0 } : {}),
-          ...(ov.qa_note ? { qaNote: ov.qa_note } : {}),
-        }
+        return ov ? applyClipPatch(clip, ov) : clip
       })
     }
 
