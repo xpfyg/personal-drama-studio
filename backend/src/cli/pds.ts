@@ -160,6 +160,68 @@ class StudioClient {
     return json as T
   }
 
+  async requestText(method: string, apiPath: string, timeoutMs = 60_000): Promise<string> {
+    const url = `${this.baseUrl}/api/v1${apiPath.startsWith('/') ? apiPath : `/${apiPath}`}`
+    const resp = await fetch(url, {
+      method,
+      headers: this.headers(false),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const text = await resp.text()
+    if (!resp.ok) {
+      let json: any = null
+      try { json = JSON.parse(text) } catch {}
+      const msg = json?.message || json?.error || text.slice(0, 300) || `HTTP ${resp.status}`
+      throw new ApiError(msg, resp.status, json)
+    }
+    return text
+  }
+
+  async uploadMultipartFile<T = any>(
+    apiPath: string,
+    absFilePath: string,
+    fieldName = 'file',
+    timeoutMs = 600_000,
+  ): Promise<T> {
+    const url = `${this.baseUrl}/api/v1${apiPath.startsWith('/') ? apiPath : `/${apiPath}`}`
+    const blob = await fs.openAsBlob(absFilePath)
+    const form = new FormData()
+    form.append(fieldName, blob, path.basename(absFilePath))
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: this.headers(false),
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const text = await resp.text()
+    let json: any = null
+    try { json = JSON.parse(text) } catch {}
+    if (!resp.ok) {
+      const msg = json?.message || json?.error || text.slice(0, 300) || `HTTP ${resp.status}`
+      throw new ApiError(msg, resp.status, json)
+    }
+    if (json && typeof json === 'object' && 'data' in json) {
+      return json.data as T
+    }
+    return json as T
+  }
+
+  async downloadStaticFile(relPath: string, destAbsPath: string, timeoutMs = 300_000): Promise<void> {
+    const cleanRel = relPath.replace(/^\/+/, '').replace(/^storage\//, '')
+    const url = `${this.baseUrl}/static/${cleanRel}`
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: this.headers(false),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!resp.ok) {
+      throw new ApiError(`下载文件失败 (${resp.status}): ${url}`, resp.status)
+    }
+    const buf = Buffer.from(await resp.arrayBuffer())
+    fs.mkdirSync(path.dirname(destAbsPath), { recursive: true })
+    fs.writeFileSync(destAbsPath, buf)
+  }
+
   async streamAgent(agentType: string, payload: Record<string, any>): Promise<{ text: string; toolCalls: string[] }> {
     const url = `${this.baseUrl}/api/v1/agent/${agentType}/stream`
     const resp = await fetch(url, {
@@ -262,13 +324,13 @@ async function handleDoctor(client: StudioClient) {
   const bgmTracks = await client.request<any[]>('GET', '/timeline/bgm')
   const sfxTracks = await client.request<any[]>('GET', '/timeline/sfx').catch(() => [])
   const voiceTracks = await client.request<any[]>('GET', '/voice-library').catch(() => [])
-  const byType: Record<string, any[]> = { text: [], image: [], video: [], tts: [], music: [] }
+  const byType: Record<string, any[]> = { text: [], image: [], video: [], audio: [], tts: [], music: [] }
   for (const c of configs) {
     if (byType[c.service_type]) byType[c.service_type].push(c)
   }
 
   const probes: Record<string, any> = {}
-  for (const stype of ['text', 'image', 'video', 'tts', 'music']) {
+  for (const stype of ['text', 'image', 'video', 'audio', 'tts', 'music']) {
     const active = byType[stype].filter(c => c.is_active).sort((a, b) => (b.priority || 0) - (a.priority || 0))[0]
     if (!active) {
       probes[stype] = { configured: false, active: false }
@@ -312,15 +374,23 @@ async function handleDoctor(client: StudioClient) {
 
   const hasExplicitSeedModel = (c: any) => Array.isArray(c?.model) && c.model.some((m: any) => /seed-audio/i.test(String(m || '')))
   const seedCfg = configs
-    .filter(c => c.provider === 'volcengine' && (c.service_type === 'tts' || c.service_type === 'music') && Boolean(c.is_active))
+    .filter(c =>
+      (c.service_type === 'audio' || c.service_type === 'tts' || c.service_type === 'music')
+      && Boolean(c.is_active)
+      && (c.provider === 'volcengine' || hasExplicitSeedModel(c)),
+    )
     .sort((a, b) => {
       const prioDiff = (b.priority || 0) - (a.priority || 0)
       if (prioDiff !== 0) return prioDiff
+      const directDiff = Number(b.provider === 'volcengine') - Number(a.provider === 'volcengine')
+      if (directDiff !== 0) return directDiff
       return Number(hasExplicitSeedModel(b)) - Number(hasExplicitSeedModel(a))
     })[0]
 
   let seedAudio15: Record<string, any> = { configured: false, available: false }
   if (seedCfg) {
+    const isDirectVolc = seedCfg.provider === 'volcengine'
+    const seedMode = isDirectVolc ? 'direct_volcengine' : 'openai_metadata_passthrough'
     const seedModels: string[] = Array.isArray(seedCfg.model) ? seedCfg.model.map((m: any) => String(m || '')).filter(Boolean) : []
     const seedModel = seedModels.find(m => /seed-audio/i.test(m)) || seedModels[0] || 'doubao-seed-audio-1-5-261128'
     const reused = probes[seedCfg.service_type]
@@ -328,6 +398,9 @@ async function handleDoctor(client: StudioClient) {
       seedAudio15 = {
         configured: true,
         available: Boolean(reused.ok),
+        mode: seedMode,
+        supports_reference_audio: true,
+        supports_subtitles: true,
         config_id: seedCfg.id,
         config_name: seedCfg.name,
         service_type: seedCfg.service_type,
@@ -352,6 +425,9 @@ async function handleDoctor(client: StudioClient) {
         seedAudio15 = {
           configured: true,
           available: ok,
+          mode: seedMode,
+          supports_reference_audio: true,
+          supports_subtitles: true,
           config_id: seedCfg.id,
           config_name: seedCfg.name,
           service_type: seedCfg.service_type,
@@ -367,6 +443,9 @@ async function handleDoctor(client: StudioClient) {
         seedAudio15 = {
           configured: true,
           available: false,
+          mode: seedMode,
+          supports_reference_audio: true,
+          supports_subtitles: true,
           config_id: seedCfg.id,
           config_name: seedCfg.name,
           service_type: seedCfg.service_type,
@@ -418,7 +497,7 @@ async function handleConfigSetDefault(client: StudioClient, flags: Record<string
   const model = flagStr(flags, 'model')?.trim()
   const configId = flagNum(flags, 'config')
   if (!serviceType || !model) {
-    throw new Error('请指定 --type <text|image|video|tts|music> 与 --model <modelId>')
+    throw new Error('请指定 --type <text|image|video|audio|tts|music> 与 --model <modelId>')
   }
 
   const allConfigs = await client.request<any[]>('GET', `/ai-configs?service_type=${encodeURIComponent(serviceType)}`)
@@ -1185,6 +1264,628 @@ function flagJson(flags: Record<string, string | boolean>, key: string): any {
   return JSON.parse(text)
 }
 
+const TRANSLATE_SUPPORTED_LANGUAGES = [
+  { code: 'en', label: 'English（英语）' },
+  { code: 'es', label: 'Español（西班牙语）' },
+  { code: 'ja', label: '日本語（日语）' },
+  { code: 'ko', label: '한국어（韩语）' },
+  { code: 'id', label: 'Bahasa Indonesia（印尼语）' },
+  { code: 'th', label: 'ไทย（泰语）' },
+  { code: 'vi', label: 'Tiếng Việt（越南语）' },
+  { code: 'pt', label: 'Português（葡萄牙语）' },
+  { code: 'fr', label: 'Français（法语）' },
+  { code: 'de', label: 'Deutsch（德语）' },
+  { code: 'ar', label: 'العربية（阿拉伯语）' },
+  { code: 'ru', label: 'Русский（俄语）' },
+  { code: 'zh', label: '中文（普通话）' },
+]
+
+function isLocalClientUrl(baseUrl: string): boolean {
+  try {
+    const u = new URL(baseUrl)
+    return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1'
+  } catch {
+    return false
+  }
+}
+
+function resolveLocalDataAbsPath(relPath?: string | null): string | null {
+  if (!relPath || typeof relPath !== 'string') return null
+  if (path.isAbsolute(relPath)) return fs.existsSync(relPath) ? relPath : null
+  const clean = relPath.replace(/^\/+/, '')
+  const direct = path.join(resolvedDataDir, clean)
+  if (fs.existsSync(direct)) return direct
+  const underStorage = path.join(resolvedDataDir, 'storage', clean)
+  if (fs.existsSync(underStorage)) return underStorage
+  return null
+}
+
+function enrichDubPaths(dub: any) {
+  if (!dub || typeof dub !== 'object') return dub
+  return {
+    ...dub,
+    dubbed_video_abs_path: resolveLocalDataAbsPath(dub.dubbed_video_path),
+    dubbed_audio_abs_path: resolveLocalDataAbsPath(dub.dubbed_audio_path),
+    target_srt_abs_path: resolveLocalDataAbsPath(dub.target_srt_path),
+    source_srt_abs_path: resolveLocalDataAbsPath(dub.source_srt_path),
+    ass_abs_path: resolveLocalDataAbsPath(dub.ass_path),
+  }
+}
+
+function parseTranslateGlossary(flags: Record<string, string | boolean>): Array<{ src: string; dst: string }> | undefined {
+  const glossaryFile = flagStr(flags, 'glossary-file')
+  let raw: any
+  if (glossaryFile) {
+    raw = JSON.parse(fs.readFileSync(path.resolve(glossaryFile), 'utf8'))
+  } else if (flagStr(flags, 'glossary')) {
+    raw = flagJson(flags, 'glossary')
+  } else {
+    return undefined
+  }
+  if (!Array.isArray(raw)) {
+    throw new Error('术语表必须是 JSON 数组，格式如 [{"src":"林风","dst":"Lin Feng"}]')
+  }
+  return raw
+    .map((item: any) => ({
+      src: String(item?.src || '').trim(),
+      dst: String(item?.dst || '').trim(),
+    }))
+    .filter(item => item.src && item.dst)
+}
+
+async function resolveTranslateAudioConfigId(
+  client: StudioClient,
+  flags: Record<string, string | boolean>,
+): Promise<number | undefined> {
+  const explicitId = flagNum(flags, 'audio-config')
+  if (explicitId && Number.isInteger(explicitId) && explicitId > 0) {
+    return explicitId
+  }
+  const channel = flagStr(flags, 'channel')?.trim().toLowerCase()
+  if (!channel) return undefined
+  if (channel !== 'direct' && channel !== 'relay') {
+    throw new Error(`--channel 仅支持 direct（官方直连）或 relay（中转站），当前收到: ${channel}`)
+  }
+  const assets = await client.request<any>('GET', '/replace/library/assets')
+  const configs: any[] = Array.isArray(assets?.seed_audio_configs) ? assets.seed_audio_configs : []
+  const matching = configs.filter(c => c?.supports_video_dubbing && c?.channel_type === channel)
+  const picked = matching.find(c => c?.is_active) || matching[0]
+  if (!picked) {
+    const label = channel === 'direct' ? '官方直连（火山方舟）' : '中转站（OpenAI 兼容网关）'
+    throw new Error(`未找到已配置的 SeedAudio 1.5 ${label}线路，请先运行 ./pds translate models --json 查看可用线路或在工作台「设置 → 音频模型」配置。`)
+  }
+  return Number(picked.id)
+}
+
+async function resolveTranslateEpisodeId(
+  client: StudioClient,
+  projectId: number,
+  explicitEpisodeId?: number,
+): Promise<number> {
+  if (explicitEpisodeId && Number.isInteger(explicitEpisodeId) && explicitEpisodeId > 0) {
+    return explicitEpisodeId
+  }
+  const detail = await client.request<any>('GET', `/replace/${projectId}`)
+  const activeId = Number(detail?.active_episode?.id || detail?.episodes?.[0]?.id)
+  if (!Number.isInteger(activeId) || activeId <= 0) {
+    throw new Error(`视频翻译项目 #${projectId} 未找到可用剧集`)
+  }
+  return activeId
+}
+
+async function resolveTranslateDubId(
+  client: StudioClient,
+  projectId: number,
+  flags: Record<string, string | boolean>,
+  fallbackArg?: string,
+): Promise<{ dubId: number; episodeId?: number }> {
+  const explicitDub = flagNum(flags, 'dub') || (fallbackArg ? Number(fallbackArg) : undefined)
+  if (explicitDub && Number.isInteger(explicitDub) && explicitDub > 0) {
+    return { dubId: explicitDub, episodeId: flagNum(flags, 'episode') }
+  }
+  const lang = flagStr(flags, 'lang')?.trim().toLowerCase()
+  const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
+  const detail = await client.request<any>('GET', `/replace/${projectId}?episode_id=${epId}`)
+  const dubs: any[] = Array.isArray(detail?.dubs) ? detail.dubs : []
+  const matched = lang
+    ? dubs.find(d => String(d?.target_language || '').toLowerCase() === lang)
+    : dubs[0]
+  if (!matched?.id) {
+    throw new Error(
+      lang
+        ? `项目 #${projectId} 剧集 #${epId} 未找到语种为 ${lang} 的译制轨`
+        : `请通过 --dub <dubId> 或 --lang <code> 指定译制轨`,
+    )
+  }
+  return { dubId: Number(matched.id), episodeId: epId }
+}
+
+async function waitForDubCompletion(
+  client: StudioClient,
+  projectId: number,
+  episodeId: number,
+  dubId: number,
+  timeoutSec = 900,
+): Promise<any> {
+  const deadline = Date.now() + Math.max(30, timeoutSec) * 1000
+  while (Date.now() < deadline) {
+    const detail = await client.request<any>('GET', `/replace/${projectId}?episode_id=${episodeId}`)
+    const dubs: any[] = Array.isArray(detail?.dubs) ? detail.dubs : []
+    const row = dubs.find(d => Number(d?.id) === dubId)
+    if (!row) {
+      throw new Error(`译制轨 #${dubId} 不存在`)
+    }
+    const status = String(row.status || '').toLowerCase()
+    if (status === 'completed') {
+      return enrichDubPaths(row)
+    }
+    if (status === 'failed') {
+      throw new Error(row.error_msg || `译制轨 #${dubId} (${row.target_language}) 执行失败`)
+    }
+    await sleep(3000)
+  }
+  throw new Error(`等待译制轨 #${dubId} 超时（超过 ${timeoutSec} 秒）`)
+}
+
+async function copyOrDownloadStorageFile(
+  client: StudioClient,
+  relPath: string,
+  destPath: string,
+): Promise<string> {
+  const absDest = path.resolve(destPath)
+  fs.mkdirSync(path.dirname(absDest), { recursive: true })
+  const localAbs = resolveLocalDataAbsPath(relPath)
+  if (localAbs) {
+    fs.copyFileSync(localAbs, absDest)
+    return absDest
+  }
+  await client.downloadStaticFile(relPath, absDest)
+  return absDest
+}
+
+async function handleTranslateCommand(
+  client: StudioClient,
+  sub: string | undefined,
+  arg3: string | undefined,
+  flags: Record<string, string | boolean>,
+): Promise<any> {
+  if (!sub || sub === 'help') {
+    printHelp()
+    return { ok: true }
+  }
+
+  if (sub === 'models' || sub === 'channels') {
+    const assets = await client.request<any>('GET', '/replace/library/assets')
+    const configs: any[] = Array.isArray(assets?.seed_audio_configs) ? assets.seed_audio_configs : []
+    return {
+      seed_audio_configs: configs,
+      direct_available: configs.some(c => c?.supports_video_dubbing && c?.channel_type === 'direct'),
+      relay_available: configs.some(c => c?.supports_video_dubbing && c?.channel_type === 'relay'),
+      media_relay_ready: Boolean(assets?.media_relay_ready),
+      supported_languages: TRANSLATE_SUPPORTED_LANGUAGES,
+    }
+  }
+
+  if (sub === 'list') {
+    const res = await client.request<any>('GET', '/replace')
+    const allItems: any[] = Array.isArray(res?.items) ? res.items : []
+    const items = flagBool(flags, 'all')
+      ? allItems
+      : allItems.filter(p => p?.project_type === 'video_translate')
+    return { items, total: items.length }
+  }
+
+  if (sub === 'create') {
+    const title = flagStr(flags, 'title') || arg3 || `视频翻译项目 ${new Date().toLocaleDateString('zh-CN')}`
+    const glossary = parseTranslateGlossary(flags)
+    const audioConfigId = await resolveTranslateAudioConfigId(client, flags)
+    const settings: Record<string, any> = {}
+    if (glossary) settings.translationGlossary = glossary
+    if (audioConfigId) settings.audioConfigId = audioConfigId
+    return await client.request<any>('POST', '/replace', {
+      project_type: 'video_translate',
+      title,
+      ...(Object.keys(settings).length ? { settings } : {}),
+    })
+  }
+
+  if (sub === 'get' || sub === 'status') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请指定项目 ID（--project <id> 或位置参数）')
+    }
+    const epId = flagNum(flags, 'episode')
+    const detail = await client.request<any>('GET', `/replace/${projectId}${epId ? `?episode_id=${epId}` : ''}`)
+    return {
+      ...detail,
+      dubs: Array.isArray(detail?.dubs) ? detail.dubs.map(enrichDubPaths) : [],
+    }
+  }
+
+  if (sub === 'delete') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请指定要删除的项目 ID（--project <id> 或位置参数）')
+    }
+    return await client.request<any>('DELETE', `/replace/${projectId}`)
+  }
+
+  if (sub === 'add-episode') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const title = flagStr(flags, 'title')
+    return await client.request<any>('POST', `/replace/${projectId}/episodes`, {
+      ...(title ? { title } : {}),
+    })
+  }
+
+  if (sub === 'upload') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const filePath = flagStr(flags, 'file')
+    if (!filePath) throw new Error('请通过 --file <videoPath> 指定本地原片视频路径')
+    const absVideo = path.resolve(filePath)
+    if (!fs.existsSync(absVideo)) throw new Error(`原片视频文件不存在: ${absVideo}`)
+    const epId = flagNum(flags, 'episode')
+    const qs = epId ? `?episode_id=${epId}` : ''
+    if (isLocalClientUrl(client.baseUrl)) {
+      return await client.request<any>('POST', `/replace/${projectId}/source${qs}`, {
+        file_path: absVideo,
+      }, 300_000)
+    }
+    return await client.uploadMultipartFile<any>(`/replace/${projectId}/source${qs}`, absVideo, 'file', 600_000)
+  }
+
+  if (sub === 'detect-subtitles') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
+    const res = await client.request<any>('POST', `/replace/${projectId}/episodes/${epId}/detect-subtitles`, {}, 180_000)
+    return {
+      project_id: projectId,
+      episode_id: epId,
+      ...res,
+    }
+  }
+
+  if (sub === 'set-erase') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
+    const body: Record<string, any> = {}
+    const mode = flagStr(flags, 'mode')
+    if (mode) {
+      if (!['off', 'delogo', 'frosted_bar'].includes(mode)) {
+        throw new Error(`--mode 仅支持 off | delogo | frosted_bar，当前收到: ${mode}`)
+      }
+      body.mode = mode
+    }
+    if (flags['only-during-cues'] !== undefined) {
+      body.only_during_cues = flagBool(flags, 'only-during-cues')
+    }
+    const box: Record<string, number> = {}
+    const xPct = flagNum(flags, 'x')
+    const yPct = flagNum(flags, 'y')
+    const wPct = flagNum(flags, 'w')
+    const hPct = flagNum(flags, 'h')
+    if (xPct !== undefined) box.xPct = xPct
+    if (yPct !== undefined) box.yPct = yPct
+    if (wPct !== undefined) box.wPct = wPct
+    if (hPct !== undefined) box.hPct = hPct
+    if (Object.keys(box).length) body.box = box
+    const res = await client.request<any>('PATCH', `/replace/${projectId}/episodes/${epId}/subtitle-erase`, body)
+    return {
+      project_id: projectId,
+      episode_id: epId,
+      ...res,
+    }
+  }
+
+  if (sub === 'dub') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
+    const langsRaw = flagStr(flags, 'lang') || 'en'
+    const langs = langsRaw.split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
+    if (!langs.length) throw new Error('请通过 --lang 指定至少一个目标语种（如 en / es / ja）')
+    const audioConfigId = await resolveTranslateAudioConfigId(client, flags)
+    const enhancement = flagStr(flags, 'enhancement') || 'medium'
+    const glossaries = parseTranslateGlossary(flags)
+    const sourceUrl = flagStr(flags, 'source-url')
+    const wait = flagBool(flags, 'wait')
+    const timeoutSec = flagNum(flags, 'timeout-sec') || 900
+
+    const results: any[] = []
+    for (const lang of langs) {
+      const submitted = await client.request<any>('POST', `/replace/${projectId}/dubs`, {
+        episode_id: epId,
+        target_language: lang,
+        dialogue_enhancement: enhancement,
+        ...(glossaries ? { glossaries } : {}),
+        ...(audioConfigId ? { audio_config_id: audioConfigId } : {}),
+        ...(sourceUrl ? { source_video_override_url: sourceUrl } : {}),
+        sync: false,
+      })
+      const dubId = Number(submitted?.dub?.id)
+      if (wait && dubId > 0) {
+        const finished = await waitForDubCompletion(client, projectId, epId, dubId, timeoutSec)
+        results.push({ language: lang, status: 'completed', dub: finished })
+      } else {
+        results.push({ language: lang, status: submitted?.dub?.status || 'pending', dub: enrichDubPaths(submitted?.dub) })
+      }
+    }
+    return langs.length === 1
+      ? { project_id: projectId, episode_id: epId, ...results[0] }
+      : { project_id: projectId, episode_id: epId, results }
+  }
+
+  if (sub === 'set-subtitles' || sub === 'update-dub') {
+    const projectId = flagNum(flags, 'project')
+    if (!projectId || !Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const { dubId } = await resolveTranslateDubId(client, projectId, flags, arg3)
+    const body: Record<string, any> = {}
+    const mode = flagStr(flags, 'mode')
+    if (mode) body.subtitle_mode = mode
+    const preset = flagStr(flags, 'preset')
+    if (preset) body.subtitle_preset = preset
+    const scale = flagNum(flags, 'scale')
+    if (scale !== undefined) body.subtitle_scale = scale
+    const marginVRaw = flagStr(flags, 'margin-v')
+    if (marginVRaw !== undefined) {
+      body.margin_v_pct = marginVRaw.toLowerCase() === 'auto' ? null : Number(marginVRaw)
+    }
+    const enhancement = flagStr(flags, 'enhancement')
+    if (enhancement) body.dialogue_enhancement = enhancement
+    const glossaries = parseTranslateGlossary(flags)
+    if (glossaries) body.glossaries = glossaries
+    const cuesFile = flagStr(flags, 'cues-file')
+    if (cuesFile) {
+      const parsed = JSON.parse(fs.readFileSync(path.resolve(cuesFile), 'utf8'))
+      if (!Array.isArray(parsed)) throw new Error('--cues-file 必须是 JSON 数组')
+      body.cues = parsed
+    }
+    const updated = await client.request<any>('PATCH', `/replace/${projectId}/dubs/${dubId}`, body)
+    return enrichDubPaths(updated)
+  }
+
+  if (sub === 'export') {
+    const projectId = flagNum(flags, 'project')
+    if (!projectId || !Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const { dubId } = await resolveTranslateDubId(client, projectId, flags, arg3)
+    const outPath = flagStr(flags, 'out')
+    const srtOut = flagStr(flags, 'srt-out')
+    const sourceSrtOut = flagStr(flags, 'source-srt-out')
+    const assOut = flagStr(flags, 'ass-out')
+    const track = flagStr(flags, 'track') || 'target'
+    const shouldSync = flagBool(flags, 'wait') || Boolean(outPath || srtOut || sourceSrtOut || assOut) || flags.async !== true
+
+    const exported = await client.request<any>('POST', `/replace/${projectId}/dubs/${dubId}/export`, {
+      sync: shouldSync,
+    }, 600_000)
+
+    const dub = enrichDubPaths(exported?.dub)
+    const dubbedVideoRel = exported?.dubbed_video_path || dub?.dubbed_video_path || null
+    let copiedMp4Path: string | null = null
+    if (outPath && dubbedVideoRel) {
+      copiedMp4Path = await copyOrDownloadStorageFile(client, dubbedVideoRel, outPath)
+    }
+    let copiedSrtPath: string | null = null
+    if (srtOut) {
+      const content = await client.requestText('GET', `/replace/${projectId}/dubs/${dubId}/subtitle-file?format=srt&track=${encodeURIComponent(track)}`)
+      const absDest = path.resolve(srtOut)
+      fs.mkdirSync(path.dirname(absDest), { recursive: true })
+      fs.writeFileSync(absDest, content, 'utf8')
+      copiedSrtPath = absDest
+    }
+    let copiedSourceSrtPath: string | null = null
+    if (sourceSrtOut) {
+      const content = await client.requestText('GET', `/replace/${projectId}/dubs/${dubId}/subtitle-file?format=srt&track=source`)
+      const absDest = path.resolve(sourceSrtOut)
+      fs.mkdirSync(path.dirname(absDest), { recursive: true })
+      fs.writeFileSync(absDest, content, 'utf8')
+      copiedSourceSrtPath = absDest
+    }
+    let copiedAssPath: string | null = null
+    if (assOut) {
+      const content = await client.requestText('GET', `/replace/${projectId}/dubs/${dubId}/subtitle-file?format=ass&track=${encodeURIComponent(track)}`)
+      const absDest = path.resolve(assOut)
+      fs.mkdirSync(path.dirname(absDest), { recursive: true })
+      fs.writeFileSync(absDest, content, 'utf8')
+      copiedAssPath = absDest
+    }
+
+    return {
+      project_id: projectId,
+      dub_id: dubId,
+      dubbed_video_path: dubbedVideoRel,
+      dubbed_video_abs_path: resolveLocalDataAbsPath(dubbedVideoRel),
+      copied_mp4_path: copiedMp4Path,
+      copied_srt_path: copiedSrtPath,
+      copied_source_srt_path: copiedSourceSrtPath,
+      copied_ass_path: copiedAssPath,
+      dub,
+    }
+  }
+
+  if (sub === 'run') {
+    const filePath = flagStr(flags, 'file')
+    let projectId = flagNum(flags, 'project')
+    if (!filePath && !projectId) {
+      throw new Error('请通过 --file <videoPath> 提供本地原片视频，或通过 --project <id> 指定已有视频翻译项目')
+    }
+    const langsRaw = flagStr(flags, 'lang') || 'en'
+    const langs = langsRaw.split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
+    if (!langs.length) throw new Error('请通过 --lang 指定至少一个目标语种（如 en / es / ja）')
+
+    const audioConfigId = await resolveTranslateAudioConfigId(client, flags)
+    const glossaries = parseTranslateGlossary(flags)
+    const enhancement = flagStr(flags, 'enhancement') || 'medium'
+    const erasePolicy = (flagStr(flags, 'erase') || 'auto').trim().toLowerCase()
+    if (!['auto', 'off', 'delogo', 'frosted_bar'].includes(erasePolicy)) {
+      throw new Error(`--erase 仅支持 auto | off | delogo | frosted_bar，当前收到: ${erasePolicy}`)
+    }
+    const subtitleMode = flagStr(flags, 'subtitle-mode') || 'target_only'
+    const subtitlePreset = flagStr(flags, 'preset') || 'comic_cinema'
+    const subtitleScale = flagNum(flags, 'scale')
+    const marginVRaw = flagStr(flags, 'margin-v')
+    const outDir = flagStr(flags, 'out-dir')
+    const timeoutSec = flagNum(flags, 'timeout-sec') || 900
+
+    let episodeId = flagNum(flags, 'episode')
+    const baseName = filePath ? path.basename(filePath, path.extname(filePath)) : `project_${projectId}`
+
+    if (!projectId) {
+      const title = flagStr(flags, 'title') || baseName
+      const created = await handleTranslateCommand(client, 'create', undefined, {
+        title,
+        ...(audioConfigId ? { 'audio-config': String(audioConfigId) } : {}),
+        ...(flagStr(flags, 'glossary') ? { glossary: flagStr(flags, 'glossary')! } : {}),
+        ...(flagStr(flags, 'glossary-file') ? { 'glossary-file': flagStr(flags, 'glossary-file')! } : {}),
+      })
+      projectId = Number(created?.project?.id || created?.id)
+      episodeId = Number(created?.active_episode?.id || created?.episodes?.[0]?.id) || episodeId
+    } else if (flagBool(flags, 'new-episode')) {
+      const ep = await handleTranslateCommand(client, 'add-episode', undefined, {
+        project: String(projectId),
+        ...(flagStr(flags, 'episode-title') ? { title: flagStr(flags, 'episode-title')! } : {}),
+      })
+      episodeId = Number(ep?.episode?.id || ep?.id) || episodeId
+    }
+
+    episodeId = await resolveTranslateEpisodeId(client, projectId!, episodeId)
+
+    if (filePath) {
+      await handleTranslateCommand(client, 'upload', undefined, {
+        project: String(projectId),
+        episode: String(episodeId),
+        file: filePath,
+      })
+    }
+
+    // 原片硬字幕检测与擦除策略
+    let subtitleErase: any = null
+    let recommendedMarginVPct: number | undefined
+    if (erasePolicy === 'off') {
+      const res = await handleTranslateCommand(client, 'set-erase', undefined, {
+        project: String(projectId),
+        episode: String(episodeId),
+        mode: 'off',
+      })
+      subtitleErase = res.subtitle_erase
+    } else {
+      try {
+        const detected = await handleTranslateCommand(client, 'detect-subtitles', undefined, {
+          project: String(projectId),
+          episode: String(episodeId),
+        })
+        subtitleErase = detected.subtitle_erase
+        recommendedMarginVPct = detected.recommended_margin_v_pct
+      } catch {
+        // 视觉模型未配置时静默回退，不阻断翻译主流程
+      }
+      if (erasePolicy === 'delogo' || erasePolicy === 'frosted_bar') {
+        const res = await handleTranslateCommand(client, 'set-erase', undefined, {
+          project: String(projectId),
+          episode: String(episodeId),
+          mode: erasePolicy,
+          ...(flags['only-during-cues'] !== undefined ? { 'only-during-cues': String(flagBool(flags, 'only-during-cues')) } : {}),
+          ...(flagStr(flags, 'x') ? { x: flagStr(flags, 'x')! } : {}),
+          ...(flagStr(flags, 'y') ? { y: flagStr(flags, 'y')! } : {}),
+          ...(flagStr(flags, 'w') ? { w: flagStr(flags, 'w')! } : {}),
+          ...(flagStr(flags, 'h') ? { h: flagStr(flags, 'h')! } : {}),
+        })
+        subtitleErase = res.subtitle_erase
+        recommendedMarginVPct = res.recommended_margin_v_pct
+      }
+    }
+
+    const results: any[] = []
+    for (const lang of langs) {
+      const dubbed = await handleTranslateCommand(client, 'dub', undefined, {
+        project: String(projectId),
+        episode: String(episodeId),
+        lang,
+        enhancement,
+        wait: true,
+        'timeout-sec': String(timeoutSec),
+        ...(audioConfigId ? { 'audio-config': String(audioConfigId) } : {}),
+        ...(flagStr(flags, 'glossary') ? { glossary: flagStr(flags, 'glossary')! } : {}),
+        ...(flagStr(flags, 'glossary-file') ? { 'glossary-file': flagStr(flags, 'glossary-file')! } : {}),
+        ...(flagStr(flags, 'source-url') ? { 'source-url': flagStr(flags, 'source-url')! } : {}),
+      })
+      const dubId = Number(dubbed?.dub?.id)
+      const shouldPatchStyle =
+        subtitleMode !== 'target_only' ||
+        subtitlePreset !== 'comic_cinema' ||
+        subtitleScale !== undefined ||
+        marginVRaw !== undefined ||
+        (subtitleErase?.mode && subtitleErase.mode !== 'off' && recommendedMarginVPct !== undefined)
+      if (dubId > 0 && shouldPatchStyle) {
+        const effectiveMarginV = marginVRaw !== undefined
+          ? marginVRaw
+          : (subtitleErase?.mode && subtitleErase.mode !== 'off' && recommendedMarginVPct !== undefined
+            ? String(recommendedMarginVPct)
+            : undefined)
+        await handleTranslateCommand(client, 'set-subtitles', undefined, {
+          project: String(projectId),
+          dub: String(dubId),
+          mode: subtitleMode,
+          preset: subtitlePreset,
+          ...(subtitleScale !== undefined ? { scale: String(subtitleScale) } : {}),
+          ...(effectiveMarginV !== undefined ? { 'margin-v': effectiveMarginV } : {}),
+        })
+      }
+
+      const exportFlags: Record<string, string | boolean> = {
+        project: String(projectId),
+        dub: String(dubId),
+        wait: true,
+        track: subtitleMode === 'bilingual' ? 'bilingual' : 'target',
+      }
+      if (outDir) {
+        const absOutDir = path.resolve(outDir)
+        fs.mkdirSync(absOutDir, { recursive: true })
+        exportFlags.out = path.join(absOutDir, `${baseName}_${lang}.mp4`)
+        exportFlags['srt-out'] = path.join(absOutDir, `${baseName}_${lang}.srt`)
+        exportFlags['source-srt-out'] = path.join(absOutDir, `${baseName}_${lang}_source.srt`)
+        exportFlags['ass-out'] = path.join(absOutDir, `${baseName}_${lang}.ass`)
+      }
+      const exported = await handleTranslateCommand(client, 'export', undefined, exportFlags)
+      results.push({
+        language: lang,
+        dub_id: dubId,
+        ...exported,
+      })
+    }
+
+    return {
+      project_id: projectId,
+      episode_id: episodeId,
+      audio_config_id: audioConfigId ?? null,
+      subtitle_erase: subtitleErase,
+      results,
+    }
+  }
+
+  throw new Error(
+    `未知 translate 子命令: ${sub}（支持 models | list | create | get | delete | add-episode | upload | detect-subtitles | set-erase | dub | set-subtitles | export | run）`,
+  )
+}
+
 function printHelp() {
   console.log(`Tuotu Drama Studio CLI (pds)
 
@@ -1262,6 +1963,17 @@ function printHelp() {
   skills external-status                       查看外部 Agent（Claude Code/Codex/Cursor/Antigravity 等）安装状态
   skills install-external [--source bundled|github] [--agents a,b]
                                                一键安装或更新工作台 .agents/skills 与全局 pds CLI 到外部 Agent
+  translate models                             查看可用 SeedAudio 1.5 线路（官方直连 / 中转站）与支持的 13 个语种
+  translate list | create --title <t> | get --project <id> | delete --project <id> | add-episode --project <id>
+  translate upload --project <id> [--episode <eid>] --file <mp4Path>
+  translate detect-subtitles --project <id> [--episode <eid>]
+                                               按 260-3400Hz 人声波段抽说话帧 + 视觉模型检测原片是否有硬字幕
+  translate set-erase --project <id> [--episode <eid>] --mode off|delogo|frosted_bar [--only-during-cues true|false] [--x --y --w --h]
+  translate dub --project <id> [--episode <eid>] --lang en[,es,ja] [--channel direct|relay | --audio-config <id>] [--enhancement medium] [--glossary '<json>'] [--wait]
+  translate set-subtitles --project <id> --dub <dubId> [--mode target_only|bilingual|off] [--preset comic_cinema|drama_karaoke|clean_minimal] [--scale 1.0] [--margin-v 10]
+  translate export --project <id> --dub <dubId> [--out <mp4>] [--srt-out <srt>] [--source-srt-out <srt>] [--ass-out <ass>] [--track target|source|bilingual] [--wait]
+  translate run --file <mp4Path> --lang en[,es,ja] [--channel direct|relay] [--erase auto|off|delogo|frosted_bar] [--subtitle-mode target_only|bilingual|off] [--preset comic_cinema] [--out-dir <dir>]
+                                               一步全自动视频翻译配音 + 智能原片硬字幕擦除 + 烧录成片 MP4 & SRT/ASS 字幕导出
   pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]
 `)
 }
@@ -2338,6 +3050,8 @@ async function main() {
     } else {
       throw new Error(`未知 skills 子命令: ${sub}（支持 list | enable | disable | import | read | external-status | install-external）`)
     }
+  } else if (cmd === 'translate' || cmd === 'video-translate') {
+    output = await handleTranslateCommand(client, sub, arg3, flags)
   } else if (cmd === 'pipeline' && sub === 'run') {
     const epId = flagNum(flags, 'episode') || Number(arg3)
     output = await handlePipelineRun(client, epId, flags)

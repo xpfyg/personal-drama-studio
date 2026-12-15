@@ -62,7 +62,7 @@ test('backend rejects unsupported providers at DB and route boundaries', () => {
   assert.doesNotMatch(ai, /'deepseek'/)
   assert.doesNotMatch(ai, /'ali'/)
   assert.doesNotMatch(ai, /'vidu'/)
-  assert.doesNotMatch(ai, /audio:\s*\[/)
+  assert.match(ai, /audio:\s*\[\s*'volcengine',\s*'openai',\s*'minimax',\s*'mimo',\s*'suno'\s*\]/)
   assert.match(ai, /isOfficialProvider/)
   assert.match(ai, /isOfficialProvider\(serviceType,\s*r\.provider\)/)
   assert.match(ai, /isOfficialProvider\(row\.serviceType as ServiceType,\s*row\.provider\)/)

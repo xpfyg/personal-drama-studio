@@ -1788,10 +1788,10 @@ test('clay-render renders multi-archetype mech vs quadruped battle and syncClayS
 
   // 验证 video-chain + AliyunWanVideoAdapter / OpenAIVideoAdapter 全链路解析（含 @Video1 / @ImageN 兼容）
   const assembled = await assembleStoryboardVideoPayload(sbId, { includeStylePrefix: false })
-  assert.match(assembled.prompt, /参考 参考视频1 这个白模视频的主体动作/)
-  assert.match(assembled.prompt, /主体1参考 @图片3AEGIS-07/)
-  assert.match(assembled.prompt, /主体2参考 @图片2RIFT LEVIATHAN/)
-  assert.match(assembled.prompt, /场景参考 @图片1Burning City Ruins Street/)
+  assert.match(assembled.prompt, /参考视频1 这个白模视频的主体动作/)
+  assert.match(assembled.prompt, /主体1参考 @图片3（AEGIS-07）/)
+  assert.match(assembled.prompt, /主体2参考 @图片2（RIFT LEVIATHAN）/)
+  assert.match(assembled.prompt, /场景参考 @图片1（Burning City Ruins Street）/)
   assert.equal(assembled.prompt.split('这个白模视频').length, 2, '不应重复追加白模尾巴')
 
   const wanAdapter = new AliyunWanVideoAdapter()
@@ -1807,9 +1807,9 @@ test('clay-render renders multi-archetype mech vs quadruped battle and syncClayS
       resolution: '720p',
     } as any,
   )
-  assert.match(wanReq.body.input.prompt, /参考 视频1 这个白模视频的主体动作/)
-  assert.match(wanReq.body.input.prompt, /主体1参考 图3AEGIS-07/)
-  assert.match(wanReq.body.input.prompt, /场景参考 图1Burning City Ruins Street/)
+  assert.match(wanReq.body.input.prompt, /视频1 这个白模视频的主体动作/)
+  assert.match(wanReq.body.input.prompt, /主体1参考 图3（AEGIS-07）/)
+  assert.match(wanReq.body.input.prompt, /场景参考 图1（Burning City Ruins Street）/)
 
   // 验证手写 @Video1 / @Image2 / @Image1 直接输入也能在 OpenAI Wan3 中转适配器正确转为 视频1 / 图2 / 图1
   const openaiAdapter = new OpenAIVideoAdapter()

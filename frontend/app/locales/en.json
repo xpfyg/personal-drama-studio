@@ -71,6 +71,7 @@
       "text": "Text",
       "image": "Image",
       "video": "Video",
+      "audio": "Audio",
       "tts": "Voice Design",
       "music": "Music"
     }
@@ -337,6 +338,7 @@
         "text": "Text capabilities: script rewriting, asset extraction, storyboard breaking",
         "image": "Static image generation: characters, scenes and shots",
         "video": "Direct video generation, Seedance 2.0 by default",
+        "audio": "Unified audio generation (dialogue, physical foley SFX, voice design & instrumental BGM), Seed Audio 1.5 recommended",
         "tts": "Character voice reference design & audition synthesis (Volcengine Seed Audio 1.5 recommended)",
         "music": "Mood-matched instrumental BGM generation (Volcengine Seed Audio 1.5 recommended)"
       }

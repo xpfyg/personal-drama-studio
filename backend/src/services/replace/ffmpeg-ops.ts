@@ -18,7 +18,7 @@ import { checkFfmpegSuite, ffmpeg, ffmpegPath } from '../../utils/ffmpeg.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../../utils/paths.js'
 import { generateImageThumb } from '../../utils/storage.js'
 import { decideDurationFix } from './segment-planner.js'
-import type { DurationFixDecision, ReplaceSubShot } from './types.js'
+import type { DurationFixDecision, ReplaceSubShot, ReplaceSubtitleEraseConfig } from './types.js'
 
 /** 切段与归一化共享编码参数，保证最终 concat demuxer 可直接流复制 */
 export const REPLACE_VIDEO_CODEC_ARGS = [
@@ -718,4 +718,660 @@ export async function concatSegmentsAndMuxAudio(opts: {
     await fsp.rm(listPath, { force: true }).catch(() => {})
     await fsp.rm(videoOnlyPath, { force: true }).catch(() => {})
   }
+}
+
+function escapeAssFilterPath(p: string): string {
+  return p
+    .replace(/\\/g, '/')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "'\\\\\\''")
+}
+
+/**
+ * 拼接多段音频文件为单一音轨（用于超长视频分段翻配后的音轨合并）
+ */
+export async function concatAudioFiles(absAudioPaths: string[], absAudioOut: string): Promise<void> {
+  await ensureFfmpegAvailable()
+  if (!absAudioPaths.length) throw new Error('没有可拼接的音频文件')
+  await fsp.mkdir(path.dirname(absAudioOut), { recursive: true })
+  if (absAudioPaths.length === 1) {
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-i', absAudioPaths[0],
+      '-c:a', 'aac',
+      '-ar', '44100',
+      '-b:a', '192k',
+      absAudioOut,
+    ])
+    return
+  }
+  const inputs: string[] = []
+  const labels: string[] = []
+  absAudioPaths.forEach((p, idx) => {
+    inputs.push('-i', p)
+    labels.push(`[${idx}:a:0]`)
+  })
+  const filterComplex = `${labels.join('')}concat=n=${absAudioPaths.length}:v=0:a=1[outa]`
+  await runFfmpegArgs([
+    '-y', '-hide_banner',
+    ...inputs,
+    '-filter_complex', filterComplex,
+    '-map', '[outa]',
+    '-c:a', 'aac',
+    '-ar', '44100',
+    '-b:a', '192k',
+    absAudioOut,
+  ])
+}
+
+export interface AudioSilenceInterval {
+  start: number
+  end: number
+  mid: number
+  dur: number
+}
+
+export interface VocalSpeechBurst {
+  startSec: number
+  endSec: number
+  durationSec: number
+  peakSec: number
+  prominenceDb: number
+  score: number
+}
+
+/**
+ * 从视频中提取 260Hz–3400Hz 人声核心频段单声道 8kHz 16-bit PCM 波形
+ * （过滤低频 BGM 鼓点贝斯与高频环境噪，用于精准识别人物说话时间段）
+ */
+export async function extractVocalBandPcm8k(absMediaPath: string, maxSeconds = 1200): Promise<Int16Array> {
+  try {
+    await ensureFfmpegAvailable()
+    const bin = ffmpegPath
+    if (!bin || !fs.existsSync(absMediaPath)) return new Int16Array(0)
+    const maxBytes = Math.max(16_000, Math.round(maxSeconds * 8000 * 2))
+
+    return await new Promise<Int16Array>((resolve) => {
+      const child = spawn(bin, [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-t', String(maxSeconds),
+        '-i', absMediaPath,
+        '-vn',
+        '-af', 'highpass=f=260,lowpass=f=3400',
+        '-ac', '1',
+        '-ar', '8000',
+        '-f', 's16le',
+        'pipe:1',
+      ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+
+      const chunks: Buffer[] = []
+      let totalBytes = 0
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (totalBytes >= maxBytes) return
+        const remain = maxBytes - totalBytes
+        const slice = chunk.length > remain ? chunk.subarray(0, remain) : chunk
+        chunks.push(slice)
+        totalBytes += slice.length
+      })
+      child.on('error', () => resolve(new Int16Array(0)))
+      child.on('close', () => {
+        if (totalBytes < 800) {
+          resolve(new Int16Array(0))
+          return
+        }
+        const merged = Buffer.concat(chunks, totalBytes)
+        const evenLen = merged.length - (merged.length % 2)
+        const out = new Int16Array(evenLen / 2)
+        for (let i = 0; i < out.length; i++) {
+          out[i] = merged.readInt16LE(i * 2)
+        }
+        resolve(out)
+      })
+    })
+  } catch {
+    return new Int16Array(0)
+  }
+}
+
+/**
+ * 基于人声频段（260Hz–3400Hz）50ms RMS 能量包络与 ±3s 局部动态 BGM 底噪剥离，
+ * 识别视频中真实的人物说话区间及每句台词的人声能量峰值时刻
+ */
+export function analyzeVocalSpeechBurstsFromPcm(
+  samples: Int16Array,
+  sampleRate = 8000,
+): VocalSpeechBurst[] {
+  const hop = Math.max(160, Math.round(sampleRate * 0.05)) // 50ms/帧
+  const frameSec = hop / sampleRate
+  const nFrames = Math.floor(samples.length / hop)
+  if (nFrames < 6) return []
+
+  const db = new Float32Array(nFrames)
+  for (let i = 0; i < nFrames; i++) {
+    let sum = 0
+    const base = i * hop
+    for (let j = 0; j < hop; j++) {
+      const v = samples[base + j] / 32768
+      sum += v * v
+    }
+    db[i] = 10 * Math.log10(sum / hop + 1e-10)
+  }
+
+  const sortedDb = Array.from(db).sort((a, b) => a - b)
+  const p85Db = sortedDb[Math.floor(sortedDb.length * 0.85)]
+  // 全片人声频段能量极低（纯静音或纯低频无对白底噪），直接返回空列表
+  if (!Number.isFinite(p85Db) || p85Db <= -52) return []
+
+  // ±3.0s 滑动窗口 25% 分位数作为局部动态 BGM 底噪基线
+  const halfWin = Math.min(60, Math.max(8, Math.floor(nFrames / 4)))
+  const prom = new Float32Array(nFrames)
+  for (let i = 0; i < nFrames; i++) {
+    const lo = Math.max(0, i - halfWin)
+    const hi = Math.min(nFrames - 1, i + halfWin)
+    const slice: number[] = []
+    for (let k = lo; k <= hi; k++) slice.push(db[k])
+    slice.sort((a, b) => a - b)
+    const floor = slice[Math.floor(slice.length * 0.25)]
+    prom[i] = db[i] - floor
+  }
+
+  const minAbsDb = Math.max(-50, p85Db - 20)
+
+  const extractWithThreshold = (promThreshDb: number, minBurstSec: number): VocalSpeechBurst[] => {
+    const active = new Uint8Array(nFrames)
+    for (let i = 0; i < nFrames; i++) {
+      if (db[i] >= minAbsDb && prom[i] >= promThreshDb) active[i] = 1
+    }
+    // 桥接 <= 250ms 的字词停顿间隙
+    const maxGapFrames = Math.max(2, Math.round(0.25 / frameSec))
+    let gap = 0
+    for (let i = 0; i < nFrames; i++) {
+      if (active[i]) {
+        if (gap > 0 && gap <= maxGapFrames) {
+          for (let k = i - gap; k < i; k++) active[k] = 1
+        }
+        gap = 0
+      } else {
+        gap += 1
+      }
+    }
+
+    const out: VocalSpeechBurst[] = []
+    let st = -1
+    for (let i = 0; i <= nFrames; i++) {
+      if (i < nFrames && active[i]) {
+        if (st < 0) st = i
+      } else if (st >= 0) {
+        const len = i - st
+        const durSec = len * frameSec
+        if (durSec >= minBurstSec) {
+          // 避开段首/段尾 0.1s 渐入渐出边沿，在核心说话段找能量峰值
+          const innerLo = len >= 6 ? st + 2 : st
+          const innerHi = len >= 6 ? i - 2 : i
+          let peakIdx = Math.floor((st + i) / 2)
+          let peakDb = -Infinity
+          let sumProm = 0
+          for (let k = st; k < i; k++) sumProm += prom[k]
+          for (let k = innerLo; k < innerHi; k++) {
+            if (db[k] > peakDb) {
+              peakDb = db[k]
+              peakIdx = k
+            }
+          }
+          const avgProm = sumProm / len
+          const score = avgProm * Math.min(2.2, Math.sqrt(durSec))
+          out.push({
+            startSec: round3(st * frameSec),
+            endSec: round3(i * frameSec),
+            durationSec: round3(durSec),
+            peakSec: round3((peakIdx + 0.5) * frameSec),
+            prominenceDb: round3(avgProm),
+            score: round3(score),
+          })
+        }
+        st = -1
+      }
+    }
+    return out
+  }
+
+  let bursts = extractWithThreshold(3.2, 0.4)
+  if (bursts.length < 2) {
+    // 强 BGM 或低声细语场景放宽突显度阈值再检一次
+    const relaxed = extractWithThreshold(2.0, 0.35)
+    if (relaxed.length > bursts.length) bursts = relaxed
+  }
+  if (bursts.length > 0) return bursts
+
+  // 兜底：若全片为无停顿紧凑口播（p85Db > -48 且无静音底噪可减），在平滑人声能量曲线上定位局部波峰
+  if (p85Db > -48) {
+    const smooth = new Float32Array(nFrames)
+    for (let i = 0; i < nFrames; i++) {
+      let s = 0
+      let c = 0
+      for (let k = Math.max(0, i - 2); k <= Math.min(nFrames - 1, i + 2); k++) {
+        s += db[k]
+        c += 1
+      }
+      smooth[i] = s / c
+    }
+    const minSpacingFrames = Math.max(12, Math.floor(nFrames / 8))
+    const peaks: Array<{ idx: number; val: number }> = []
+    for (let i = 2; i < nFrames - 2; i++) {
+      if (smooth[i] < minAbsDb) continue
+      if (smooth[i] >= smooth[i - 1] && smooth[i] >= smooth[i + 1]) {
+        peaks.push({ idx: i, val: smooth[i] })
+      }
+    }
+    peaks.sort((a, b) => b.val - a.val)
+    const chosen: Array<{ idx: number; val: number }> = []
+    for (const p of peaks) {
+      if (chosen.some(c => Math.abs(c.idx - p.idx) < minSpacingFrames)) continue
+      chosen.push(p)
+      if (chosen.length >= 6) break
+    }
+    if (!chosen.length) {
+      // 单峰持续音（如极短连续测试音频）：取全局最高人声能量帧
+      let bestIdx = Math.floor(nFrames / 2)
+      let bestVal = -Infinity
+      for (let i = 1; i < nFrames - 1; i++) {
+        if (smooth[i] > bestVal) {
+          bestVal = smooth[i]
+          bestIdx = i
+        }
+      }
+      chosen.push({ idx: bestIdx, val: bestVal })
+    }
+    return chosen
+      .sort((a, b) => a.idx - b.idx)
+      .map(p => {
+        const peakSec = round3((p.idx + 0.5) * frameSec)
+        const startSec = round3(Math.max(0, peakSec - 0.35))
+        const endSec = round3(Math.min(nFrames * frameSec, peakSec + 0.35))
+        return {
+          startSec,
+          endSec,
+          durationSec: round3(Math.max(0.2, endSec - startSec)),
+          peakSec,
+          prominenceDb: 2.0,
+          score: round3(Math.max(1, p.val + 60)),
+        }
+      })
+  }
+
+  return []
+}
+
+/**
+ * 从视频音轨的 260Hz–3400Hz 人声波段识别真实人物说话区间与峰值时刻
+ */
+export async function detectVocalSpeechBursts(absMediaPath: string): Promise<VocalSpeechBurst[]> {
+  const pcm = await extractVocalBandPcm8k(absMediaPath)
+  if (!pcm.length) return []
+  return analyzeVocalSpeechBurstsFromPcm(pcm, 8000)
+}
+
+/**
+ * 探测原片音轨中的自然气口与静音停顿区间（用于视频翻配分块时避免在说话字词中间硬切）
+ */
+export async function detectAudioSilences(
+  absMediaPath: string,
+  totalDurationSec?: number,
+  noiseDb = -30,
+  minSilenceSec = 0.2,
+): Promise<AudioSilenceInterval[]> {
+  try {
+    await ensureFfmpegAvailable()
+    const { stderr } = await runFfmpegArgs([
+      '-hide_banner',
+      '-i', absMediaPath,
+      '-vn',
+      '-af', `silencedetect=noise=${noiseDb}dB:d=${minSilenceSec}`,
+      '-f', 'null',
+      '-',
+    ])
+    const intervals: AudioSilenceInterval[] = []
+    let openStart: number | null = null
+    for (const line of stderr.split(/\r?\n/)) {
+      const mStart = /silence_start:\s*([0-9]+(?:\.[0-9]+)?)/.exec(line)
+      if (mStart) {
+        openStart = round3(Number(mStart[1]))
+        continue
+      }
+      const mEnd = /silence_end:\s*([0-9]+(?:\.[0-9]+)?)/.exec(line)
+      if (mEnd && openStart !== null) {
+        const end = round3(Number(mEnd[1]))
+        if (end > openStart) {
+          intervals.push({
+            start: openStart,
+            end,
+            mid: round3((openStart + end) / 2),
+            dur: round3(end - openStart),
+          })
+        }
+        openStart = null
+      }
+    }
+    if (openStart !== null && totalDurationSec && totalDurationSec > openStart) {
+      const end = round3(totalDurationSec)
+      intervals.push({
+        start: openStart,
+        end,
+        mid: round3((openStart + end) / 2),
+        dur: round3(end - openStart),
+      })
+    }
+    return intervals.sort((a, b) => a.start - b.start)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * 按静音气口中点规划分块窗口，保证每段起止精确闭合且不切在台词中间
+ */
+export function planSilenceAwareChunks(opts: {
+  totalDurationSec: number
+  silences: AudioSilenceInterval[]
+  targetChunkSec: number
+  minChunkSec: number
+  maxChunkSec: number
+}): Array<{ startSec: number; endSec: number }> {
+  const total = round3(Math.max(0.1, opts.totalDurationSec))
+  if (total <= opts.maxChunkSec) {
+    return [{ startSec: 0, endSec: total }]
+  }
+
+  const chunks: Array<{ startSec: number; endSec: number }> = []
+  let cursor = 0
+
+  while (total - cursor > opts.maxChunkSec) {
+    const ideal = cursor + opts.targetChunkSec
+    const winMin = cursor + opts.minChunkSec
+    const winMax = Math.min(total - 6, cursor + opts.maxChunkSec)
+
+    if (winMax <= winMin) {
+      const mid = round3(cursor + (total - cursor) / 2)
+      chunks.push({ startSec: cursor, endSec: mid })
+      cursor = mid
+      break
+    }
+
+    let bestCut: number | null = null
+    let bestScore = -Infinity
+    for (const s of opts.silences) {
+      if (s.mid < winMin || s.mid > winMax) continue
+      const score = Math.min(1.2, s.dur) * 2 - Math.abs(s.mid - ideal) * 0.03
+      if (score > bestScore) {
+        bestScore = score
+        bestCut = s.mid
+      }
+    }
+
+    const cut = round3(bestCut ?? Math.min(winMax, ideal))
+    chunks.push({ startSec: cursor, endSec: cut })
+    cursor = cut
+  }
+
+  if (total - cursor > 0.05) {
+    chunks.push({ startSec: cursor, endSec: total })
+  }
+  return chunks
+}
+
+/**
+ * 生成发往 SeedAudio 1.5 的轻量 480p 24fps + 44.1kHz 192k AAC 翻配输入代理片
+ * （大幅缩短中转上传与模型解码耗时，最终成片导出仍使用原片高清画质）
+ */
+export async function buildDubbingProxyClip(opts: {
+  absSourceVideo: string
+  startSec: number
+  durationSec: number
+  absOutMp4: string
+}): Promise<void> {
+  await ensureFfmpegAvailable()
+  await fsp.mkdir(path.dirname(opts.absOutMp4), { recursive: true })
+  const dur = Math.max(0.5, round3(opts.durationSec))
+  const vf = "fps=24,scale='if(gt(iw,ih),-2,480)':'if(gt(iw,ih),480,-2)',setsar=1"
+  await runFfmpegArgs([
+    '-y', '-hide_banner',
+    '-ss', Math.max(0, opts.startSec).toFixed(3),
+    '-i', opts.absSourceVideo,
+    '-t', dur.toFixed(3),
+    '-vf', vf,
+    '-c:v', 'libx264',
+    '-preset', 'ultrafast',
+    '-crf', '24',
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-ar', '44100',
+    '-b:a', '192k',
+    '-movflags', '+faststart',
+    opts.absOutMp4,
+  ])
+}
+
+/**
+ * 零漂移音轨拼接：将每段译制音轨精确 pad/trim 对齐到对应窗口目标时长并加 10ms 交界微淡入淡出
+ */
+export async function normalizeAndConcatDubAudioChunks(
+  chunks: Array<{ absAudioPath: string; targetDurationSec: number }>,
+  absAudioOut: string,
+): Promise<void> {
+  await ensureFfmpegAvailable()
+  if (!chunks.length) throw new Error('没有可拼接的译制音轨片段')
+  await fsp.mkdir(path.dirname(absAudioOut), { recursive: true })
+
+  const inputs: string[] = []
+  const filterParts: string[] = []
+  const labels: string[] = []
+
+  chunks.forEach((c, idx) => {
+    inputs.push('-i', c.absAudioPath)
+    const dur = Math.max(0.1, c.targetDurationSec)
+    const fadeIn = idx > 0 ? ',afade=t=in:st=0:d=0.010' : ''
+    const fadeOut = idx < chunks.length - 1
+      ? `,afade=t=out:st=${Math.max(0, dur - 0.010).toFixed(4)}:d=0.010`
+      : ''
+    filterParts.push(
+      `[${idx}:a:0]aresample=44100,apad,atrim=0:${dur.toFixed(4)},asetpts=PTS-STARTPTS${fadeIn}${fadeOut}[a${idx}]`,
+    )
+    labels.push(`[a${idx}]`)
+  })
+
+  if (chunks.length === 1) {
+    filterParts.push('[a0]anull[outa]')
+  } else {
+    filterParts.push(`${labels.join('')}concat=n=${chunks.length}:v=0:a=1[outa]`)
+  }
+
+  await runFfmpegArgs([
+    '-y', '-hide_banner',
+    ...inputs,
+    '-filter_complex', filterParts.join(';'),
+    '-map', '[outa]',
+    '-c:a', 'aac',
+    '-ar', '44100',
+    '-b:a', '192k',
+    absAudioOut,
+  ])
+}
+
+/**
+ * 将对白字幕时间轴合并为精简的 FFmpeg timeline enable 表达式（仅在有台词时段启用擦除，空镜无损）
+ */
+export function buildCueTimelineEnableExpr(
+  cues?: Array<{ startSec: number; endSec: number }>,
+  padSec = 0.12,
+): string | null {
+  if (!Array.isArray(cues) || !cues.length) return null
+  const raw = cues
+    .filter(c => Number.isFinite(c.startSec) && Number.isFinite(c.endSec) && c.endSec > c.startSec)
+    .map(c => [Math.max(0, c.startSec - padSec), c.endSec + padSec] as [number, number])
+    .sort((a, b) => a[0] - b[0])
+  if (!raw.length) return null
+
+  const mergeWithGap = (list: Array<[number, number]>, gapSec: number): Array<[number, number]> => {
+    const merged: Array<[number, number]> = []
+    for (const [s, e] of list) {
+      if (!merged.length || s > merged[merged.length - 1][1] + gapSec) {
+        merged.push([s, e])
+      } else {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e)
+      }
+    }
+    return merged
+  }
+
+  let intervals = mergeWithGap(raw, 0.35)
+  if (intervals.length > 70) {
+    intervals = mergeWithGap(intervals, 1.2)
+  }
+  return intervals.map(([s, e]) => `between(t,${s.toFixed(2)},${e.toFixed(2)})`).join('+')
+}
+
+/**
+ * 将原片视频与译制音轨混流，并按需执行原片硬字幕快速遮罩擦除（delogo / 毛玻璃底条）与新 ASS 字幕烧录
+ */
+export async function muxDubAudioAndBurnSubtitles(opts: {
+  absSourceVideo: string
+  absDubAudio: string
+  absAssPath?: string | null
+  eraseConfig?: ReplaceSubtitleEraseConfig | null
+  cues?: Array<{ startSec: number; endSec: number }>
+  totalDurationSec?: number | null
+  absOutputMp4: string
+}): Promise<void> {
+  await ensureFfmpegAvailable()
+  if (!fs.existsSync(opts.absSourceVideo)) {
+    throw new Error('原片视频文件不存在，无法导出译制成片')
+  }
+  if (!fs.existsSync(opts.absDubAudio)) {
+    throw new Error('译制音轨文件不存在，请先执行 AI 自动翻译配音')
+  }
+  await fsp.mkdir(path.dirname(opts.absOutputMp4), { recursive: true })
+
+  const durArgs = opts.totalDurationSec && opts.totalDurationSec > 0
+    ? ['-t', opts.totalDurationSec.toFixed(3)]
+    : []
+
+  const hasAss = Boolean(opts.absAssPath && fs.existsSync(opts.absAssPath))
+  const eraseMode = opts.eraseConfig?.mode && opts.eraseConfig.mode !== 'off'
+    ? opts.eraseConfig.mode
+    : 'off'
+
+  if (eraseMode === 'off' && !hasAss) {
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-i', opts.absSourceVideo,
+      '-i', opts.absDubAudio,
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-c:v', 'copy',
+      '-c:a', 'aac',
+      '-ar', '48000',
+      '-b:a', '192k',
+      ...durArgs,
+      '-movflags', '+faststart',
+      opts.absOutputMp4,
+    ])
+    return
+  }
+
+  if (eraseMode === 'off' && hasAss && opts.absAssPath) {
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-i', opts.absSourceVideo,
+      '-i', opts.absDubAudio,
+      '-vf', `ass='${escapeAssFilterPath(opts.absAssPath)}'`,
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '18',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-ar', '48000',
+      '-b:a', '192k',
+      ...durArgs,
+      '-movflags', '+faststart',
+      opts.absOutputMp4,
+    ])
+    return
+  }
+
+  // 计算安全像素边界（delogo 需要距画面四边留出至少 2px 余量防止越界报错）
+  const probe = await probeSourceVideo(opts.absSourceVideo)
+  const W = Math.max(32, probe.width)
+  const H = Math.max(32, probe.height)
+  const box = opts.eraseConfig!.box
+  const x = Math.max(2, Math.min(W - 14, Math.round((box.xPct / 100) * W)))
+  const y = Math.max(2, Math.min(H - 14, Math.round((box.yPct / 100) * H)))
+  const w = Math.max(10, Math.min(W - 2 - x, Math.round((box.wPct / 100) * W)))
+  const h = Math.max(10, Math.min(H - 2 - y, Math.round((box.hPct / 100) * H)))
+  const enableExpr = opts.eraseConfig!.onlyDuringCues ? buildCueTimelineEnableExpr(opts.cues) : null
+
+  if (eraseMode === 'delogo') {
+    const delogoFilter = enableExpr
+      ? `delogo=x=${x}:y=${y}:w=${w}:h=${h}:enable='${enableExpr}'`
+      : `delogo=x=${x}:y=${y}:w=${w}:h=${h}`
+    const vf = hasAss && opts.absAssPath
+      ? `${delogoFilter},ass='${escapeAssFilterPath(opts.absAssPath)}'`
+      : delogoFilter
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-i', opts.absSourceVideo,
+      '-i', opts.absDubAudio,
+      '-vf', vf,
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '18',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-ar', '48000',
+      '-b:a', '192k',
+      ...durArgs,
+      '-movflags', '+faststart',
+      opts.absOutputMp4,
+    ])
+    return
+  }
+
+  // frosted_bar：局部毛玻璃柔化 + 轻微压暗底条（文字遮盖力强且视觉自然）
+  const blurRadius = Math.max(2, Math.min(16, Math.floor(Math.min(w, h) / 4) - 1))
+  const ovFilter = enableExpr
+    ? `overlay=${x}:${y}:enable='${enableExpr}'`
+    : `overlay=${x}:${y}`
+  const parts = [
+    `[0:v]split=2[vbase][vcrop]`,
+    `[vcrop]crop=${w}:${h}:${x}:${y},boxblur=${blurRadius}:2,eq=brightness=-0.10:contrast=0.92[vblur]`,
+    `[vbase][vblur]${ovFilter}[verased]`,
+  ]
+  let finalVLabel = '[verased]'
+  if (hasAss && opts.absAssPath) {
+    parts.push(`[verased]ass='${escapeAssFilterPath(opts.absAssPath)}'[vout]`)
+    finalVLabel = '[vout]'
+  }
+
+  await runFfmpegArgs([
+    '-y', '-hide_banner',
+    '-i', opts.absSourceVideo,
+    '-i', opts.absDubAudio,
+    '-filter_complex', parts.join(';'),
+    '-map', finalVLabel,
+    '-map', '1:a:0',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '18',
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-ar', '48000',
+    '-b:a', '192k',
+    ...durArgs,
+    '-movflags', '+faststart',
+    opts.absOutputMp4,
+  ])
 }

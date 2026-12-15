@@ -47,11 +47,13 @@ HappyWan 单条生成素材通常长达 `12–22s` 并包含 `3–5` 个内部�
 ### 5. 短剧声音工程（反转前 `0.4s` BGM 骤停抽空 + 卡点 SFX + 闪避）
 - **声音层级**：人声对白 > 卡点 SFX > 环境音 > 情绪 BGM；全程开启 `enable_ducking: true`（侧链闪避）与 `loudnorm: true`（`-16 LUFS` 响度统一）。
 - **反转前「BGM 骤停抽空（Silence Drop）」**：全集铺设 `2–3` 段情绪 BGM；在核心打脸、身份揭晓或狠话反转前 **`0.35–0.55s`** 让前一段 BGM 短淡出结束（`fade_out_sec: 0.2`），制造半秒空气凝固，重音落地瞬间砸入下一段高燃 BGM（`fade_in_sec: 0.15`）。
-- **精准卡点 SFX（`sfx_segments`）**：仅在关键动作/重音切点落点（急推 Whoosh、撞击/拍桌 Hit、低频重击 Boom、心跳、手机震动/弹窗提示音），不滥用。
+- **精准卡点 SFX（严格减法配额，每 60 秒 ≤ 1–2 处）**：仅在真正的核心反转/BGM 抽空落点（或明确物理重击瞬间）投放 1 记 `sfx_segments`；**严禁在每个常规镜间切点堆叠 Whoosh 呼啸或 Boom 重音**，常规切镜依靠原片物理拟音（Foley）与 J-Cut 台词抢拍驱动节奏。
 
 ### 6. 硬切为主、微特效点睛、轴线翻转与高对比字幕
 - **转场**：同场次对峙 95% 坚持 `transition_in: "cut"` 零转场硬切；跨场景用 `fade_black` / `dissolve`，强冲击觉醒用 `flash_white` / `zoom_in`。
-- **微特效（全集 `≤ 2–3` 处）**：撞击/拍桌用 `video_effect: "shake"`，窒息/心跳逼近用 `pulse_zoom`，黑化悬疑用 `vignette_dark`。
+- **微特效拆段作用域红线（严禁整条长镜挂 `shake`）**：
+  - 豪门/文戏/对话长镜默认 `"video_effect": "none"`；
+  - `video_effect: "shake"` **严禁挂载在 `> 1.0s` 的未拆段长片段上**！如某镜开头确有 `0.5s` 拍桌/巴掌撞击需要瞬间震动，必须通过 `clip_sequence` 将该镜拆为两条连续片段：前 `0.35s–0.65s` 撞击窗口设 `"video_effect": "shake"`，后续文戏片段**显式写 `"video_effect": "none"`**（防止沿用旧时间线残留特效）。
 - **零成本纠偏**：AI 左右站位反轴直接设 `mirror: true` 水平翻转救回；光线频闪开 `deflicker: true`。
 - **字幕**：始终 `burn_subtitles: true`，竖屏短剧优先 `subtitle_preset: "drama_karaoke"` 或 `"comic_cinema"`。
 

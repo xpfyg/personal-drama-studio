@@ -8,7 +8,7 @@ description: >-
   若检测到火山 SeedAudio 1.5 可用则首推 Pre-lay 原声先行模式，并提前确认语速倍率与是否需要原生 BGM）。
   必须优先使用本地 `./pds ... --json` CLI，绝不使用浏览器点击替代后台流水线操作。
 metadata:
-  skill_version: "1.2.0"
+  skill_version: "1.4.0"
 ---
 
 # 拓途短剧工作台 Agent 接管手册（`./pds` CLI）
@@ -256,8 +256,8 @@ metadata:
      ```
    - 一步落盘 `shot_XX.wav`（48kHz 立体声零拉伸母带）、`shot_XX_subtitles.srt/.jsonl` 与 `shot_XX_timing.json`（含精确 `duration_sec` 与句级 `utterances` 起止时间）。
 2. **第 2 步 · 依真实音频时长与字幕时间戳制作本地 Blender 5.x 白模**：
-   - 加载 `blender-clay-render` 技能，先 `read_file` 审阅本集空镜参考图锁定画面左右/纵深朝向（严禁镜像反轴）；
-   - 将每条 Blender 场景的总时长直接设为 `shot_XX_timing.json` 的真实 `duration_sec`（结尾可留 `0.5s–0.8s` 余韵定格，HappyWan 单段支持至 `45s`），把切镜 Marker 与 `ck.add_punch_shot_camera`（`0.7s–0.9s` 重音急推+定格）1:1 卡在 `utterances` 关键台词起止时刻；
+   - 加载 `blender-clay-render` 技能及 `references/short-drama-camera-choreography.md`，先 `read_file` 审阅本集空镜参考图锁定画面左右/纵深朝向（严禁镜像反轴）；
+   - 将每条 Blender 场景的总时长直接设为 `shot_XX_timing.json` 的真实 `duration_sec`（结尾可留 `0.5s–0.8s` 余韵定格，压轴钩子镜留 `2.0s–2.7s`），**严禁全片千篇一律滥用 `add_punch_shot_camera` 急推**：每 60 秒成片最多仅在 `1–2` 处核爆反转点使用急推（且严禁连续两切连用），其余切镜按剧情节奏综合编排 `add_static_lockoff_camera`（定机位/俯仰权力反差/荷兰斜角）、`add_lateral_dolly_camera`（横向视差滑轨）、`add_arc_orbit_camera`（极坐标慢速圆弧环绕）、`add_crane_jib_camera`（升降摇臂）、`add_pull_back_reveal_camera`（后拉揭示）与 `add_follow_track_camera`（人物走位定距跟拍），并在脚本末尾运行 `ck.check_vertical_framing(scene)` 校验 9:16 竖屏防出画；
    - 通过 `render_blend_previs.py --audio shot_XX.wav` 一步完成 EEVEE 渲染与无损音频合流（零 `atempo` 拉伸），并用 `read_file` 审阅 `_contact_sheet.png` 与成片 `.mp4`：
      ```bash
      python3 .agents/skills/blender-clay-render/scripts/render_blend_previs.py \
@@ -292,8 +292,8 @@ metadata:
      - **长镜拆镜挖水 + 插切反应（`clip_sequence`）**：按 `internal_scene_cuts` 将同一 HappyWan 长镜拆段挖除中间空走步/废画面，或在长台词间插切对手反应镜；
      - **后期二次运镜（`keyframes`）**：对静态/偏远画面零重抽补做**同轴跳切特写（`scale: 1.28`）**或**三段式重音急推 + 定格（`1.0 → 1.26`）**；
      - **J-Cut / L-Cut 声画分离**：对话接力设 `audio_lead_in_sec: 0.22 ~ 0.35` 抢拍；删尾段崩帧保留连续人声设 `audio_tail_out_sec: 0.40 ~ 1.50`；
-     - **声音工程抽空卡点**：`2–3` 段情绪 BGM + `enable_ducking: true` + `loudnorm: true`，反转/金句前 `0.35–0.55s` **BGM 骤停抽空**再砸高燃曲 + `sfx_segments` 重击/急推音效；
-     - **硬切为主与跳轴抢救**：同场对峙坚持 `transition_in: "cut"`，克制点缀 `video_effect`（`shake`/`pulse_zoom`/`vignette_dark`），左右反轴直接 `mirror: true`；
+     - **声音工程抽空卡点（重音克制配额）**：`2–3` 段情绪 BGM + `enable_ducking: true` + `loudnorm: true`，反转/金句前 `0.35–0.55s` **BGM 骤停抽空**再砸高燃曲；`sfx_segments` 重音/呼啸每 60 秒最多 `1–2` 处（仅落在真正反转爆点，**严禁在每个常规切镜点堆叠 Whoosh/Boom**）；
+     - **硬切为主与微特效拆段作用域红线**：同场对峙坚持 `transition_in: "cut"`，左右反轴用 `mirror: true`；**严禁对 `> 1.0s` 的完整多切长片段挂载 `video_effect: "shake"`**（豪门/文戏默认 `"video_effect": "none"`；仅巴掌/拍桌/撞击瞬间允许用 `clip_sequence` 拆出 `0.35s–0.65s` 独立窗口加微震，并在后续子片段显式设 `"video_effect": "none"` 覆盖旧值）；
      - **压轴结尾钩子铁律**：全集最后 1~2 镜压轴钩子**严禁加速（锁死 `speed: 1.0`）且严禁裁短悬念定格余韵**；若原素材收尾过急，用 `freeze_tail_sec: 1.0 ~ 1.8` 克隆末帧定格延展。
 
 ```bash
@@ -371,4 +371,14 @@ metadata:
 ./pds edit analyze --episode <id> --json
 ./pds edit patch-clip --episode <id> --shot 3 --trim-in 0.2 --trim-out 4.3 --json
 ./pds edit render --episode <id> --wait --json
+
+# 6. 独立视频翻译与多语种出海字幕（详见专属技能 `video-translate`）
+./pds translate models --json
+./pds translate run --file /abs/path/to/ep1.mp4 --lang en,es --channel direct --erase auto --subtitle-mode target_only --out-dir ./translated_out --json
 ```
+
+---
+
+## 独立视频翻译与多语种出海字幕工作流（`./pds translate`）
+
+当用户的目标不是从零制作新短剧，而是将**已有短剧/电商/口播视频翻译配音为英/西/日/韩等 13 语种并配单语/双语字幕**时，请直接按 `video-translate` 技能规范通过 `./pds translate ... --json` 执行（支持 SeedAudio 1.5 官方直连/中转站双线路完整原片直传不切断、260–3400Hz 人声波段抽帧 + 视觉模型智能检测原片硬字幕并按需擦除，以及 MP4 + SRT/ASS 一键导出）。

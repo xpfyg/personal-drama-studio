@@ -416,6 +416,7 @@ export const assistantMessages = sqliteTable('assistant_messages', {
 export const replaceProjects = sqliteTable('replace_projects', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   title: text('title').notNull(),
+  projectType: text('project_type').notNull().default('visual_replace'), // 'visual_replace' | 'video_translate'
   sourcePath: text('source_path'),
   sourceAudioPath: text('source_audio_path'),
   posterPath: text('poster_path'),
@@ -449,6 +450,7 @@ export const replaceEpisodes = sqliteTable('replace_episodes', {
   hasAudio: integer('has_audio', { mode: 'boolean' }).default(false),
   exportPath: text('export_path'),
   exportZipPath: text('export_zip_path'),
+  subtitleEraseJson: text('subtitle_erase_json'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 })
@@ -466,6 +468,7 @@ export const replaceSegments = sqliteTable('replace_segments', {
   sceneOverrideMode: text('scene_override_mode').default('inherit'), // 'inherit' | 'keep_original' | 'custom'
   subShotsJson: text('sub_shots_json'),
   bindingsJson: text('bindings_json'),
+  itemBindingsJson: text('item_bindings_json'),
   promptExtra: text('prompt_extra'),
   skipKeyframe: integer('skip_keyframe', { mode: 'boolean' }).default(false),
   adoptedKeyframeTakeId: integer('adopted_keyframe_take_id'),
@@ -484,6 +487,7 @@ export const replaceCharacters = sqliteTable('replace_characters', {
   defaultOrientation: text('default_orientation').default('front'),
   appearancesJson: text('appearances_json'),
   replaceEnabled: integer('replace_enabled', { mode: 'boolean' }).default(true),
+  replaceMode: text('replace_mode').default('replace_actor'), // 'replace_actor' | 'wardrobe_only' | 'keep'
   targetImagePath: text('target_image_path'),
   targetDescription: text('target_description'),
   targetOrigin: text('target_origin'), // 'upload' | 'generated' | 'library'
@@ -509,6 +513,25 @@ export const replaceScenes = sqliteTable('replace_scenes', {
   updatedAt: text('updated_at').notNull(),
 })
 
+export const replaceItems = sqliteTable('replace_items', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  itemType: text('item_type').notNull().default('prop'), // 'wardrobe' | 'prop'
+  name: text('name').notNull(),
+  thumbPath: text('thumb_path'),
+  originalDescription: text('original_description'),
+  boundCharacterId: integer('bound_character_id'),
+  appearancesJson: text('appearances_json'),
+  replaceEnabled: integer('replace_enabled', { mode: 'boolean' }).default(true),
+  targetImagePath: text('target_image_path'),
+  targetDescription: text('target_description'),
+  targetOrigin: text('target_origin'), // 'upload' | 'generated' | 'library'
+  libraryItemId: integer('library_item_id'),
+  targetTaskId: integer('target_task_id'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
 export const replaceTakes = sqliteTable('replace_takes', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   projectId: integer('project_id').notNull(),
@@ -524,6 +547,32 @@ export const replaceTakes = sqliteTable('replace_takes', {
   durationFix: text('duration_fix'), // 'trim' | 'stretch' | 'mismatch'
   costJson: text('cost_json'),
   qaJson: text('qa_json'),
+  errorMsg: text('error_msg'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const replaceDubs = sqliteTable('replace_dubs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  episodeId: integer('episode_id').notNull(),
+  targetLanguage: text('target_language').notNull(),
+  languageLabel: text('language_label').notNull(),
+  status: text('status').notNull().default('pending'), // 'pending' | 'running' | 'completed' | 'failed'
+  dialogueEnhancement: text('dialogue_enhancement').default('medium'), // 'off' | 'low' | 'medium' | 'high'
+  glossariesJson: text('glossaries_json'),
+  cuesJson: text('cues_json'),
+  subtitleMode: text('subtitle_mode').notNull().default('target_only'), // 'target_only' | 'bilingual' | 'off'
+  subtitlePreset: text('subtitle_preset').notNull().default('comic_cinema'), // 'comic_cinema' | 'drama_karaoke' | 'clean_minimal'
+  subtitleScale: real('subtitle_scale').notNull().default(1.0),
+  marginVPct: real('margin_v_pct'),
+  dubbedAudioPath: text('dubbed_audio_path'),
+  dubbedVideoPath: text('dubbed_video_path'),
+  sourceSrtPath: text('source_srt_path'),
+  targetSrtPath: text('target_srt_path'),
+  assPath: text('ass_path'),
+  upstreamTaskId: text('upstream_task_id'),
+  durationMs: integer('duration_ms'),
   errorMsg: text('error_msg'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),

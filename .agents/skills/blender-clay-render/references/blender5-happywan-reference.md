@@ -24,20 +24,22 @@
 
 | 函数 | 用途 |
 | :--- | :--- |
-| `ck.init_clay_scene(fps, duration_sec, aspect, base_res, engine, ...)` | 初始化空场景、5 个大纲集合、光照与色彩管理 |
+| `ck.init_clay_scene(fps, duration_sec, aspect, base_res, engine, sky_top, sky_horizon, eevee_samples)` | 初始化空场景与光照（返回单个 `scene` 对象，非元组） |
 | `ck.make_clay_material(name, hex_color, roughness, metallic, emission_strength, alpha)` | 创建 EEVEE 与 Workbench 颜色一致的纯色/自发光材质 |
 | `ck.add_ground_and_street(size, road_width, ground_hex, road_hex, curb_hex, wet_road)` | 创建 `Z=0` 地面、街道与路缘 |
-| `ck.add_box / add_cylinder / add_sphere / add_ring` | 基础体块与冲击波发光环（支持 `base_on_z0=True`、`bevel`、`parent`） |
-| `ck.create_human_pawn(name, color_hex, height, loc, yaw_deg)` | 标准球头柱身人物白模（`Z=0` 根节点） |
-| `ck.create_drama_blocking_pawn(name, color_hex, height, loc, yaw_deg)` | 文戏占位纯色人偶（含 `root/upper/head/base` 与前向胸/眉棱，坐姿 `z=-0.34`） |
-| `ck.create_biped_mech_rig(name, color_hex, dark_hex, light_hex, eye_hex, height, loc, yaw_deg)` | 分层关节双足机甲（含 `root/pelvis/torso/head/l_shoulder/l_elbow/l_hand/l_fingers/r_*`） |
-| `ck.create_quadruped_beast_rig(name, color_hex, dark_hex, glow_hex, length, loc, yaw_deg)` | 分层四足伏地巨兽（含 4 腿、上下颚、5 段尾与发光条/点） |
-| `ck.create_vehicle_prop(name, kind, color_hex, loc, yaw_deg)` | 轿车（`car`）或公交（`bus`）尺度参照体块（`+X` 为车头朝向） |
-| `ck.key_pose(obj, sec, loc, rot_deg, scale, hide)` | 按秒插入位置/旋转/缩放/显隐关键帧 |
-| `ck.set_constant_hide_keyframes(obj, [(frame, bool), ...])` | 阶跃显隐关键帧（道具从桌面切换至 `pawn["upper"]` 手持必用） |
-| `ck.add_shot_camera(name, start_sec, end_sec, from_pos, to_pos, from_target, to_target, fov_deg)` | 创建带 `TrackTo` 目标空物体的分镜相机并绑定时间轴切镜 Marker |
-| `ck.add_punch_shot_camera(..., punch_at_sec, punch_dur_sec=0.85, fov_deg=54.0)` | 短剧「重音急推 + `AUTO_CLAMPED` 硬定格」分镜相机，替代全程线性慢推 |
-| `ck.add_single_take_camera(name, keyframes, fov_deg)` | 创建一镜到底连续运镜相机 |
+| `ck.add_box(name, size, loc, ..., mat=...)` / `add_cylinder(name, radius, height, loc, ..., mat=...)` | 基础体块（注意 `size`/`radius,height` 在 `loc` 之前，`mat` 为关键字参数） |
+| `ck.create_drama_blocking_pawn(name, color_hex, height, loc, yaw_deg)` | 文戏占位纯色人偶（局部 `+X` 为正面朝向；`upper` 在 `Z=0`，胸前手持道具挂 `Z=1.12`） |
+| `ck.create_biped_mech_rig` / `create_quadruped_beast_rig` / `create_vehicle_prop` | 机甲、巨兽与载具（`+X` 为车头朝向） |
+| `ck.key_pose(obj, sec, loc, rot_deg, scale, hide)` / `set_constant_hide_keyframes` | 按秒插帧与道具瞬时交接显隐 |
+| `ck.add_static_lockoff_camera(name, start_sec, end_sec, pos, target, fov_deg, roll_deg, breathing_amp)` | **定机位 / 高低俯仰权力压场 / 荷兰斜角（`roll_deg`）** |
+| `ck.add_lateral_dolly_camera(name, start_sec, end_sec, from_pos, to_pos, from_target, to_target, fov_deg, roll_deg)` | **横向/斜向视差滑轨 & 前景遮挡揭示** |
+| `ck.add_arc_orbit_camera(name, start_sec, end_sec, pivot, radius, start_angle_deg, end_angle_deg, cam_z_start, cam_z_end, target_z, fov_deg)` | **极坐标慢速圆弧环绕**（`-90°` 为正前 `-Y`，中段不贴脸裁切） |
+| `ck.add_pull_back_reveal_camera(name, start_sec, end_sec, close_pos, wide_pos, close_target, wide_target, pull_at_sec, pull_dur_sec, fov_deg)` | **后拉揭示全局 / 虐心孤立抽离** |
+| `ck.add_crane_jib_camera(name, start_sec, end_sec, base_xy, z_start, z_end, target_start, target_end, end_xy, fov_deg)` | **垂直摇臂升降俯仰**（低升立威 / 拉高俯拍） |
+| `ck.add_follow_track_camera(name, start_sec, end_sec, actor_obj, world_offset, target_offset, fov_deg)` | **人物走位定距前导/侧跟/尾随跟拍** |
+| `ck.add_whip_pan_camera(name, start_sec, end_sec, pos, from_target, to_target, whip_at_sec, whip_dur_sec, fov_deg)` | **`0.3s` 快速戏剧甩摇反应切** |
+| `ck.add_punch_shot_camera(name, start_sec, end_sec, from_pos, to_pos, from_target, to_target, punch_at_sec, punch_dur_sec, fov_deg)` | **核爆重音急推 + 硬定格**（每 60s 限 `1–2` 次，严禁连用） |
+| `ck.check_vertical_framing(scene, margin=0.06)` | **9:16 竖屏视锥自动预检**（捕获出画或左右边缘半裁脸告警） |
 
 ---
 

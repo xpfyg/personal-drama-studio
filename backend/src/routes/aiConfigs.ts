@@ -118,6 +118,14 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
           body: { model: m },
         }
       }
+      if (serviceType === 'audio' || serviceType === 'tts') {
+        return {
+          method: 'POST',
+          url: joinProviderUrl(baseUrl, '/v1', '/audio/speech'),
+          headers: bearerHeaders(apiKey, true),
+          body: { model: m, input: '' },
+        }
+      }
       if (serviceType === 'text') {
         return {
           method: 'POST',
@@ -137,7 +145,7 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
 
   if (p === 'volcengine') {
     const isVideoTaskApi = serviceType === 'video'
-    const isAudioGenApi = serviceType === 'tts' || serviceType === 'music'
+    const isAudioGenApi = serviceType === 'audio' || serviceType === 'tts' || serviceType === 'music'
     const path = isVideoTaskApi
       ? '/contents/generations/tasks'
       : isAudioGenApi
@@ -210,7 +218,7 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
   }
 }
 
-export type DiscoveredModelType = 'text' | 'image' | 'video' | 'tts' | 'music'
+export type DiscoveredModelType = 'text' | 'image' | 'video' | 'audio' | 'tts' | 'music'
 
 const CHANNEL_UNAVAILABLE_RE = /No available channel|model_not_found|InvalidEndpointOrModel\.NotFound|does not exist/i
 const UPSTREAM_UNAVAILABLE_RE = /Arrearage|overdue-payment|not activated|InvalidApiKey|insufficient balance|余额不足/i
@@ -243,6 +251,7 @@ export function inferDiscoveredModelType(
   ) {
     return 'video'
   }
+  if (/音频|\baudio\b/i.test(tags) && !/video|视频|推理|多模态|对话/i.test(tags)) return 'audio'
   if (/音乐|music/i.test(tags)) return 'music'
   if (/语音合成|\btts\b/i.test(tags)) return 'tts'
 
@@ -252,6 +261,7 @@ export function inferDiscoveredModelType(
   if (/seedream|image|dall-e|flux|midjourney|\bmj\b|ideogram|recraft|stable-diffusion|sdxl|kolors|banana/i.test(modelId)) {
     return 'image'
   }
+  if (/seed-audio/i.test(modelId)) return 'audio'
   if (/music|suno|udio|incho/i.test(modelId)) return 'music'
   if (/\btts\b|voicedesign|speech-/i.test(modelId)) return 'tts'
   return 'text'
@@ -274,6 +284,10 @@ export function evaluateOpenAIModelProbe(
       : { available: false, code: 'ProbeFailed', reason: extractProbeReason(bodyText, `HTTP ${status}`) }
   }
   if (status === 200 || status === 204 || status === 400) {
+    return { available: true }
+  }
+  // New API 音频插件（如 doubao-seed-audio@1.0.0）已命中有效渠道并在 convertRequest 校验空 input 时返回 500 convert_request_failed（零计费）
+  if (status === 500 && /convert_request_failed|input is required/i.test(bodyText)) {
     return { available: true }
   }
   return { available: false, code: 'ProbeFailed', reason: extractProbeReason(bodyText, `HTTP ${status}`) }
@@ -347,7 +361,7 @@ app.post('/', async (c) => {
     serviceType: body.service_type,
     provider: body.provider,
     name: body.name || `${body.provider}-${body.service_type}`,
-    baseUrl: body.base_url || '',
+    baseUrl: String(body.base_url || '').trim(),
     apiKey: resolvedApiKey,
     model: JSON.stringify(body.model || []),
     priority: body.priority || 0,
@@ -501,7 +515,7 @@ app.post('/models', async (c) => {
     .sort((a, b) => (b.priority || 0) - (a.priority || 0))
 
   const configuredByType: Record<string, any> = {}
-  for (const stype of ['text', 'image', 'video', 'tts', 'music']) {
+  for (const stype of ['text', 'image', 'video', 'audio', 'tts', 'music']) {
     const top = activeSorted.find(r => r.serviceType === stype)
     if (!top) continue
     const models: string[] = top.model ? JSON.parse(top.model) : []
@@ -728,7 +742,7 @@ app.put('/:id', async (c) => {
   if ('service_type' in body) updates.serviceType = body.service_type
   if ('provider' in body) updates.provider = body.provider
   if ('name' in body) updates.name = body.name
-  if ('base_url' in body) updates.baseUrl = body.base_url
+  if ('base_url' in body) updates.baseUrl = String(body.base_url || '').trim()
   // 脱敏保护：前端未输入新密钥（空串）时保留数据库已有密钥；仅显式 clear_api_key 时清空
   if (body.clear_api_key === true) {
     updates.apiKey = ''

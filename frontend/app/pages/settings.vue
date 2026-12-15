@@ -166,8 +166,8 @@
                 </div>
                 <p class="tuotu-brand-copy">
                   {{ isZhUi
-                    ? '拓途办公（tokensatu.cn）是公司内部统一 AI 模型聚合中转平台，一站式提供剧本深度推理、多模态审片、Seedream 高清生图与 HappyWan / Seedance 视频生成能力。统一密钥鉴权、人民币透明计费，作为工作台默认首选通道，与下方自定义直连服务独立管理。'
-                    : 'Tuotu Office (tokensatu.cn) is our internal unified AI model gateway for script reasoning, multimodal QA, Seedream image generation, and HappyWan & Seedance video generation under one key, managed separately from custom services below.' }}
+                    ? '拓途办公（tokensatu.cn）是公司内部统一 AI 模型聚合中转平台，一站式提供剧本深度推理、多模态审片、Seedream 高清生图、HappyWan / Seedance 视频生成与 SeedAudio 1.5 音频生成能力。统一密钥鉴权、人民币透明计费，作为工作台默认首选通道，与下方自定义直连服务独立管理。'
+                    : 'Tuotu Office (tokensatu.cn) is our internal unified AI model gateway for script reasoning, multimodal QA, Seedream image generation, HappyWan & Seedance video generation, and SeedAudio 1.5 audio generation under one key, managed separately from custom services below.' }}
                 </p>
               </div>
               <a class="huobao-site-link tuotu-console-link" href="https://tokensatu.cn" target="_blank" rel="noopener">
@@ -1634,6 +1634,7 @@ const serviceTypes = computed(() => [
   { type: 'text', label: t('common.serviceType.text') },
   { type: 'image', label: t('common.serviceType.image') },
   { type: 'video', label: t('common.serviceType.video') },
+  { type: 'audio', label: t('common.serviceType.audio') },
   { type: 'tts', label: t('common.serviceType.tts') },
   { type: 'music', label: t('common.serviceType.music') },
 ])
@@ -1643,6 +1644,7 @@ const serviceMeta = computed(() => ({
   text: { label: t('common.serviceType.text'), desc: t('settings.ai.meta.text') },
   image: { label: t('common.serviceType.image'), desc: t('settings.ai.meta.image') },
   video: { label: t('common.serviceType.video'), desc: t('settings.ai.meta.video') },
+  audio: { label: t('common.serviceType.audio'), desc: t('settings.ai.meta.audio') },
   tts: { label: t('common.serviceType.tts'), desc: t('settings.ai.meta.tts') },
   music: { label: t('common.serviceType.music'), desc: t('settings.ai.meta.music') },
 }))
@@ -1696,6 +1698,18 @@ const providerPresets = {
       label: '阿里云百炼 HappyWan / Wan 3.0',
       baseUrl: 'https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com',
       models: ['happywan', 'happywan-prime', 'wan3.0-video', 'wan3.0-video-prime'],
+    },
+  },
+  audio: {
+    volcengine: {
+      label: '火山方舟 · Seed Audio 1.5 官方直连',
+      baseUrl: 'https://ark.cn-beijing.volces.com',
+      models: ['doubao-seed-audio-1-5-261128'],
+    },
+    openai: {
+      label: 'OpenAI 兼容音频中转 (/v1/audio/speech)',
+      baseUrl: TOKENSATU_BASE_URL,
+      models: ['doubao-seed-audio-1-5-261128'],
     },
   },
   tts: {
@@ -1782,6 +1796,14 @@ const tokensatuQuickConfigs = [
     model: ['happywan', 'happywan-prime', 'wan3.0-video-prime', 'wan3.0-video', 'seedance-2-5-260628', 'seedance-2-0-fast-260128', 'seedance-2-0-260128', 'seedance-2-0-mini-260615'],
     priority: 201,
   },
+  {
+    service_type: 'audio',
+    provider: 'openai',
+    name: '拓途办公 · SeedAudio 音频生成',
+    base_url: TOKENSATU_BASE_URL,
+    model: ['doubao-seed-audio-1-5-261128'],
+    priority: 200,
+  },
 ]
 const existingTokensatuDonor = computed(() =>
   cfgs.value.find(c => isTokensatuConfig(c) && (c.has_api_key || c.api_key)) || null
@@ -1816,7 +1838,9 @@ const tuotuCapabilityCards = computed(() => tokensatuQuickConfigs.map(spec => ({
     ? (isZhUi.value ? 'DeepSeek V4 + Qwen 4 / Omni · 剧本推理与多模态审片' : 'DeepSeek V4 & Qwen 4 / Omni reasoning & QA')
     : spec.service_type === 'image'
       ? (isZhUi.value ? 'Seedream 5.0 Pro / Flash · 支持多图参考角色一致性' : 'Seedream 5.0 Pro / Flash with multi-image reference')
-      : (isZhUi.value ? 'HappyWan / HappyWan Prime（默认首选 · 45s 长镜）+ 万相 Wan 3.0 + Seedance 2.5 / 2.0' : 'HappyWan / Prime (Default · 45s) + Wan 3.0 + Seedance 2.5 / 2.0'),
+      : spec.service_type === 'video'
+        ? (isZhUi.value ? 'HappyWan / HappyWan Prime（默认首选 · 45s 长镜）+ 万相 Wan 3.0 + Seedance 2.5 / 2.0' : 'HappyWan / Prime (Default · 45s) + Wan 3.0 + Seedance 2.5 / 2.0')
+        : (isZhUi.value ? 'SeedAudio 1.5 · 多模态参考音色（@音频1..6）/ 对白音效 / 毫秒级字幕时间戳 / 音频分轨与配乐' : 'SeedAudio 1.5 · Multimodal voice ref (@音频1..6), dialogue+SFX, subtitles & BGM'),
 })))
 async function testTuotuGateway() {
   const donor = tuotuConfigOf('text') || existingTokensatuDonor.value
@@ -1873,7 +1897,7 @@ function visibleModelItemsOf(c) {
 }
 
 const cfgsByType = computed(() => {
-  const grouped = { text: [], image: [], video: [], tts: [], music: [] }
+  const grouped = { text: [], image: [], video: [], audio: [], tts: [], music: [] }
   for (const c of cfgs.value) {
     if (grouped[c.service_type]) grouped[c.service_type].push(c)
   }
@@ -1883,12 +1907,13 @@ const activeCountByType = computed(() => ({
   text: cfgsByType.value.text.filter(c => c.is_active).length,
   image: cfgsByType.value.image.filter(c => c.is_active).length,
   video: cfgsByType.value.video.filter(c => c.is_active).length,
+  audio: cfgsByType.value.audio.filter(c => c.is_active).length,
   tts: cfgsByType.value.tts.filter(c => c.is_active).length,
   music: cfgsByType.value.music.filter(c => c.is_active).length,
 }))
 const defaultModelByType = computed(() => {
-  const out = { text: null, image: null, video: null }
-  for (const type of ['text', 'image', 'video']) {
+  const out = { text: null, image: null, video: null, audio: null }
+  for (const type of ['text', 'image', 'video', 'audio']) {
     let top = null
     for (const c of cfgsByType.value[type]) {
       if (!c.is_active) continue

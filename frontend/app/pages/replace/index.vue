@@ -4,21 +4,35 @@
       <header class="list-hero">
         <div>
           <h1 class="hero-title">替换工作室</h1>
-          <p class="hero-sub">基于 HappyWan 官方视频编辑（edit）能力，对已有短剧成片进行人物与场景一致性替换，保留原片运镜、动作时序与音轨。</p>
+          <p class="hero-sub">支持 HappyWan 角色 / 服装 / 商品一致性视觉替换，以及 SeedAudio 1.5 原声克隆多语种视频翻译与短剧字幕烧录。</p>
         </div>
-        <button class="btn btn-primary btn-lg" @click="showCreate = true">
+        <button class="btn btn-primary btn-lg" @click="openCreateModal">
           <Plus :size="16" :stroke-width="2.2" />
-          新建替换项目
+          新建项目
         </button>
       </header>
+
+      <div class="filter-bar">
+        <button
+          v-for="tab in filterTabs"
+          :key="tab.value"
+          type="button"
+          class="filter-pill"
+          :class="{ active: filterType === tab.value }"
+          @click="filterType = tab.value"
+        >
+          {{ tab.label }}
+          <span class="filter-count">{{ tab.count }}</span>
+        </button>
+      </div>
 
       <div v-if="loading" class="card-grid">
         <div v-for="i in 4" :key="i" class="skeleton-card" />
       </div>
 
-      <div v-else-if="items.length" class="card-grid">
+      <div v-else-if="filteredItems.length" class="card-grid">
         <article
-          v-for="item in items"
+          v-for="item in filteredItems"
           :key="item.id"
           class="project-card"
           @click="navigateTo(`/replace/${item.id}`)"
@@ -26,9 +40,16 @@
           <div class="card-cover">
             <img v-if="item.poster_path" :src="mediaUrl(item.poster_path)" :alt="item.title" class="cover-img" />
             <div v-else class="cover-placeholder">
-              <Film :size="28" :stroke-width="1.6" />
+              <Languages v-if="item.project_type === 'video_translate'" :size="28" :stroke-width="1.6" />
+              <Film v-else :size="28" :stroke-width="1.6" />
               <span>待上传原片</span>
             </div>
+            <span
+              class="type-badge"
+              :class="item.project_type === 'video_translate' ? 'translate' : 'visual'"
+            >
+              {{ item.project_type === 'video_translate' ? '视频翻译' : '视觉替换' }}
+            </span>
             <span v-if="item.duration_sec" class="dur-badge">{{ formatSec(item.duration_sec) }}</span>
             <span v-if="item.export_path" class="export-badge">已导出</span>
           </div>
@@ -39,7 +60,14 @@
                 <Trash2 :size="14" />
               </button>
             </div>
-            <div class="card-meta">
+            <div v-if="item.project_type === 'video_translate'" class="card-meta">
+              <span>{{ item.episode_count || 1 }} 集</span>
+              <span>·</span>
+              <span v-if="item.dub_languages?.length" class="lang-meta">已译 {{ item.dub_languages.join(' / ') }}</span>
+              <span v-else>待自动译制</span>
+              <span v-if="item.aspect_ratio">· {{ item.aspect_ratio }}</span>
+            </div>
+            <div v-else class="card-meta">
               <span>{{ item.episode_count || 1 }} 集</span>
               <span>·</span>
               <span>{{ item.segment_count }} 分段</span>
@@ -56,24 +84,52 @@
 
       <div v-else class="empty-box">
         <Sparkles :size="36" :stroke-width="1.5" class="empty-icon" />
-        <h3>还没有替换项目</h3>
-        <p>上传一段已有短剧视频，自动切镜、识别人物朝向与场景，即可使用 HappyWan 进行高一致性换人与换场景。</p>
-        <button class="btn btn-primary" @click="showCreate = true">
+        <h3>{{ filterType === 'video_translate' ? '还没有视频翻译项目' : '还没有替换工作室项目' }}</h3>
+        <p>新建项目时可自由选择「视觉替换（换人·换装·换商品）」或「视频翻译与字幕（SeedAudio 1.5 多语种原声克隆配音）」。</p>
+        <button class="btn btn-primary" @click="openCreateModal">
           <Plus :size="15" />
-          新建第一个替换项目
+          新建第一个项目
         </button>
       </div>
     </div>
 
-    <!-- 新建弹窗 -->
+    <!-- 新建弹窗（选择项目类型） -->
     <div v-if="showCreate" class="modal-mask" @click.self="showCreate = false">
-      <div class="modal-box">
-        <h3>新建替换项目</h3>
-        <label class="field-label">项目名称</label>
+      <div class="modal-box modal-create">
+        <h3>新建项目</h3>
+        <label class="field-label">选择功能模式</label>
+        <div class="mode-grid">
+          <button
+            type="button"
+            class="mode-card"
+            :class="{ active: newProjectType === 'visual_replace' }"
+            @click="newProjectType = 'visual_replace'"
+          >
+            <div class="mode-head">
+              <Sparkles :size="18" />
+              <span>视觉替换</span>
+            </div>
+            <p class="mode-desc">HappyWan 换人 · 换装 · 换商品 · 换场景，保留原片运镜与动作。</p>
+          </button>
+          <button
+            type="button"
+            class="mode-card"
+            :class="{ active: newProjectType === 'video_translate' }"
+            @click="newProjectType = 'video_translate'"
+          >
+            <div class="mode-head">
+              <Languages :size="18" />
+              <span>视频翻译与字幕</span>
+            </div>
+            <p class="mode-desc">SeedAudio 1.5 全自动多语种原声克隆配音（保留 BGM/音效）并烧录短剧字幕，无需切镜与换脸。</p>
+          </button>
+        </div>
+
+        <label class="field-label" style="margin-top: 14px">项目名称</label>
         <input
           v-model.trim="newTitle"
           class="text-input"
-          placeholder="例如：第01集 · 赛博朋克角色替换"
+          :placeholder="newProjectType === 'video_translate' ? '例如：霸总短剧出海 · 英语/西语译制' : '例如：第01集 · 赛博朋克角色替换'"
           @keydown.enter="handleCreate"
         />
         <div class="modal-actions">
@@ -88,15 +144,41 @@
 </template>
 
 <script setup lang="ts">
-import { Film, Plus, Sparkles, Trash2 } from 'lucide-vue-next'
+import { Film, Languages, Plus, Sparkles, Trash2 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
-import { formatSec, mediaUrl, replaceAPI } from '~/composables/useReplaceApi'
+import { formatSec, mediaUrl, replaceAPI, type ReplaceProjectType } from '~/composables/useReplaceApi'
 
 const loading = ref(true)
 const items = ref<any[]>([])
+const filterType = ref<'all' | ReplaceProjectType>('all')
 const showCreate = ref(false)
+const newProjectType = ref<ReplaceProjectType>('visual_replace')
 const newTitle = ref('')
 const creating = ref(false)
+
+const filterTabs = computed(() => [
+  { value: 'all' as const, label: '全部项目', count: items.value.length },
+  {
+    value: 'visual_replace' as const,
+    label: '视觉替换',
+    count: items.value.filter(i => (i.project_type || 'visual_replace') === 'visual_replace').length,
+  },
+  {
+    value: 'video_translate' as const,
+    label: '视频翻译与字幕',
+    count: items.value.filter(i => i.project_type === 'video_translate').length,
+  },
+])
+
+const filteredItems = computed(() => {
+  if (filterType.value === 'all') return items.value
+  return items.value.filter(i => (i.project_type || 'visual_replace') === filterType.value)
+})
+
+function openCreateModal() {
+  newProjectType.value = filterType.value === 'video_translate' ? 'video_translate' : 'visual_replace'
+  showCreate.value = true
+}
 
 async function loadList() {
   loading.value = true
@@ -113,8 +195,9 @@ async function loadList() {
 async function handleCreate() {
   creating.value = true
   try {
-    const title = newTitle.value.trim() || `替换项目 ${new Date().toLocaleDateString('zh-CN')}`
-    const created = await replaceAPI.create(title)
+    const prefix = newProjectType.value === 'video_translate' ? '视频翻译项目' : '替换项目'
+    const title = newTitle.value.trim() || `${prefix} ${new Date().toLocaleDateString('zh-CN')}`
+    const created = await replaceAPI.create(title, newProjectType.value)
     showCreate.value = false
     newTitle.value = ''
     navigateTo(`/replace/${created.id}`)
@@ -228,7 +311,7 @@ onMounted(loadList)
 }
 .export-badge {
   position: absolute;
-  left: 8px;
+  right: 8px;
   top: 8px;
   padding: 2px 8px;
   border-radius: 999px;
@@ -236,6 +319,94 @@ onMounted(loadList)
   font-weight: 600;
   background: #16a34a;
   color: #fff;
+}
+.type-badge {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+}
+.type-badge.visual {
+  background: rgba(79, 70, 229, 0.88);
+}
+.type-badge.translate {
+  background: rgba(14, 116, 144, 0.92);
+}
+.filter-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.filter-pill.active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+.filter-count {
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+.lang-meta {
+  color: var(--accent);
+  font-weight: 600;
+}
+.modal-create {
+  width: 520px;
+}
+.mode-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.mode-card {
+  text-align: left;
+  padding: 13px 14px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.mode-card:hover {
+  border-color: var(--accent);
+}
+.mode-card.active {
+  border-color: var(--accent);
+  background: rgba(79, 70, 229, 0.08);
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.16);
+}
+.mode-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-1);
+  margin-bottom: 6px;
+}
+.mode-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
 }
 .card-body {
   padding: 12px 14px 14px;

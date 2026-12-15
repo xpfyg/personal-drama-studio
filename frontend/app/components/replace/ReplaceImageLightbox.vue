@@ -133,7 +133,10 @@ const activeBbox = computed<[number, number, number, number] | null>(() => {
 const subtitleText = computed(() => {
   if (!props.item) return ''
   if (props.item.kind === 'image') return props.item.subtitle || ''
-  return activeAppearance.value?.originalAppearance || props.item.character?.original_appearance || ''
+  return activeAppearance.value?.originalAppearance
+    || props.item.character?.original_appearance
+    || props.item.character?.original_description
+    || ''
 })
 
 const displayUrl = computed(() => {

@@ -769,9 +769,9 @@ export async function generateBgmTrack(params: {
 
   const baseCfg = params.configId
     ? await getConfigById(params.configId)
-    : await getActiveConfig('music')
+    : (await getActiveConfig('music') || await getActiveConfig('audio'))
   if (!baseCfg || !baseCfg.apiKey) {
-    throw new Error('未配置启用的音乐生成（Music）服务，请先在「设置 → AI 服务 → 音乐生成」中添加火山方舟或其他音乐模型')
+    throw new Error('未配置启用的音乐或音频生成（Music / Audio）服务，请先在「设置 → AI 服务」中启用 SeedAudio 1.5 或音乐模型')
   }
 
   const cfg: AIConfig = {
@@ -789,7 +789,7 @@ export async function generateBgmTrack(params: {
   logTaskProgress('BGMLibrary', 'generate-start', { provider, model: cfg.model, mood, durationSec, bpm })
 
   let audioResult: { buffer: Buffer; ext: 'mp3' | 'wav' }
-  if (provider === 'volcengine') {
+  if (provider === 'volcengine' || /seed-audio/i.test(cfg.model || '')) {
     const arkPrompt = `总时长 ${durationSec} 秒。[0.0s:${durationSec.toFixed(1)}s] Pure instrumental cinematic background music soundtrack for short drama, strictly no vocals, no speech, no dialogue. Mood: ${mood}. Tempo: ${bpm} BPM. Musical direction: ${prompt}`
     const res = await runVolcengineArkAudioTask(cfg, {
       prompt: arkPrompt,

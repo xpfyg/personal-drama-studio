@@ -2,13 +2,16 @@
   <div class="cast-panel">
     <div class="sub-tabs">
       <button class="sub-tab" :class="{ on: tab === 'chars' }" @click="tab = 'chars'">
-        角色清单 ({{ characters.length }})
+        角色 ({{ characters.length }})
+      </button>
+      <button class="sub-tab" :class="{ on: tab === 'items' }" @click="tab = 'items'">
+        服装道具 ({{ items.length }})
       </button>
       <button class="sub-tab" :class="{ on: tab === 'scenes' }" @click="tab = 'scenes'">
-        场景清单 ({{ scenes.length }})
+        场景 ({{ scenes.length }})
       </button>
       <button class="sub-tab" :class="{ on: tab === 'segment' }" @click="tab = 'segment'">
-        当前段绑定
+        当前段
       </button>
     </div>
 
@@ -55,19 +58,69 @@
                 {{ appearanceSummary(ch) }} · 看大图
               </button>
               <span v-else>出场 0 次</span>
-              <label class="switch-inline">
-                <input
-                  type="checkbox"
-                  :checked="ch.replace_enabled"
-                  @change="e => patchChar(ch.id, { replace_enabled: (e.target as HTMLInputElement).checked })"
-                />
-                启用替换
-              </label>
             </div>
           </div>
 
           <button class="icon-del" title="删除角色" @click="$emit('deleteCharacter', ch.id)">
             <Trash2 :size="13" />
+          </button>
+        </div>
+
+        <!-- 角色替换策略：换人 / 仅换装(保留原脸) / 保留原人 -->
+        <div class="mode-pills">
+          <button
+            type="button"
+            class="mode-pill"
+            :class="{ on: charMode(ch) === 'replace_actor' }"
+            title="替换人物五官与整体形象（若再绑定换装服装，新人物将穿上指定款式）"
+            @click="patchChar(ch.id, { replace_mode: 'replace_actor' })"
+          >
+            换人
+          </button>
+          <button
+            type="button"
+            class="mode-pill"
+            :class="{ on: charMode(ch) === 'wardrobe_only' }"
+            title="电商模特换款：保留原片人物五官与发型，仅替换身上服装"
+            @click="patchChar(ch.id, { replace_mode: 'wardrobe_only' })"
+          >
+            仅换装(保原脸)
+          </button>
+          <button
+            type="button"
+            class="mode-pill"
+            :class="{ on: charMode(ch) === 'keep' }"
+            title="保留原人物与原穿搭，仍可单独替换手持商品道具"
+            @click="patchChar(ch.id, { replace_mode: 'keep' })"
+          >
+            保留原人
+          </button>
+        </div>
+
+        <!-- 已关联给该角色的换装/手持道具快捷条 -->
+        <div class="char-items-bar">
+          <span
+            v-for="bi in itemsBoundToChar(ch.id)"
+            :key="bi.id"
+            class="bound-item-chip"
+            :class="{ off: !bi.replace_enabled }"
+            @click="tab = 'items'"
+          >
+            {{ bi.item_type === 'wardrobe' ? '👗' : '📦' }}{{ bi.name }}
+          </span>
+          <button
+            type="button"
+            class="mini-link-btn"
+            @click="addItemForChar(ch.id, 'wardrobe')"
+          >
+            + 换装
+          </button>
+          <button
+            type="button"
+            class="mini-link-btn"
+            @click="addItemForChar(ch.id, 'prop')"
+          >
+            + 手持商品
           </button>
         </div>
 
@@ -88,17 +141,17 @@
           </select>
         </div>
 
-        <div v-if="ch.replace_enabled" class="target-box">
+        <div v-if="charMode(ch) !== 'keep'" class="target-box">
           <div
             class="target-preview"
             :class="{ zoomable: Boolean(ch.target_image_path) }"
-            :title="ch.target_image_path ? '点击查看目标定妆大图' : ''"
-            @click="ch.target_image_path && openImageLightbox(ch.target_image_path, `${ch.name} · 目标定妆图`, ch.target_description)"
+            :title="ch.target_image_path ? '点击查看目标大图' : ''"
+            @click="ch.target_image_path && openImageLightbox(ch.target_image_path, `${ch.name} · ${charMode(ch) === 'wardrobe_only' ? '目标换装服装图' : '目标定妆图'}`, ch.target_description)"
           >
             <img v-if="ch.target_image_path" :src="mediaUrl(ch.target_image_path)" class="target-img" />
             <span v-if="ch.target_image_path" class="zoom-badge"><ZoomIn :size="12" /></span>
             <div v-else class="target-empty">
-              {{ ch.target_task_id ? 'AI 生图中…' : '待设置目标定妆图' }}
+              {{ ch.target_task_id ? 'AI 生图中…' : (charMode(ch) === 'wardrobe_only' ? '传服装图或在服装道具Tab绑定' : '待设置目标定妆图') }}
             </div>
           </div>
           <div class="target-controls">
@@ -106,18 +159,141 @@
               :value="ch.target_description"
               rows="2"
               class="field-textarea"
-              placeholder="目标角色形象描述（如：银发未来感机能夹克青年）"
+              :placeholder="charMode(ch) === 'wardrobe_only' ? '目标服装款式与面料描述（如：米白色法式泡泡袖亚麻连衣裙）' : '目标角色形象描述（如：银发未来感机能夹克青年）'"
               @blur="e => patchChar(ch.id, { target_description: (e.target as HTMLTextAreaElement).value })"
             />
             <div class="target-btns">
               <label class="mini-btn">
-                上传图
+                {{ charMode(ch) === 'wardrobe_only' ? '上传服装图' : '上传图' }}
                 <input type="file" accept="image/*" hidden @change="e => onUploadTarget('char', ch.id, e)" />
               </label>
               <button class="mini-btn" :disabled="Boolean(ch.target_task_id)" @click="onGenerateTarget('char', ch)">
-                {{ ch.target_task_id ? '生成中…' : 'AI 生成定妆图' }}
+                {{ ch.target_task_id ? '生成中…' : 'AI 生成图' }}
               </button>
               <button class="mini-btn" @click="openLibraryPicker('char', ch.id)">从角色库导入</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 服装与商品道具清单（电商换装 / 手持商品 / 独立桌面特写商品复刻） -->
+    <div v-else-if="tab === 'items'" class="tab-body">
+      <div class="section-bar">
+        <span class="hint-text">支持电商商品白底图与服装平铺图直接复刻，跨集自动复用</span>
+      </div>
+      <div class="item-add-row">
+        <button class="mini-btn accent-btn" @click="$emit('addItem', { item_type: 'wardrobe', bound_character_id: characters[0]?.id ?? null })">
+          + 新增换装服装
+        </button>
+        <button class="mini-btn accent-btn" @click="$emit('addItem', { item_type: 'prop', bound_character_id: null })">
+          + 新增商品 / 道具
+        </button>
+      </div>
+
+      <div v-if="!items.length" class="empty-tip">
+        暂无服装或商品道具。可点击上方新增，或在播放器中点「框选人物/道具」直接框出原片商品。
+      </div>
+
+      <div v-for="it in items" :key="it.id" class="entity-card">
+        <div class="entity-top">
+          <button
+            v-if="it.thumb_path || it.appearances?.length"
+            type="button"
+            class="avatar-btn"
+            title="点击查看 1080P 原片定位大图"
+            @click="openCharacterLightbox(it)"
+          >
+            <img v-if="it.thumb_path" :src="mediaUrl(it.thumb_path)" class="avatar" />
+            <div v-else class="avatar placeholder">{{ it.item_type === 'wardrobe' ? '衣' : '物' }}</div>
+            <span class="zoom-badge"><ZoomIn :size="12" /></span>
+          </button>
+          <div v-else class="avatar placeholder">{{ it.item_type === 'wardrobe' ? '衣' : '物' }}</div>
+
+          <div class="entity-meta">
+            <input
+              :value="it.name"
+              class="inline-name"
+              @blur="e => patchItem(it.id, { name: (e.target as HTMLInputElement).value })"
+            />
+            <div class="entity-sub">
+              <span class="type-pill" :class="it.item_type">
+                {{ it.item_type === 'wardrobe' ? '👗 服装换装' : '📦 商品/道具' }}
+              </span>
+              <label class="switch-inline">
+                <input
+                  type="checkbox"
+                  :checked="it.replace_enabled"
+                  @change="e => patchItem(it.id, { replace_enabled: (e.target as HTMLInputElement).checked })"
+                />
+                启用替换
+              </label>
+            </div>
+          </div>
+
+          <button class="icon-del" title="删除" @click="$emit('deleteItem', it.id)">
+            <Trash2 :size="13" />
+          </button>
+        </div>
+
+        <div class="row-2">
+          <select
+            class="mini-select"
+            :value="it.item_type"
+            @change="e => patchItem(it.id, { item_type: (e.target as HTMLSelectElement).value })"
+          >
+            <option value="wardrobe">类型：👗 服装换装</option>
+            <option value="prop">类型：📦 商品/道具</option>
+          </select>
+          <select
+            class="mini-select"
+            :value="it.bound_character_id || ''"
+            @change="e => patchItem(it.id, { bound_character_id: Number((e.target as HTMLSelectElement).value) || null })"
+          >
+            <option value="">{{ it.item_type === 'wardrobe' ? '独立展示服装（无模特）' : '独立画面商品 / 桌面特写' }}</option>
+            <option v-for="ch in characters" :key="ch.id" :value="ch.id">
+              {{ it.item_type === 'wardrobe' ? `穿在：${ch.name}` : `手持/使用：${ch.name}` }}
+            </option>
+          </select>
+        </div>
+
+        <input
+          :value="it.original_description"
+          class="field-input"
+          :placeholder="it.item_type === 'wardrobe' ? '原片被替换旧衣服特征（如：灰色短袖T恤、牛仔背带裤）' : '原片被替换旧道具/商品特征（如：右手持握的黑色对讲机、桌上白色瓶子）'"
+          @blur="e => patchItem(it.id, { original_description: (e.target as HTMLInputElement).value })"
+        />
+
+        <div v-if="it.replace_enabled" class="target-box">
+          <div
+            class="target-preview"
+            :class="{ zoomable: Boolean(it.target_image_path) }"
+            :title="it.target_image_path ? '点击查看目标商品/服装大图' : ''"
+            @click="it.target_image_path && openImageLightbox(it.target_image_path, `${it.name} · 目标${it.item_type === 'wardrobe' ? '服装' : '商品'}图`, it.target_description)"
+          >
+            <img v-if="it.target_image_path" :src="mediaUrl(it.target_image_path)" class="target-img" />
+            <span v-if="it.target_image_path" class="zoom-badge"><ZoomIn :size="12" /></span>
+            <div v-else class="target-empty">
+              {{ it.target_task_id ? 'AI 生图中…' : (it.item_type === 'wardrobe' ? '上传服装商品图' : '上传白底商品图') }}
+            </div>
+          </div>
+          <div class="target-controls">
+            <textarea
+              :value="it.target_description"
+              rows="2"
+              class="field-textarea"
+              :placeholder="it.item_type === 'wardrobe' ? '目标服装材质/版型描述（如：法式米白收腰连衣裙，珍珠扣）' : '目标电商商品外观/材质描述（如：哑光银色圆柱形保温杯，黑色旋盖）'"
+              @blur="e => patchItem(it.id, { target_description: (e.target as HTMLTextAreaElement).value })"
+            />
+            <div class="target-btns">
+              <label class="mini-btn">
+                上传商品图
+                <input type="file" accept="image/*" hidden @change="e => onUploadTarget('item', it.id, e)" />
+              </label>
+              <button class="mini-btn" :disabled="Boolean(it.target_task_id)" @click="onGenerateTarget('item', it)">
+                {{ it.target_task_id ? '生成中…' : 'AI 生成白底图' }}
+              </button>
+              <button class="mini-btn" @click="openLibraryPicker('item', it.id)">从资产库导入</button>
             </div>
           </div>
         </div>
@@ -297,13 +473,87 @@
             <button class="mini-btn" :disabled="!addBindCharId" @click="addBinding">绑定</button>
           </div>
         </div>
+
+        <!-- 本段服装与商品道具控制（自动继承角色绑定 + 支持纯商品特写镜手动添加） -->
+        <div class="sub-block">
+          <div class="block-title">片段 #{{ segment.idx }} 服装与商品道具</div>
+
+          <div v-if="inheritedCharItems.length" class="inherited-list">
+            <label
+              v-for="it in inheritedCharItems"
+              :key="`inh-${it.id}`"
+              class="inherited-row"
+            >
+              <input
+                type="checkbox"
+                :checked="!isItemDisabledInSegment(it.id)"
+                @change="e => toggleInheritedItemInSegment(it.id, (e.target as HTMLInputElement).checked)"
+              />
+              <span>
+                {{ it.item_type === 'wardrobe' ? '👗' : '📦' }}
+                <strong>{{ it.name }}</strong>
+                <em class="muted-mini">（随 {{ charName(it.bound_character_id) }} 自动生效）</em>
+              </span>
+            </label>
+          </div>
+
+          <div
+            v-for="(ib, idx) in activeExplicitItemBindings"
+            :key="`ib-${ib.itemId}-${idx}`"
+            class="binding-card"
+          >
+            <div class="binding-head">
+              <span class="item-bind-name">
+                {{ itemObj(ib.itemId)?.item_type === 'wardrobe' ? '👗' : '📦' }}
+                {{ itemObj(ib.itemId)?.name || `商品#${ib.itemId}` }}
+              </span>
+              <button
+                type="button"
+                class="mini-btn time-chip"
+                @click="$emit('seekToTime', ib.anchorTimeSec ?? 0)"
+              >
+                @{{ Number(ib.anchorTimeSec ?? 0).toFixed(1) }}s
+              </button>
+              <button class="icon-del" title="解绑" @click="removeItemBinding(ib.itemId)"><Trash2 :size="12" /></button>
+            </div>
+            <select
+              class="mini-select"
+              :value="ib.screenPosition || '居中'"
+              @change="e => updateItemBinding(ib.itemId, { screenPosition: (e.target as HTMLSelectElement).value })"
+            >
+              <option value="左侧">画面左侧</option>
+              <option value="左中">画面左中</option>
+              <option value="居中">画面居中</option>
+              <option value="右中">画面右中</option>
+              <option value="右侧">画面右侧</option>
+            </select>
+            <input
+              :value="ib.originalDescription || ''"
+              class="field-input"
+              placeholder="本段原商品/服装位置特征（留空则继承默认）"
+              @blur="e => updateItemBinding(ib.itemId, { originalDescription: (e.target as HTMLInputElement).value })"
+            />
+          </div>
+
+          <div v-if="addableItemsForSegment.length" class="add-bind-row">
+            <select v-model="addBindItemId" class="mini-select">
+              <option value="">添加本段展示商品 / 服装…</option>
+              <option v-for="it in addableItemsForSegment" :key="it.id" :value="it.id">
+                {{ it.item_type === 'wardrobe' ? '👗 ' : '📦 ' }}{{ it.name }}
+              </option>
+            </select>
+            <button class="mini-btn" :disabled="!addBindItemId" @click="addItemBinding">绑定</button>
+          </div>
+        </div>
       </template>
     </div>
 
-    <!-- 工作台角色库 / 场景库只读导入弹窗 -->
+    <!-- 工作台角色库 / 道具造型库 / 场景库只读导入弹窗 -->
     <div v-if="pickerOpen" class="modal-mask" @click.self="pickerOpen = false">
       <div class="modal-box">
-        <h3>{{ pickerKind === 'char' ? '从工作台角色库导入（只读）' : '从工作台场景库导入（只读）' }}</h3>
+        <h3>
+          {{ pickerKind === 'char' ? '从工作台角色库导入（只读）' : (pickerKind === 'item' ? '从工作台道具库 / 造型卡导入（只读）' : '从工作台场景库导入（只读）') }}
+        </h3>
         <div v-if="!pickerList.length" class="empty-tip">工作台暂无已生图的资产可导入</div>
         <div v-else class="lib-grid">
           <div v-for="item in pickerList" :key="item.id" class="lib-card" @click="selectLibraryItem(item)">
@@ -348,9 +598,10 @@ const props = defineProps<{
   projectId: number
   activeEpisodeId?: number | null
   characters: any[]
+  items: any[]
   scenes: any[]
   segment: any | null
-  libraryAssets: { characters: any[]; scenes: any[] }
+  libraryAssets: { characters: any[]; scenes: any[]; props?: any[]; stylings?: any[] }
   redetecting?: boolean
 }>()
 
@@ -358,6 +609,8 @@ const emit = defineEmits<{
   (e: 'refresh'): void
   (e: 'addCharacter'): void
   (e: 'deleteCharacter', id: number): void
+  (e: 'addItem', payload: { item_type: 'wardrobe' | 'prop'; bound_character_id?: number | null }): void
+  (e: 'deleteItem', id: number): void
   (e: 'addScene'): void
   (e: 'deleteScene', id: number): void
   (e: 'patchSegment', sid: number, payload: Record<string, any>): void
@@ -366,12 +619,29 @@ const emit = defineEmits<{
   (e: 'jumpToAppearance', segmentId: number, sec: number, episodeId?: number): void
 }>()
 
-const tab = ref<'chars' | 'scenes' | 'segment'>('chars')
+const tab = ref<'chars' | 'items' | 'scenes' | 'segment'>('chars')
 const addBindCharId = ref<number | ''>('')
+const addBindItemId = ref<number | ''>('')
 const pickerOpen = ref(false)
-const pickerKind = ref<'char' | 'scene'>('char')
+const pickerKind = ref<'char' | 'scene' | 'item'>('char')
 const pickerTargetId = ref<number>(0)
 const lightboxItem = ref<ReplaceLightboxItem | null>(null)
+
+function charMode(ch: any): 'replace_actor' | 'wardrobe_only' | 'keep' {
+  if (ch?.replace_mode === 'wardrobe_only') return 'wardrobe_only'
+  if (ch?.replace_mode === 'keep') return 'keep'
+  if (ch?.replace_mode === 'replace_actor') return 'replace_actor'
+  return ch?.replace_enabled === false ? 'keep' : 'replace_actor'
+}
+
+function itemsBoundToChar(cid: number): any[] {
+  return (props.items || []).filter(it => Number(it.bound_character_id) === Number(cid))
+}
+
+function addItemForChar(cid: number, itemType: 'wardrobe' | 'prop') {
+  emit('addItem', { item_type: itemType, bound_character_id: cid })
+  tab.value = 'items'
+}
 
 function openCharacterLightbox(ch: any) {
   lightboxItem.value = { kind: 'character', character: ch }
@@ -395,14 +665,79 @@ function appearanceSummary(ch: any): string {
 }
 
 const charMap = computed(() => new Map(props.characters.map(c => [c.id, c])))
-const pickerList = computed(() =>
-  pickerKind.value === 'char' ? props.libraryAssets.characters : props.libraryAssets.scenes,
-)
+const itemMap = computed(() => new Map((props.items || []).map(it => [it.id, it])))
+const pickerList = computed(() => {
+  if (pickerKind.value === 'char') return props.libraryAssets.characters || []
+  if (pickerKind.value === 'scene') return props.libraryAssets.scenes || []
+  return [...(props.libraryAssets.props || []), ...(props.libraryAssets.stylings || [])]
+})
 
 const unboundCharacters = computed(() => {
   const bound = new Set((props.segment?.bindings || []).map((b: any) => b.characterId))
   return props.characters.filter(c => !bound.has(c.id))
 })
+
+const activeExplicitItemBindings = computed(() =>
+  (props.segment?.item_bindings || []).filter((b: any) => !b.disabled),
+)
+
+const inheritedCharItems = computed(() => {
+  const appearingCharIds = new Set((props.segment?.bindings || []).map((b: any) => Number(b.characterId)))
+  const explicitActiveIds = new Set(activeExplicitItemBindings.value.map((b: any) => Number(b.itemId)))
+  return (props.items || []).filter(
+    it => it.replace_enabled && it.bound_character_id && appearingCharIds.has(Number(it.bound_character_id)) && !explicitActiveIds.has(it.id),
+  )
+})
+
+const addableItemsForSegment = computed(() => {
+  const explicitActiveIds = new Set(activeExplicitItemBindings.value.map((b: any) => Number(b.itemId)))
+  const inheritedIds = new Set(inheritedCharItems.value.map(it => it.id))
+  return (props.items || []).filter(it => !explicitActiveIds.has(it.id) && !inheritedIds.has(it.id))
+})
+
+function itemObj(id: number): any {
+  return itemMap.value.get(Number(id))
+}
+
+function isItemDisabledInSegment(itemId: number): boolean {
+  return (props.segment?.item_bindings || []).some((b: any) => Number(b.itemId) === Number(itemId) && b.disabled)
+}
+
+function toggleInheritedItemInSegment(itemId: number, enabled: boolean) {
+  if (!props.segment) return
+  const cur: any[] = (props.segment.item_bindings || []).filter((b: any) => Number(b.itemId) !== Number(itemId))
+  if (!enabled) cur.push({ itemId, disabled: true })
+  emit('patchSegment', props.segment.id, { item_bindings: cur })
+}
+
+function updateItemBinding(itemId: number, patch: Record<string, any>) {
+  if (!props.segment) return
+  const next = (props.segment.item_bindings || []).map((b: any) =>
+    Number(b.itemId) === Number(itemId) ? { ...b, ...patch } : b,
+  )
+  emit('patchSegment', props.segment.id, { item_bindings: next })
+}
+
+function removeItemBinding(itemId: number) {
+  if (!props.segment) return
+  const next = (props.segment.item_bindings || []).filter((b: any) => Number(b.itemId) !== Number(itemId))
+  emit('patchSegment', props.segment.id, { item_bindings: next })
+}
+
+function addItemBinding() {
+  if (!props.segment || !addBindItemId.value) return
+  const it = itemObj(Number(addBindItemId.value))
+  if (!it) return
+  const cur = (props.segment.item_bindings || []).filter((b: any) => Number(b.itemId) !== it.id)
+  cur.push({
+    itemId: it.id,
+    screenPosition: '居中',
+    originalDescription: it.original_description || '',
+    disabled: false,
+  })
+  addBindItemId.value = ''
+  emit('patchSegment', props.segment.id, { item_bindings: cur })
+}
 
 function charName(id: number): string {
   return charMap.value.get(id)?.name || `角色#${id}`
@@ -426,6 +761,15 @@ async function patchScene(sid: number, payload: Record<string, any>) {
   }
 }
 
+async function patchItem(iid: number, payload: Record<string, any>) {
+  try {
+    await replaceAPI.patchItem(props.projectId, iid, payload)
+    emit('refresh')
+  } catch (err: any) {
+    toast.error(err?.message || '保存服装/道具失败')
+  }
+}
+
 async function onMergeChar(sourceId: number, ev: Event) {
   const targetId = Number((ev.target as HTMLSelectElement).value)
   if (!targetId) return
@@ -438,13 +782,15 @@ async function onMergeChar(sourceId: number, ev: Event) {
   }
 }
 
-async function onUploadTarget(kind: 'char' | 'scene', id: number, ev: Event) {
+async function onUploadTarget(kind: 'char' | 'scene' | 'item', id: number, ev: Event) {
   const file = (ev.target as HTMLInputElement).files?.[0]
   if (!file) return
   try {
     const up = await replaceAPI.uploadImage(file)
     if (kind === 'char') {
       await replaceAPI.setCharacterTarget(props.projectId, id, { mode: 'upload', image_path: up.path })
+    } else if (kind === 'item') {
+      await replaceAPI.setItemTarget(props.projectId, id, { mode: 'upload', image_path: up.path })
     } else {
       await replaceAPI.setSceneTarget(props.projectId, id, { mode: 'upload', image_path: up.path })
     }
@@ -455,26 +801,28 @@ async function onUploadTarget(kind: 'char' | 'scene', id: number, ev: Event) {
   }
 }
 
-async function onGenerateTarget(kind: 'char' | 'scene', entity: any) {
+async function onGenerateTarget(kind: 'char' | 'scene' | 'item', entity: any) {
   const desc = String(entity.target_description || '').trim()
   if (!desc) {
-    toast.warning('请先填写目标描述后再生成定妆图')
+    toast.warning('请先填写目标描述后再生成参考图')
     return
   }
   try {
     if (kind === 'char') {
       await replaceAPI.setCharacterTarget(props.projectId, entity.id, { mode: 'generate', prompt: desc })
+    } else if (kind === 'item') {
+      await replaceAPI.setItemTarget(props.projectId, entity.id, { mode: 'generate', prompt: desc })
     } else {
       await replaceAPI.setSceneTarget(props.projectId, entity.id, { mode: 'generate', prompt: desc })
     }
-    toast.success('已提交 AI 定妆图生成任务')
+    toast.success('已提交 AI 参考图生成任务')
     emit('refresh')
   } catch (err: any) {
     toast.error(err?.message || '提交生图失败')
   }
 }
 
-function openLibraryPicker(kind: 'char' | 'scene', targetId: number) {
+function openLibraryPicker(kind: 'char' | 'scene' | 'item', targetId: number) {
   pickerKind.value = kind
   pickerTargetId.value = targetId
   pickerOpen.value = true
@@ -486,6 +834,12 @@ async function selectLibraryItem(item: any) {
       await replaceAPI.setCharacterTarget(props.projectId, pickerTargetId.value, {
         mode: 'library',
         library_character_id: item.id,
+      })
+    } else if (pickerKind.value === 'item') {
+      await replaceAPI.setItemTarget(props.projectId, pickerTargetId.value, {
+        mode: 'library',
+        library_item_id: item.id,
+        source_table: item.source_table || 'prop',
       })
     } else {
       await replaceAPI.setSceneTarget(props.projectId, pickerTargetId.value, {
@@ -539,8 +893,8 @@ function addBinding() {
 }
 .sub-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
   background: var(--bg-1);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -550,10 +904,115 @@ function addBinding() {
   border: none;
   background: transparent;
   color: var(--text-2);
-  font-size: 12px;
-  padding: 5px 6px;
+  font-size: 11px;
+  padding: 5px 4px;
   border-radius: 6px;
   cursor: pointer;
+  white-space: nowrap;
+}
+.mode-pills {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+}
+.mode-pill {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  padding: 4px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.mode-pill.on {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.char-items-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.bound-item-chip {
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.14);
+  color: #0284c7;
+  cursor: pointer;
+}
+.bound-item-chip.off {
+  opacity: 0.5;
+  text-decoration: line-through;
+}
+.mini-link-btn {
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--accent);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.mini-link-btn:hover {
+  border-color: var(--accent);
+}
+.item-add-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.accent-btn {
+  border-color: var(--accent) !important;
+  color: var(--accent) !important;
+  font-weight: 600;
+}
+.type-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.type-pill.wardrobe {
+  background: rgba(168, 85, 247, 0.14);
+  color: #9333ea;
+}
+.type-pill.prop {
+  background: rgba(14, 165, 233, 0.14);
+  color: #0284c7;
+}
+.inherited-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+}
+.inherited-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-1);
+  cursor: pointer;
+}
+.muted-mini {
+  font-style: normal;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+.item-bind-name {
+  font-weight: 600;
+  color: var(--text-1);
+  flex: 1;
 }
 .sub-tab.on {
   background: var(--accent);

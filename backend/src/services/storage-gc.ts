@@ -210,6 +210,11 @@ export async function collectActiveMediaReferences(keepRecentTaskDays = 7): Prom
     addRefWithCompanions(sc.thumbPath, refs)
     addRefWithCompanions(sc.targetImagePath, refs)
   }
+  const rItems = await db.select().from(schema.replaceItems)
+  for (const it of rItems) {
+    addRefWithCompanions(it.thumbPath, refs)
+    addRefWithCompanions(it.targetImagePath, refs)
+  }
   const rTakes = await db.select().from(schema.replaceTakes)
   for (const tk of rTakes) {
     addRefWithCompanions(tk.rawPath, refs)

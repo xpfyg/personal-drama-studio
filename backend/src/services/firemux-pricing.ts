@@ -6,7 +6,7 @@
  * - 支持文本（Token）、图片（按张 / 质量档 / Token）、视频（按秒+分辨率 / Seedance 双档视频 Token）计费计算。
  */
 
-export type PricingServiceType = 'text' | 'image' | 'video'
+export type PricingServiceType = 'text' | 'image' | 'video' | 'audio'
 
 export interface FiremuxModelPricing {
   name: string
@@ -292,6 +292,7 @@ const FALLBACK_CATALOG: Record<string, FiremuxModelPricing> = {
   'seedance-2-0-mini-260615': { name: 'seedance-2-0-mini-260615', fullName: 'Seedance 2.0 Mini', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 3.382353, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 2.058824 } },
   'happywan': { name: 'happywan', fullName: 'HappyWan', serviceType: 'video', factory: 'qwen', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.2, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720P', maxDuration: 45 } },
   'happywan-prime': { name: 'happywan-prime', fullName: 'HappyWan Prime', serviceType: 'video', factory: 'qwen', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.25, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720P', maxDuration: 45 } },
+  'doubao-seed-audio-1-5-261128': { name: 'doubao-seed-audio-1-5-261128', fullName: 'SeedAudio 1.5', serviceType: 'audio', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 75, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
 }
 
 interface CatalogCacheEntry {
@@ -452,6 +453,26 @@ function parseTokensatuPricingRecords(json: any): FiremuxModelPricing[] {
           defaultResolution: '720P',
           resolutionPricing: { '480P': p480, '720P': p720, '1080P': p1080 },
         },
+      })
+      continue
+    }
+
+    if (/seed-audio/i.test(lower) || /音频|audio/i.test(String(m?.tags || ''))) {
+      const ratio = Number(m?.model_ratio)
+      const outputPrice = Number.isFinite(ratio) && ratio > 0 ? ratio * 2 : 75
+      out.push({
+        name,
+        fullName: /seed-audio/i.test(lower) ? 'SeedAudio 1.5' : name,
+        serviceType: 'audio',
+        factory: /doubao|seed-audio/i.test(lower) ? 'volcengine' : 'openai',
+        billingType: 'separated',
+        priceUnit: 'token',
+        currency: 'USD',
+        discountRate,
+        price: null,
+        inputPrice: null,
+        outputPrice,
+        pricingConfig: { conversionRate: TOKENSATU_CNY_RATE, displayCurrency: 'CNY' },
       })
       continue
     }

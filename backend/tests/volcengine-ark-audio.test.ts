@@ -273,6 +273,44 @@ test('resolveArkMediaInputUrl passes speaker/file/tos URIs, rejects local video 
   assert.match(inlineAudio, /^data:audio\/wav;base64,/)
 })
 
+test('openai relay provider posts /v1/audio/speech with metadata pass-through and parses official Ark JSON', async () => {
+  capturedRequests.length = 0
+  nextResponseMode = 'sync_ok'
+
+  const relayCfg = {
+    provider: 'openai',
+    baseUrl: `  ${mockBaseUrl}/ `,
+    apiKey: 'sk-relay-test',
+    model: 'doubao-seed-audio-1-5-261128',
+  }
+  const result = await runVolcengineArkAudioTask(relayCfg, {
+    prompt: '林建国（@音频1）温和地说：“走吧小舟，回家吃饭。”',
+    referenceAudioUrls: ['data:audio/mp3;base64,SUQzBAAAAAA='],
+    audioConfig: { sample_rate: 48000, speech_rate: 30 },
+    include: ['subtitles.jsonl', 'subtitles.srt'],
+    outputFormat: 'wav',
+  })
+
+  assert.equal(capturedRequests.length, 1)
+  assert.equal(capturedRequests[0].url, '/v1/audio/speech')
+  const body = capturedRequests[0].body
+  assert.equal(body.model, 'doubao-seed-audio-1-5-261128')
+  assert.equal(body.input, '林建国温和地说：“走吧小舟，回家吃饭。”')
+  assert.equal(body.response_format, 'wav')
+  assert.equal(body.speed, 1.3)
+  assert.ok(body.metadata, 'expected metadata object for relay pass-through')
+  assert.equal(body.metadata.output_format, 'wav')
+  assert.deepEqual(body.metadata.audio_config, { sample_rate: 48000, speech_rate: 30 })
+  assert.deepEqual(body.metadata.include, ['subtitles.jsonl', 'subtitles.srt'])
+  assert.equal(body.metadata.content.length, 2)
+  assert.equal(body.metadata.content[0].text, '林建国（@音频1）温和地说：“走吧小舟，回家吃饭。”')
+  assert.equal(body.metadata.content[1].role, 'reference_audio')
+
+  assert.equal(result.viaRelaySpeechEndpoint, undefined)
+  assert.equal(result.subtitles?.length, 2)
+  assert.ok(result.buffer.length > 1024)
+})
+
 test('404 ModelNotOpen throws VolcengineModelNotOpenError', async () => {
   nextResponseMode = 'model_not_open'
   await assert.rejects(

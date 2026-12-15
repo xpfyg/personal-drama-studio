@@ -4,7 +4,7 @@ import { aiConfigAPI } from './useApi'
 export interface FiremuxPricingModel {
   name: string
   full_name: string
-  service_type: 'text' | 'image' | 'video'
+  service_type: 'text' | 'image' | 'video' | 'audio'
   factory: string
   billing_type: string
   price_unit: string

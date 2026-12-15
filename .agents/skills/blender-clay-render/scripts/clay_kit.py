@@ -984,6 +984,373 @@ def set_constant_hide_keyframes(obj: bpy.types.Object, frame_hide_pairs: Sequenc
                 kp.interpolation = "CONSTANT"
 
 
+def _clamp_bezier_handles(*objs: bpy.types.Object) -> None:
+    """Apply AUTO_CLAMPED Bezier handles across all F-Curves to prevent spline overshoot/bounce."""
+    for animated in objs:
+        for fc in _iter_action_fcurves(animated):
+            for kp in fc.keyframe_points:
+                kp.interpolation = "BEZIER"
+                kp.handle_left_type = "AUTO_CLAMPED"
+                kp.handle_right_type = "AUTO_CLAMPED"
+
+
+def _create_tracked_camera_rig(
+    name: str,
+    start_sec: float,
+    init_pos: Sequence[float],
+    init_target: Sequence[float],
+    fov_deg: float = 54.0,
+    roll_deg: float = 0.0,
+    bind_marker: bool = True,
+) -> Tuple[bpy.types.Object, bpy.types.Object, bpy.types.Object]:
+    """
+    Create a two-tier camera rig:
+      Rig_Empty (with TRACK_TO aiming at Target) -> child Camera (with local Z roll_deg for Dutch tilt).
+    Keeping roll on the child camera prevents TRACK_TO UP_Y from wiping out Dutch-angle rotation.
+    """
+    rig = add_empty(f"{name}_Rig", loc=init_pos, collection="05_Cameras")
+    target = add_empty(f"{name}_Target", loc=init_target, collection="05_Cameras")
+    con = rig.constraints.new(type="TRACK_TO")
+    con.target = target
+    con.track_axis = "TRACK_NEGATIVE_Z"
+    con.up_axis = "UP_Y"
+
+    cam_data = bpy.data.cameras.new(name)
+    cam_data.sensor_fit = "VERTICAL"
+    cam_data.angle = math.radians(float(fov_deg))
+    cam_data.clip_start = 0.2
+    cam_data.clip_end = 1000.0
+    cam_obj = bpy.data.objects.new(name, cam_data)
+    _link_only_to_collection(cam_obj, "05_Cameras")
+    cam_obj.parent = rig
+    cam_obj.location = (0.0, 0.0, 0.0)
+    cam_obj.rotation_euler = (0.0, 0.0, math.radians(float(roll_deg)))
+
+    scene = bpy.context.scene
+    if scene.camera is None:
+        scene.camera = cam_obj
+    if bind_marker:
+        marker = scene.timeline_markers.new(name=name, frame=sec_to_frame(start_sec))
+        marker.camera = cam_obj
+    return rig, cam_obj, target
+
+
+def add_static_lockoff_camera(
+    name: str,
+    start_sec: float,
+    end_sec: float,
+    pos: Sequence[float],
+    target: Sequence[float],
+    fov_deg: float = 50.0,
+    roll_deg: float = 0.0,
+    breathing_amp: float = 0.0,
+    bind_marker: bool = True,
+) -> Tuple[bpy.types.Object, bpy.types.Object]:
+    """
+    Cold, authoritative static tripod lock-off camera (定机位 / 俯仰权力构图 / 荷兰微斜角).
+    Set `roll_deg` (e.g. 4.5 to 7.0) for psychological Dutch tilt; set `breathing_amp` (e.g. 0.015)
+    for subtle handheld intimacy without forward pushing.
+    """
+    rig, cam_obj, tgt = _create_tracked_camera_rig(
+        name, start_sec, pos, target, fov_deg=fov_deg, roll_deg=roll_deg, bind_marker=bind_marker
+    )
+    px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+    if breathing_amp > 0.0 and (end_sec - start_sec) > 1.2:
+        steps = max(3, int(round((end_sec - start_sec) / 1.4)) + 1)
+        for i in range(steps):
+            t = start_sec + (end_sec - start_sec) * (i / max(1, steps - 1))
+            phase = i * math.pi * 0.85
+            dx = float(breathing_amp) * 0.6 * math.sin(phase)
+            dz = float(breathing_amp) * math.cos(phase)
+            key_pose(rig, t, loc=(px + dx, py, pz + dz))
+            key_pose(tgt, t, loc=target)
+    else:
+        key_pose(rig, start_sec, loc=pos)
+        key_pose(rig, end_sec, loc=pos)
+        key_pose(tgt, start_sec, loc=target)
+        key_pose(tgt, end_sec, loc=target)
+    _clamp_bezier_handles(rig, tgt)
+    return cam_obj, tgt
+
+
+def add_lateral_dolly_camera(
+    name: str,
+    start_sec: float,
+    end_sec: float,
+    from_pos: Sequence[float],
+    to_pos: Sequence[float],
+    from_target: Sequence[float],
+    to_target: Optional[Sequence[float]] = None,
+    fov_deg: float = 54.0,
+    roll_deg: float = 0.0,
+    bind_marker: bool = True,
+) -> Tuple[bpy.types.Object, bpy.types.Object]:
+    """
+    Smooth lateral / diagonal parallax dolly camera (横向视差滑轨 / 前景遮挡揭示).
+    Moves parallel to the subject plane to create cinematic depth without repetitive forward push-ins.
+    """
+    tgt_end = to_target if to_target is not None else from_target
+    rig, cam_obj, tgt = _create_tracked_camera_rig(
+        name, start_sec, from_pos, from_target, fov_deg=fov_deg, roll_deg=roll_deg, bind_marker=bind_marker
+    )
+    key_pose(rig, start_sec, loc=from_pos)
+    key_pose(rig, end_sec, loc=to_pos)
+    key_pose(tgt, start_sec, loc=from_target)
+    key_pose(tgt, end_sec, loc=tgt_end)
+    _clamp_bezier_handles(rig, tgt)
+    return cam_obj, tgt
+
+
+def add_arc_orbit_camera(
+    name: str,
+    start_sec: float,
+    end_sec: float,
+    pivot: Sequence[float],
+    radius: float,
+    start_angle_deg: float,
+    end_angle_deg: float,
+    cam_z_start: float = 1.50,
+    cam_z_end: Optional[float] = None,
+    target_z: float = 1.45,
+    fov_deg: float = 50.0,
+    roll_deg: float = 0.0,
+    samples: int = 12,
+    bind_marker: bool = True,
+) -> Tuple[bpy.types.Object, bpy.types.Object]:
+    """
+    True polar orbital arc camera (极坐标圆弧环绕运镜).
+    Samples a smooth polar arc around `pivot` at constant `radius` so mid-shot distance never shrinks
+    into 9:16 vertical edge-clipping. Angle convention: -90 deg = front (-Y), 0 deg = right (+X).
+    """
+    cx, cy = float(pivot[0]), float(pivot[1])
+    z1 = float(cam_z_start)
+    z2 = float(cam_z_end) if cam_z_end is not None else z1
+    a0 = math.radians(float(start_angle_deg))
+    init_pos = (cx + float(radius) * math.cos(a0), cy + float(radius) * math.sin(a0), z1)
+    init_tgt = (cx, cy, float(target_z))
+    rig, cam_obj, tgt = _create_tracked_camera_rig(
+        name, start_sec, init_pos, init_tgt, fov_deg=fov_deg, roll_deg=roll_deg, bind_marker=bind_marker
+    )
+    n = max(4, int(samples))
+    for i in range(n):
+        u = i / float(n - 1)
+        u_s = u * u * (3.0 - 2.0 * u)  # smoothstep ease-in-out
+        t = start_sec + (end_sec - start_sec) * u
+        ang = math.radians(float(start_angle_deg) + (float(end_angle_deg) - float(start_angle_deg)) * u_s)
+        cz = z1 + (z2 - z1) * u_s
+        px = cx + float(radius) * math.cos(ang)
+        py = cy + float(radius) * math.sin(ang)
+        key_pose(rig, t, loc=(px, py, cz))
+        key_pose(tgt, t, loc=init_tgt)
+    _clamp_bezier_handles(rig, tgt)
+    return cam_obj, tgt
+
+
+def add_pull_back_reveal_camera(
+    name: str,
+    start_sec: float,
+    end_sec: float,
+    close_pos: Sequence[float],
+    wide_pos: Sequence[float],
+    close_target: Sequence[float],
+    wide_target: Sequence[float],
+    pull_at_sec: Optional[float] = None,
+    pull_dur_sec: float = 1.8,
+    fov_deg: float = 54.0,
+    roll_deg: float = 0.0,
+    bind_marker: bool = True,
+) -> Tuple[bpy.types.Object, bpy.types.Object]:
+    """
+    Dolly-out reveal / isolation pull-back camera (后拉揭示 / 孤立抽离).
+    Holds close framing until `pull_at_sec`, smoothly pulls back over `pull_dur_sec`, then settles steady.
+    """
+    rig, cam_obj, tgt = _create_tracked_camera_rig(
+        name, start_sec, close_pos, close_target, fov_deg=fov_deg, roll_deg=roll_deg, bind_marker=bind_marker
+    )
+    p_start = float(start_sec) if pull_at_sec is None else max(float(start_sec), min(float(pull_at_sec), float(end_sec) - 0.15))
+    p_end = min(float(end_sec), p_start + max(0.3, float(pull_dur_sec)))
+
+    key_pose(rig, start_sec, loc=close_pos)
+    key_pose(tgt, start_sec, loc=close_target)
+    if p_start > start_sec + 0.04:
+        key_pose(rig, p_start, loc=close_pos)
+        key_pose(tgt, p_start, loc=close_target)
+    key_pose(rig, p_end, loc=wide_pos)
+    key_pose(tgt, p_end, loc=wide_target)
+    if end_sec > p_end + 0.04:
+        key_pose(rig, end_sec, loc=wide_pos)
+        key_pose(tgt, end_sec, loc=wide_target)
+    _clamp_bezier_handles(rig, tgt)
+    return cam_obj, tgt
+
+
+def add_crane_jib_camera(
+    name: str,
+    start_sec: float,
+    end_sec: float,
+    base_xy: Sequence[float],
+    z_start: float,
+    z_end: float,
+    target_start: Sequence[float],
+    target_end: Sequence[float],
+    end_xy: Optional[Sequence[float]] = None,
+    fov_deg: float = 56.0,
+    roll_deg: float = 0.0,
+    bind_marker: bool = True,
+) -> Tuple[bpy.types.Object, bpy.types.Object]:
+    """
+    Vertical crane / jib reveal camera (垂直摇臂升降俯仰).
+    Ideal for low-to-eye power entrances or rising high-angle isolation reveals.
+    """
+    ex, ey = (float(end_xy[0]), float(end_xy[1])) if end_xy is not None else (float(base_xy[0]), float(base_xy[1]))
+    p0 = (float(base_xy[0]), float(base_xy[1]), float(z_start))
+    p1 = (ex, ey, float(z_end))
+    rig, cam_obj, tgt = _create_tracked_camera_rig(
+        name, start_sec, p0, target_start, fov_deg=fov_deg, roll_deg=roll_deg, bind_marker=bind_marker
+    )
+    key_pose(rig, start_sec, loc=p0)
+    key_pose(rig, end_sec, loc=p1)
+    key_pose(tgt, start_sec, loc=target_start)
+    key_pose(tgt, end_sec, loc=target_end)
+    _clamp_bezier_handles(rig, tgt)
+    return cam_obj, tgt
+
+
+def add_follow_track_camera(
+    name: str,
+    start_sec: float,
+    end_sec: float,
+    actor_obj: bpy.types.Object,
+    world_offset: Sequence[float] = (0.0, -2.2, 1.48),
+    target_offset: Sequence[float] = (0.0, 0.0, 1.42),
+    fov_deg: float = 54.0,
+    roll_deg: float = 0.0,
+    samples: int = 12,
+    bind_marker: bool = True,
+) -> Tuple[bpy.types.Object, bpy.types.Object]:
+    """
+    Lead / side / tail follow-tracking camera (人物走位定距跟拍).
+    Samples `actor_obj` world position across [start_sec, end_sec] so camera motion is motivated
+    by the character walking through space rather than pushing in on a static figure.
+    """
+    scene = bpy.context.scene
+    w_off = Vector((float(world_offset[0]), float(world_offset[1]), float(world_offset[2])))
+    t_off = Vector((float(target_offset[0]), float(target_offset[1]), float(target_offset[2])))
+
+    scene.frame_set(sec_to_frame(start_sec))
+    bpy.context.view_layer.update()
+    a0 = actor_obj.matrix_world.translation.copy()
+    rig, cam_obj, tgt = _create_tracked_camera_rig(
+        name, start_sec, tuple(a0 + w_off), tuple(a0 + t_off), fov_deg=fov_deg, roll_deg=roll_deg, bind_marker=bind_marker
+    )
+    n = max(4, int(samples))
+    for i in range(n):
+        u = i / float(n - 1)
+        t = start_sec + (end_sec - start_sec) * u
+        scene.frame_set(sec_to_frame(t))
+        bpy.context.view_layer.update()
+        ap = actor_obj.matrix_world.translation.copy()
+        key_pose(rig, t, loc=tuple(ap + w_off))
+        key_pose(tgt, t, loc=tuple(ap + t_off))
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+    _clamp_bezier_handles(rig, tgt)
+    return cam_obj, tgt
+
+
+def add_whip_pan_camera(
+    name: str,
+    start_sec: float,
+    end_sec: float,
+    pos: Sequence[float],
+    from_target: Sequence[float],
+    to_target: Sequence[float],
+    whip_at_sec: float,
+    whip_dur_sec: float = 0.32,
+    fov_deg: float = 52.0,
+    roll_deg: float = 0.0,
+    bind_marker: bool = True,
+) -> Tuple[bpy.types.Object, bpy.types.Object]:
+    """
+    Rapid dramatic whip-pan reaction camera (0.3s 戏剧甩摇反应切).
+    Holds `from_target` until `whip_at_sec`, snaps rapidly to `to_target`, and locks dead-still.
+    """
+    rig, cam_obj, tgt = _create_tracked_camera_rig(
+        name, start_sec, pos, from_target, fov_deg=fov_deg, roll_deg=roll_deg, bind_marker=bind_marker
+    )
+    w_start = max(float(start_sec), min(float(whip_at_sec), float(end_sec) - 0.12))
+    w_end = min(float(end_sec), w_start + max(0.18, float(whip_dur_sec)))
+
+    key_pose(rig, start_sec, loc=pos)
+    key_pose(rig, end_sec, loc=pos)
+    key_pose(tgt, start_sec, loc=from_target)
+    if w_start > start_sec + 0.03:
+        key_pose(tgt, w_start, loc=from_target)
+    key_pose(tgt, w_end, loc=to_target)
+    if end_sec > w_end + 0.03:
+        key_pose(tgt, end_sec, loc=to_target)
+    _clamp_bezier_handles(rig, tgt)
+    return cam_obj, tgt
+
+
+def check_vertical_framing(
+    scene: Optional[bpy.types.Scene] = None,
+    margin: float = 0.06,
+) -> List[Dict[str, object]]:
+    """
+    Automated 9:16 vertical frustum safety check across all timeline marker cameras.
+    Flags shots where (a) zero visible actor roots fall inside the safe box [margin, 1-margin], or
+    (b) an actor's head/chest center is half-sliced right on the vertical frame border.
+    """
+    from bpy_extras.object_utils import world_to_camera_view
+
+    sc = scene if scene is not None else bpy.context.scene
+    actors_col = bpy.data.collections.get("03_Actors")
+    actor_objs = set(actors_col.objects) if actors_col is not None else set(bpy.data.objects)
+    pawns = [
+        o for o in actor_objs
+        if o.name.endswith("_Root") and o.type == "EMPTY" and o.parent is None and not o.hide_render
+    ]
+    markers = sorted(sc.timeline_markers, key=lambda m: m.frame)
+    issues: List[Dict[str, object]] = []
+    if not pawns or not markers:
+        return issues
+
+    for idx, m in enumerate(markers):
+        cam = m.camera
+        if cam is None:
+            continue
+        f_start = int(m.frame)
+        f_end = int(markers[idx + 1].frame - 1) if idx + 1 < len(markers) else int(sc.frame_end)
+        sample_frames = sorted(set([
+            min(f_end, f_start + 2),
+            (f_start + f_end) // 2,
+            max(f_start, f_end - 2),
+        ]))
+        for f in sample_frames:
+            sc.frame_set(f)
+            bpy.context.view_layer.update()
+            safe_count = 0
+            border_clipped = []
+            for p in pawns:
+                pt = p.matrix_world.translation + Vector((0.0, 0.0, 1.32))
+                uv = world_to_camera_view(sc, cam, pt)
+                if uv.z <= 0.2:
+                    continue
+                if margin <= uv.x <= (1.0 - margin) and margin <= uv.y <= (1.0 - margin):
+                    safe_count += 1
+                elif (0.005 <= uv.x < margin or (1.0 - margin) < uv.x <= 0.995) and 0.05 <= uv.y <= 0.95:
+                    border_clipped.append({"actor": p.name, "u": round(float(uv.x), 3), "v": round(float(uv.y), 3)})
+            if safe_count == 0:
+                issues.append({"marker": m.name, "frame": f, "reason": "no_actor_in_safe_frame"})
+            elif border_clipped:
+                issues.append({"marker": m.name, "frame": f, "reason": "actor_border_clipped", "details": border_clipped})
+
+    sc.frame_set(1)
+    bpy.context.view_layer.update()
+    return issues
+
+
 def finalize_and_save(blend_path: str) -> None:
     """Save the packed, editable .blend file cleanly."""
     bpy.ops.wm.save_as_mainfile(filepath=blend_path)

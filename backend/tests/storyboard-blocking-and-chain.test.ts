@@ -237,9 +237,9 @@ test('syncNextShotPromptWithPrevTail idempotently injects @上一镜尾帧 conti
   assert.equal(payload.referenceImageUrls[0], 'static/images/sheet_s2.png')
   assert.equal(payload.referenceImageUrls[1], 'static/images/blocking_s2.png')
   assert.equal(payload.referenceImageUrls[2], 'static/videos/shot1_test_tail.jpg')
-  assert.match(payload.prompt, /@图片1故事板/)
-  assert.match(payload.prompt, /@图片2站位骨架/)
-  assert.match(payload.prompt, /@图片3上一镜尾帧/)
+  assert.match(payload.prompt, /@图片1（故事板）/)
+  assert.match(payload.prompt, /@图片2（站位骨架）/)
+  assert.match(payload.prompt, /@图片3（上一镜尾帧）/)
 })
 
 test.after(async () => {

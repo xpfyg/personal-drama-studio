@@ -9,7 +9,7 @@ description: >-
   short-drama blocking (accent snap-push + hold, axial punch-in cuts) and uploading/merging
   clay previs into Tuotu Drama Studio via `./pds storyboards upload-clay`.
 metadata:
-  skill_version: "1.2.0"
+  skill_version: "1.3.0"
 ---
 
 # Blender Clay Render · 本地零插件白模预演与 HappyWan 成片工作流（macOS / Windows 跨平台）
@@ -34,17 +34,22 @@ metadata:
 
 ---
 
-## 竖屏短剧快节奏镜头语言规范（告别线性慢推）
+## 竖屏短剧全场景 × 多节奏镜头语言规范（告别单一急推与线性慢推）
+
+完整四档节奏表、八大高频场景调度母版与 HappyWan 运镜词典见 [short-drama-camera-choreography.md](./references/short-drama-camera-choreography.md)。编写任何 `build_shot_XX.py` 前必须遵守以下防单调硬性配额：
 
 - **短剧 × HappyWan 黄金切镜配比（音频先行优先）**：
-  - 对白戏/剧情短剧优先采用 **SeedAudio 原声先行（Audio-First Pre-lay）**：先调用 `./pds storyboards prelay-audio --speech-rate 1.3 --out-dir ...`（用户可选 `--no-bgm` 或 `--with-bgm`）拿到 `shot_XX.wav` 与 `shot_XX_timing.json` 真实时长与逐句时间戳，再让 Blender 场景时长与切镜点 `1:1` 跟随音频（HappyWan 支持最高 `45s` 长镜，常规 `15s–25s` 含 `4–5` 刀，平均单切 `ASL = 2.2s–4.0s`），彻底告别后期 `atempo` 拉伸变调。
-  - 每个子切镜首尾保留约 `0.2s` 安全余量，既保持凌厉节奏，又避免 `< 1.5s` 超碎切镜导致 HappyWan 口型串镜。
-- **运镜改“全程线性慢推”为“重音急推 + 定格”**：
-  - 严禁 `start_sec → end_sec` 全程 `8–10s` 匀速微移 `20cm`。
-  - 统一使用 **`ck.add_punch_shot_camera(...)`**：常规对话稳住机位，卡在反转词/刺痛词重音时刻于 **`0.7s–1.1s` 内快推至近景/特写并立即硬定格**（自动锁定 `AUTO_CLAMPED` 手柄防贝塞尔曲线过冲回弹）。
-- **同轴跳切 + 反应/道具重音切**：
-  - **同轴跳切（Axial Punch-in）**：同一机位轴线内从中景直接硬切到大特写（景别跳两档），情绪冲击力强且背景方向不变，HappyWan 参考白模生成空间一致性最高。
-  - **话音未落切反应 / 道具特写**：狠话尾字直接切对手 `1.5s–2.0s` 反应镜，或切 `1.2s–1.8s` 关键道具特写（如攥紧的拳、亮起的弹窗、递出的账本/纸飞机）。
+  - 对白戏/剧情短剧优先采用 **SeedAudio 原声先行（Audio-First Pre-lay）**：先调用 `./pds storyboards prelay-audio --speech-rate 1.3 --out-dir ...`（用户可选 `--no-bgm` 或 `--with-bgm`）拿到 `shot_XX.wav` 与 `shot_XX_timing.json` 真实时长与逐句时间戳，再让 Blender 场景时长与切镜点 `1:1` 跟随音频（HappyWan 支持最高 `45s` 长镜，常规 `12s–18s` 含 `3–4` 刀），彻底告别后期 `atempo` 拉伸变调。
+  - 每个子切镜首尾保留约 `0.2s` 安全余量，避免 `< 1.5s` 超碎切镜导致 HappyWan 口型串镜。
+- **严禁满屏滥用急推（急推配额铁律）**：
+  - `ck.add_punch_shot_camera(...)`（重音急推 + 定格）是**核爆级视觉重音**，**每 60 秒成片最多使用 1–2 次**（占总切镜 `≤ 15%`），**严禁连续两个子切镜连用急推**！
+  - 任意包含 `3–4` 个子切镜的 `12–18s` 长镜内部，必须至少包含 **1 个稳态定机位（`ck.add_static_lockoff_camera`）** + **1 种非前推空间运镜**（`add_lateral_dolly_camera` 横向视差滑轨 / `add_arc_orbit_camera` 极坐标圆弧环绕 / `add_crane_jib_camera` 垂直升降摇臂 / `add_pull_back_reveal_camera` 后拉揭示 / `add_follow_track_camera` 人物走位跟拍 / `add_whip_pan_camera` 快速甩摇）。
+- **按四档剧情节奏匹配镜头呼吸**：
+  - **蓄压期（Tier 1）**：冷峻定机位 / 前景遮挡极缓横移 / `4°–6°` 荷兰微斜角；
+  - **高频交锋（Tier 2）**：靠**景别硬切 + 高低俯仰权力反差**（高位者微仰 `z=1.35m` 稳拍 vs 失态者微俯 `z=1.72m`）与人物走位跟拍提速，而非靠镜头前推；
+  - **反转核爆（Tier 3）**：贴桌面道具跟滑 / 后拉揭示 + 全片唯一授权的 1 次 `add_punch_shot_camera` 或 `add_whip_pan_camera`；
+  - **暧昧与片尾悬念钩子（Tier 4）**：`add_arc_orbit_camera` 慢速极坐标圆弧带动背景流光 → 切入**纯定机位大特写**锁死 `2.0s–3.0s` 眼神呼吸。
+- **内置 9:16 防出画预检**：每个 `build_shot_XX.py` 末尾调用 `issues = ck.check_vertical_framing(scene)`，确认无角色被竖屏左右边缘裁切后再正式 GPU 渲染。
 
 ---
 

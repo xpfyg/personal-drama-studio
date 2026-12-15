@@ -154,9 +154,13 @@ async function listActiveTtsConfigs(explicitConfigId?: number): Promise<AIConfig
     const one = await getConfigById(explicitConfigId)
     return one ? [one] : []
   }
-  const rows = (await db.select().from(schema.aiServiceConfigs)
-    .where(eq(schema.aiServiceConfigs.serviceType, 'tts')))
-    .filter(r => r.isActive && isOfficialProvider('tts', r.provider) && Boolean(String(r.apiKey || '').trim()))
+  const rows = (await db.select().from(schema.aiServiceConfigs))
+    .filter(r =>
+      (r.serviceType === 'tts' || r.serviceType === 'audio')
+      && r.isActive
+      && isOfficialProvider(r.serviceType, r.provider)
+      && Boolean(String(r.apiKey || '').trim()),
+    )
     .sort((a, b) => (b.priority || 0) - (a.priority || 0))
 
   return rows.map(r => {
@@ -319,7 +323,7 @@ async function synthesizeWithConfig(
   sampleText: string,
 ): Promise<{ buffer: Buffer; ext: 'mp3' | 'wav'; modelUsed: string }> {
   const provider = cfg.provider.toLowerCase()
-  if (provider === 'volcengine') {
+  if (provider === 'volcengine' || /seed-audio/i.test(cfg.model || '')) {
     const hasCjk = /[\u4e00-\u9fff]/.test(`${voicePrompt} ${sampleText}`)
     const arkPrompt = hasCjk
       ? `录音棚近讲纯净人声干声，严格无背景音乐、无环境音效、无混响。说话人（${voicePrompt}）清晰自然地说道：[0.2s:4.6s]“${sampleText}”`

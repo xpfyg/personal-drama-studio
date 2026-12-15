@@ -173,7 +173,7 @@ test('ensureSequenceConsistentStagingPlans, assembleStoryboardVideoPayload, and 
   assert.ok(!payload2.referenceImageUrls.includes('static/videos/shot1_tail.jpg'))
   assert.ok(!payload2.prompt.includes('【前镜衔接】'), '被门控阻断时应剥离残留【前镜衔接】')
   assert.match(payload2.prompt, /【场次环境与站位硬锁】/)
-  assert.match(payload2.prompt, /@图片1大学礼堂 参考图仅继承建筑材质与主光结构/)
+  assert.match(payload2.prompt, /@图片1（大学礼堂） 参考图仅继承建筑材质与主光结构/)
   assert.match(payload2.prompt, /全场坐满黑袍毕业生/)
 
   // Test POST /storyboards/:id/sync-sequence-staging propagates edits from Shot 2 -> Shot 3 without touching Shot 1

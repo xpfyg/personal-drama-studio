@@ -22,12 +22,16 @@ import {
   buildHappyWanVideoEditPrompt,
   buildKeyframeEditPrompt,
   type PromptCharacterBinding,
+  type PromptItemBinding,
   type PromptSceneConfig,
 } from './prompt-builder.js'
 import {
+  normalizeCharacterMode,
+  normalizeItemType,
   normalizeOrientation8,
   parseReplaceSettings,
   type ReplaceSegmentBinding,
+  type ReplaceSegmentItemBinding,
   type ReplaceSubShot,
 } from './types.js'
 
@@ -78,6 +82,31 @@ function parseSubShots(raw?: string | null): ReplaceSubShot[] {
   }
 }
 
+function parseItemBindings(raw?: string | null): ReplaceSegmentItemBinding[] {
+  if (!raw) return []
+  try {
+    const arr = JSON.parse(raw)
+    if (!Array.isArray(arr)) return []
+    return arr
+      .filter(item => item && Number.isInteger(Number(item.itemId)))
+      .map(item => ({
+        itemId: Number(item.itemId),
+        originalDescription: item.originalDescription ? String(item.originalDescription) : undefined,
+        screenPosition: item.screenPosition ? String(item.screenPosition) : undefined,
+        bbox: Array.isArray(item.bbox) && item.bbox.length === 4 ? item.bbox.map(Number) as [number, number, number, number] : undefined,
+        anchorTimeSec: Number.isFinite(Number(item.anchorTimeSec)) && Number(item.anchorTimeSec) >= 0
+          ? Math.round(Number(item.anchorTimeSec) * 100) / 100
+          : undefined,
+        subShotIndex: Number.isInteger(Number(item.subShotIndex)) && Number(item.subShotIndex) >= 0
+          ? Number(item.subShotIndex)
+          : undefined,
+        disabled: Boolean(item.disabled),
+      }))
+  } catch {
+    return []
+  }
+}
+
 function inferImageSize(width?: number | null, height?: number | null): string {
   const w = Number(width || 1280)
   const h = Number(height || 720)
@@ -93,6 +122,7 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
   project: typeof schema.replaceProjects.$inferSelect
   segment: typeof schema.replaceSegments.$inferSelect
   characters: PromptCharacterBinding[]
+  items: PromptItemBinding[]
   scene: PromptSceneConfig | null
   adoptedKeyframePath: string | null
 }> {
@@ -107,19 +137,76 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
 
   const bindings = parseBindings(segment.bindingsJson)
   const characters: PromptCharacterBinding[] = []
+  const appearingCharIds = new Set<number>()
   for (const b of bindings) {
     const ch = charMap.get(b.characterId)
     if (!ch) continue
+    appearingCharIds.add(ch.id)
+    const replaceMode = normalizeCharacterMode(ch.replaceMode, ch.replaceEnabled)
     characters.push({
       characterId: ch.id,
       name: ch.name,
       orientation: b.orientation,
       originalAppearance: b.originalAppearance || ch.originalAppearance,
       screenPosition: b.screenPosition || '画面中',
-      replaceEnabled: Boolean(ch.replaceEnabled),
+      replaceEnabled: replaceMode !== 'keep',
+      replaceMode,
       targetImagePath: ch.targetImagePath,
       targetDescription: ch.targetDescription,
       anchorTimeSec: b.anchorTimeSec,
+    })
+  }
+
+  // 组装本段生效的服装与道具（自动带出本段出场角色绑定的服装/手持商品 + 本段显式绑定的独立商品/道具）
+  const allItems = await db.select().from(schema.replaceItems)
+    .where(eq(schema.replaceItems.projectId, project.id))
+  const itemMap = new Map(allItems.map(it => [it.id, it]))
+  const explicitItemBindings = parseItemBindings(segment.itemBindingsJson)
+  const disabledItemIds = new Set(explicitItemBindings.filter(b => b.disabled).map(b => b.itemId))
+  const includedItemIds = new Set<number>()
+  const items: PromptItemBinding[] = []
+
+  // 1) 本段显式绑定且未禁用的服装/道具
+  for (const b of explicitItemBindings) {
+    if (b.disabled) continue
+    const it = itemMap.get(b.itemId)
+    if (!it) continue
+    const boundChar = it.boundCharacterId ? charMap.get(it.boundCharacterId) : null
+    includedItemIds.add(it.id)
+    items.push({
+      itemId: it.id,
+      itemType: normalizeItemType(it.itemType),
+      name: it.name,
+      originalDescription: b.originalDescription || it.originalDescription,
+      boundCharacterId: it.boundCharacterId ?? null,
+      boundCharacterName: boundChar?.name ?? null,
+      screenPosition: b.screenPosition || '画面中',
+      replaceEnabled: Boolean(it.replaceEnabled),
+      targetImagePath: it.targetImagePath,
+      targetDescription: it.targetDescription,
+      anchorTimeSec: b.anchorTimeSec,
+    })
+  }
+
+  // 2) 自动继承本段出场角色名下已启用且未被本段禁用的服装/手持道具
+  for (const it of allItems) {
+    if (includedItemIds.has(it.id) || disabledItemIds.has(it.id)) continue
+    if (!it.replaceEnabled) continue
+    if (!it.boundCharacterId || !appearingCharIds.has(it.boundCharacterId)) continue
+    const boundChar = charMap.get(it.boundCharacterId)
+    includedItemIds.add(it.id)
+    items.push({
+      itemId: it.id,
+      itemType: normalizeItemType(it.itemType),
+      name: it.name,
+      originalDescription: it.originalDescription,
+      boundCharacterId: it.boundCharacterId,
+      boundCharacterName: boundChar?.name ?? null,
+      screenPosition: null,
+      replaceEnabled: true,
+      targetImagePath: it.targetImagePath,
+      targetDescription: it.targetDescription,
+      anchorTimeSec: null,
     })
   }
 
@@ -137,16 +224,7 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
     }
   }
 
-  let adoptedKeyframePath: string | null = null
-  if (segment.adoptedKeyframeTakeId) {
-    const [kfTake] = await db.select().from(schema.replaceTakes)
-      .where(eq(schema.replaceTakes.id, segment.adoptedKeyframeTakeId))
-    if (kfTake && kfTake.status === 'completed') {
-      adoptedKeyframePath = kfTake.normalizedPath || kfTake.rawPath || null
-    }
-  }
-
-  return { project, segment, characters, scene, adoptedKeyframePath }
+  return { project, segment, characters, items, scene, adoptedKeyframePath: null }
 }
 
 /**
@@ -154,14 +232,13 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
  */
 export async function previewSegmentVideoEditPrompt(segmentId: number) {
   const ctx = await buildSegmentPromptContext(segmentId)
-  const settings = parseReplaceSettings(ctx.project.settingsJson)
   if (!ctx.segment.clipPath) throw new Error('分段视频尚未切出')
   return buildHappyWanVideoEditPrompt({
     clipPath: ctx.segment.clipPath,
-    adoptedKeyframePath: ctx.adoptedKeyframePath,
-    skipKeyframe: Boolean(ctx.segment.skipKeyframe || settings.skipKeyframes),
+    skipKeyframe: true,
     subShots: parseSubShots(ctx.segment.subShotsJson),
     characters: ctx.characters,
+    items: ctx.items,
     scene: ctx.scene,
     promptExtra: ctx.segment.promptExtra,
   })
@@ -226,6 +303,43 @@ export async function startSceneTargetGeneration(sceneId: number, promptText: st
       updatedAt: now(),
     })
     .where(eq(schema.replaceScenes.id, sceneId))
+
+  scheduleReplaceWatcher()
+  return { taskId }
+}
+
+export async function startItemTargetGeneration(itemId: number, promptText: string, configId?: number) {
+  const [it] = await db.select().from(schema.replaceItems).where(eq(schema.replaceItems.id, itemId))
+  if (!it) throw new Error('服装/道具不存在')
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, it.projectId))
+  const settings = parseReplaceSettings(project?.settingsJson)
+
+  const itemType = normalizeItemType(it.itemType)
+  const fullPrompt = itemType === 'wardrobe'
+    ? [
+        '电商级高清服装商品基准图，纯白干净棚拍背景，自然柔和商业漫射光，完整正面平铺或隐形人台展示服装版型剪裁、领型袖口、走线纽扣与真实面料织纹细节，画面中严禁出现模特人脸或手部，无文字、无水印、无边框。',
+        `服装款式描述：${promptText.trim()}`,
+      ].join('\n')
+    : [
+        '电商级高清商品/道具白底标准棚拍图，纯白无影棚拍背景，自然商业立体布光，完整清晰展示商品几何比例、外观材质光泽、配色与结构细节，画面中严禁出现人物或手部，无文字、无水印、无边框。',
+        `商品/道具描述：${promptText.trim()}`,
+      ].join('\n')
+
+  const taskId = await generateImage({
+    prompt: fullPrompt,
+    size: itemType === 'wardrobe' ? '1080x1920' : '1024x1024',
+    configId: configId ?? settings.imageConfigId ?? undefined,
+  })
+
+  await db.update(schema.replaceItems)
+    .set({
+      targetDescription: promptText.trim(),
+      targetOrigin: 'generated',
+      targetTaskId: taskId,
+      replaceEnabled: true,
+      updatedAt: now(),
+    })
+    .where(eq(schema.replaceItems.id, itemId))
 
   scheduleReplaceWatcher()
   return { taskId }
@@ -320,10 +434,10 @@ export async function enqueueVideoEditTakes(projectId: number, segmentIds: numbe
 
     const built = buildHappyWanVideoEditPrompt({
       clipPath: ctx.segment.clipPath,
-      adoptedKeyframePath: ctx.adoptedKeyframePath,
-      skipKeyframe: Boolean(ctx.segment.skipKeyframe || settings.skipKeyframes),
+      skipKeyframe: true,
       subShots: parseSubShots(ctx.segment.subShotsJson),
       characters: ctx.characters,
+      items: ctx.items,
       scene: ctx.scene,
       promptExtra: ctx.segment.promptExtra,
     })
@@ -425,6 +539,32 @@ async function syncTargetAssetTasks(): Promise<boolean> {
         .where(eq(schema.replaceScenes.id, sc.id))
     } else {
       await db.update(schema.replaceScenes).set({ targetTaskId: null, updatedAt: now() }).where(eq(schema.replaceScenes.id, sc.id))
+    }
+  }
+
+  // 服装/商品道具目标图任务
+  const pendingItems = await db.select().from(schema.replaceItems)
+    .where(isNotNull(schema.replaceItems.targetTaskId))
+  for (const it of pendingItems) {
+    if (!it.targetTaskId) continue
+    const [task] = await db.select().from(schema.sysTask).where(eq(schema.sysTask.id, it.targetTaskId))
+    if (!task) {
+      await db.update(schema.replaceItems).set({ targetTaskId: null, updatedAt: now() }).where(eq(schema.replaceItems.id, it.id))
+      continue
+    }
+    if (task.status === 'processing') {
+      hasActive = true
+      continue
+    }
+    if (task.status === 'completed' && task.localPath && fs.existsSync(toAbsPath(task.localPath))) {
+      const ext = path.extname(task.localPath) || '.png'
+      const rel = await copyAssetToProjectDir(task.localPath, it.projectId, 'targets', `item_${it.id}_${task.id}${ext}`)
+      await generateImageThumb(rel).catch(() => {})
+      await db.update(schema.replaceItems)
+        .set({ targetImagePath: rel, targetTaskId: null, updatedAt: now() })
+        .where(eq(schema.replaceItems.id, it.id))
+    } else {
+      await db.update(schema.replaceItems).set({ targetTaskId: null, updatedAt: now() }).where(eq(schema.replaceItems.id, it.id))
     }
   }
 
@@ -582,10 +722,10 @@ async function promoteQueuedVideoTakes(): Promise<boolean> {
 
       const built = buildHappyWanVideoEditPrompt({
         clipPath: ctx.segment.clipPath,
-        adoptedKeyframePath: ctx.adoptedKeyframePath,
-        skipKeyframe: Boolean(ctx.segment.skipKeyframe || settings.skipKeyframes),
+        skipKeyframe: true,
         subShots: parseSubShots(ctx.segment.subShotsJson),
         characters: ctx.characters,
+        items: ctx.items,
         scene: ctx.scene,
         promptExtra: ctx.segment.promptExtra,
       })
@@ -685,6 +825,22 @@ export async function resumeInterruptedReplaceTasks() {
     console.log(`🎬 已自动解锁 ${recoveredCount} 个因服务重启中断的替换工作室作业`)
   }
 
+  // 1b. 清理因进程重启中断的视频翻译译制轨
+  const runningDubs = await db.select({ id: schema.replaceDubs.id })
+    .from(schema.replaceDubs)
+    .where(eq(schema.replaceDubs.status, 'running'))
+  if (runningDubs.length > 0) {
+    const ts = now()
+    await db.update(schema.replaceDubs)
+      .set({
+        status: 'failed',
+        errorMsg: '后台服务重启，上次译制任务已中断，请点击重试',
+        updatedAt: ts,
+      })
+      .where(eq(schema.replaceDubs.status, 'running'))
+    console.log(`🌐 已自动重置 ${runningDubs.length} 条因服务重启中断的视频翻译译制轨`)
+  }
+
   // 2. 恢复排队或生成中的关键帧/视频/目标图后台监控
   const activeTakes = await db.select({ id: schema.replaceTakes.id })
     .from(schema.replaceTakes)
@@ -699,8 +855,12 @@ export async function resumeInterruptedReplaceTasks() {
     .from(schema.replaceScenes)
     .where(isNotNull(schema.replaceScenes.targetTaskId))
     .limit(1)
+  const activeItem = await db.select({ id: schema.replaceItems.id })
+    .from(schema.replaceItems)
+    .where(isNotNull(schema.replaceItems.targetTaskId))
+    .limit(1)
 
-  if (activeTakes.length || activeChar.length || activeScene.length) {
+  if (activeTakes.length || activeChar.length || activeScene.length || activeItem.length) {
     console.log('🎬 检测到未完成的替换工作室任务，已启动后台监控恢复')
     scheduleReplaceWatcher(2_000)
   }

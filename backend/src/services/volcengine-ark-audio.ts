@@ -140,6 +140,8 @@ export interface VolcengineArkAudioResult {
     duration_ms?: number
     final_duration_ms?: number
   }
+  /** 通过 OpenAI 兼容 /v1/audio/speech 中转端点生成（不支持多模态参考音色、分轨与官方字幕时间戳） */
+  viaRelaySpeechEndpoint?: boolean
 }
 
 export type ArkAudioContentItem =
@@ -551,10 +553,14 @@ export async function runVolcengineArkAudioTask(
   const model = (config.model || DEFAULT_VOLCENGINE_AUDIO_MODEL).trim()
   const outputFormat: ArkAudioOutputFormat = params.outputFormat || 'mp3'
   const fallbackExt: 'mp3' | 'wav' = outputFormat === 'wav' ? 'wav' : 'mp3'
-  const submitUrl = joinProviderUrl(config.baseUrl || 'https://ark.cn-beijing.volces.com', '/api/v3', '/contents/generations')
+  const isOpenAIRelay = (config.provider || '').toLowerCase() === 'openai'
+  const cleanBaseUrl = String(config.baseUrl || (isOpenAIRelay ? 'https://tokensatu.cn' : 'https://ark.cn-beijing.volces.com')).trim()
+  const submitUrl = isOpenAIRelay
+    ? joinProviderUrl(cleanBaseUrl, '/v1', '/audio/speech')
+    : joinProviderUrl(cleanBaseUrl, '/api/v3', '/contents/generations')
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${config.apiKey}`,
+    Authorization: `Bearer ${String(config.apiKey || '').trim()}`,
   }
 
   const rawDubbingVideo = String(params.dubbingVideoUrl || '').trim()
@@ -644,7 +650,31 @@ export async function runVolcengineArkAudioTask(
     body.watermark = params.watermark
   }
 
-  logTaskProgress('VolcengineAudio', 'submit', {
+  let requestBody: Record<string, any> = body
+  if (isOpenAIRelay) {
+    const relayFormat: 'mp3' | 'wav' | 'pcm' = outputFormat === 'wav' ? 'wav' : outputFormat === 'pcm' ? 'pcm' : 'mp3'
+    const fallbackPlainInput = String(params.prompt || '')
+      .replace(/[（(]\s*@音频\d+\s*[）)]/g, '')
+      .replace(/@音频\d+/g, '')
+      .trim()
+      .slice(0, SEED_AUDIO_MAX_PROMPT_CHARS) || 'seed-audio'
+    const speechRateVal = audioConfigBody?.speech_rate
+    const relaySpeed = typeof speechRateVal === 'number' && Number.isFinite(speechRateVal)
+      ? Math.max(0.5, Math.min(2.0, Math.round((1 + speechRateVal / 100) * 100) / 100))
+      : undefined
+    const { model: _omitModel, ...arkMetadata } = body
+    // 通过 metadata 全量透传火山官方请求体（content / output_format / audio_config / include / dubbing_config）；
+    // 顶层同时保留非空 input 以兼容尚未升级 metadata 透传的旧网关，并绕过 doubao-seed-audio.js:85 未传 input 时的 extraBody 报错。
+    requestBody = {
+      model,
+      input: fallbackPlainInput,
+      response_format: relayFormat,
+      ...(relaySpeed !== undefined ? { speed: relaySpeed } : {}),
+      metadata: arkMetadata,
+    }
+  }
+
+  logTaskProgress('VolcengineAudio', isOpenAIRelay ? 'submit-openai-metadata-relay' : 'submit', {
     model,
     taskMode,
     preferStem: params.preferStem,
@@ -657,16 +687,39 @@ export async function runVolcengineArkAudioTask(
   const resp = await fetch(submitUrl, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify(requestBody),
     signal: AbortSignal.timeout(params.timeoutMs || 180_000),
   })
-  const respText = await resp.text()
+  const respContentType = resp.headers.get('content-type') || ''
+  const rawBytes = Buffer.from(await resp.arrayBuffer())
+
+  // 兼容尚未升级 JSON 透传、直接返回二进制 audio/* 的旧中转站
+  if (resp.ok && isOpenAIRelay && /^audio\//i.test(respContentType) && rawBytes[0] !== 0x7b) {
+    if (rawBytes.length <= 1024) {
+      throw new Error('中转站返回的 SeedAudio 音频文件为空或过小')
+    }
+    return {
+      buffer: rawBytes,
+      ext: guessAudioExt('', respContentType, fallbackExt),
+      rawOutputFormat: outputFormat,
+      model,
+      viaRelaySpeechEndpoint: true,
+    }
+  }
+
+  const respText = rawBytes.toString('utf8')
   let respJson: any = null
   try { respJson = JSON.parse(respText) } catch {}
 
   if (!resp.ok) {
     const errCode = String(respJson?.error?.code || '').trim()
-    const errMsg = String(respJson?.error?.message || respText.slice(0, 300)).trim()
+    let errMsg = String(respJson?.error?.message || respText.slice(0, 300)).trim()
+    if (!respJson && /<html[\s>]/i.test(respText)) {
+      const titleHit = /<title>([^<]+)<\/title>/i.exec(respText)?.[1]?.trim()
+      errMsg = resp.status === 504
+        ? `上游网关同步等待超时 (${titleHit || '504 Gateway Time-out'})`
+        : (titleHit || `HTTP ${resp.status} 上游网关异常`)
+    }
     if (resp.status === 404 && /ModelNotOpen/i.test(`${errCode} ${errMsg}`)) {
       throw new VolcengineModelNotOpenError(model, errMsg)
     }

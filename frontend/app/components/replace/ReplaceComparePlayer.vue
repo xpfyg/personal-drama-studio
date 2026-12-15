@@ -1,27 +1,22 @@
 <template>
   <div class="player-stage">
     <div class="player-toolbar">
-      <div class="mode-tabs">
-        <button class="tab-btn" :class="{ on: viewMode === 'video' }" @click="viewMode = 'video'">视频对比</button>
-        <button class="tab-btn" :class="{ on: viewMode === 'keyframe' }" @click="viewMode = 'keyframe'">关键帧对比</button>
-      </div>
-
       <div v-if="segment" class="toolbar-tools">
         <button
           class="tool-pill"
           :class="{ on: showBoxes }"
-          title="在原片画面上显示人物框与角色标签"
+          title="在原片画面上显示人物与商品道具框"
           @click="showBoxes = !showBoxes"
         >
           <Scan :size="13" />
-          人物框 {{ showBoxes ? '开' : '关' }}
+          定位框 {{ showBoxes ? '开' : '关' }}
         </button>
 
         <button
           v-if="showBoxes"
           class="tool-pill"
           :class="{ on: boxFilterMode === 'time' }"
-          title="按当前播放时刻只显示对应帧的人物框；播放时自动隐藏不挡画面"
+          title="按当前播放时刻只显示对应帧的定位框；播放时自动隐藏不挡画面"
           @click="boxFilterMode = boxFilterMode === 'time' ? 'all' : 'time'"
         >
           <Clock :size="13" />
@@ -31,11 +26,11 @@
         <button
           class="tool-pill"
           :class="{ on: drawMode }"
-          title="暂停到任意画面后开启，在左侧画面拖拽画框即可补人并截取当前帧头像"
+          title="暂停到任意画面后开启，在左侧画面拖拽画框即可补人物或商品道具"
           @click="toggleDrawMode"
         >
           <SquareDashedMousePointer :size="13" />
-          {{ drawMode ? `画框中 @${drawAnchorTime.toFixed(1)}s (Esc)` : '框选补人' }}
+          {{ drawMode ? `画框中 @${drawAnchorTime.toFixed(1)}s (Esc)` : '框选人物/道具' }}
         </button>
 
         <button
@@ -49,7 +44,7 @@
         </button>
       </div>
 
-      <div class="play-btns" v-if="viewMode === 'video' && origVideoUrl">
+      <div class="play-btns" v-if="origVideoUrl">
         <button class="btn btn-ghost btn-sm" @click="togglePlay">
           <Pause v-if="playing" :size="14" />
           <Play v-else :size="14" />
@@ -92,26 +87,17 @@
       <div class="pane">
         <div class="pane-label">
           <span>
-            {{ viewMode === 'keyframe' ? '原片关键帧 (0.1s)' : `原片分段 · ${currentTime.toFixed(1)}s` }}
+            原片分段 · {{ currentTime.toFixed(1) }}s
             <span class="seg-mini">
               #{{ segment.idx }} · {{ formatSec(segment.start_sec) }}–{{ formatSec(segment.end_sec) }}
             </span>
           </span>
-          <span v-if="drawMode" class="draw-tip">当前框选时刻 {{ drawAnchorTime.toFixed(1) }}s · 拖动鼠标框选人物</span>
+          <span v-if="drawMode" class="draw-tip">当前框选时刻 {{ drawAnchorTime.toFixed(1) }}s · 拖动鼠标框选人物或商品道具</span>
           <span v-else-if="playing && showBoxes && boxFilterMode === 'time'" class="play-tip">播放中已自动隐藏静态框，暂停即可编辑</span>
         </div>
 
         <div ref="mediaStageRef" class="media-box">
-          <img
-            v-if="viewMode === 'keyframe' && segment.keyframe_path"
-            :src="mediaUrl(segment.keyframe_path)"
-            class="pane-media"
-            draggable="false"
-            @load="updateMediaRect"
-          />
-          <div v-else-if="viewMode === 'keyframe'" class="pane-placeholder">暂无原片关键帧</div>
           <video
-            v-else
             ref="origRef"
             :src="origVideoUrl"
             :controls="!drawMode"
@@ -138,7 +124,7 @@
             @mousemove="onOverlayMouseMove"
             @mouseup="onOverlayMouseUp"
           >
-            <!-- 已有绑定人物框（按当前帧时刻动态过滤，播放中自动隐藏不遮挡画面） -->
+            <!-- 已有绑定人物框 & 商品道具框（按当前帧时刻动态过滤，播放中自动隐藏不遮挡画面） -->
             <template v-if="showBoxes && (!playing || boxFilterMode === 'all')">
               <div
                 v-for="item in visibleBindings"
@@ -155,6 +141,17 @@
                 >
                   {{ charName(item.binding.characterId) }} @{{ (item.binding.anchorTimeSec ?? 0).toFixed(1) }}s ▾
                 </button>
+              </div>
+              <div
+                v-for="ib in visibleItemBindings"
+                :key="`item-${ib.binding.itemId}-${ib.idx}`"
+                class="bbox-rect box-item"
+                :style="boxStyle(ib.binding.bbox)"
+                @click.stop
+              >
+                <span class="bbox-tag bbox-item-tag">
+                  {{ itemName(ib.binding.itemId) }} @{{ (ib.binding.anchorTimeSec ?? 0).toFixed(1) }}s
+                </span>
               </div>
             </template>
 
@@ -205,7 +202,7 @@
               </div>
             </div>
 
-            <!-- 拖拽画框完成：绑定已有角色 或 新建角色并按当前暂停帧自动裁图 -->
+            <!-- 拖拽画框完成：可选择绑定人物角色 或 商品道具/服装 -->
             <div
               v-if="pendingDrawBbox"
               class="bbox-popover"
@@ -214,31 +211,76 @@
               @mousedown.stop
             >
               <div class="pop-head">
-                <span>框选补人 · @{{ drawAnchorTime.toFixed(1) }}s</span>
+                <span>框选绑定 · @{{ drawAnchorTime.toFixed(1) }}s</span>
                 <button class="pop-close" @click="cancelDrawPopover">×</button>
               </div>
-              <label class="pop-label">绑定到角色</label>
-              <select v-model="drawTargetChoice" class="pop-select">
-                <option value="__new__">+ 新建角色（截取 {{ drawAnchorTime.toFixed(1) }}s 头像）</option>
-                <option v-for="ch in characters" :key="ch.id" :value="String(ch.id)">
-                  {{ ch.name }}{{ ch.target_image_path ? ' ✓已配目标图' : '' }}
-                </option>
-              </select>
-              <input
-                v-if="drawTargetChoice === '__new__'"
-                v-model.trim="drawNewName"
-                class="pop-input"
-                placeholder="输入新角色名称（如：右侧短发女）"
-              />
-              <label class="pop-label">原片衣着/发型特征（选填）</label>
-              <input
-                v-model.trim="drawAppearance"
-                class="pop-input"
-                placeholder="如：穿黑西装短发、辅助精准认人"
-              />
+              <div class="draw-kind-tabs">
+                <button
+                  type="button"
+                  class="dk-tab"
+                  :class="{ on: drawEntityKind === 'character' }"
+                  @click="drawEntityKind = 'character'"
+                >
+                  人物角色
+                </button>
+                <button
+                  type="button"
+                  class="dk-tab"
+                  :class="{ on: drawEntityKind === 'item' }"
+                  @click="drawEntityKind = 'item'"
+                >
+                  商品道具/服装
+                </button>
+              </div>
+
+              <template v-if="drawEntityKind === 'character'">
+                <label class="pop-label">绑定到角色</label>
+                <select v-model="drawTargetChoice" class="pop-select">
+                  <option value="__new__">+ 新建角色（截取 {{ drawAnchorTime.toFixed(1) }}s 头像）</option>
+                  <option v-for="ch in characters" :key="ch.id" :value="String(ch.id)">
+                    {{ ch.name }}{{ ch.target_image_path ? ' ✓已配目标图' : '' }}
+                  </option>
+                </select>
+                <input
+                  v-if="drawTargetChoice === '__new__'"
+                  v-model.trim="drawNewName"
+                  class="pop-input"
+                  placeholder="输入新角色名称（如：右侧短发女）"
+                />
+                <label class="pop-label">原片衣着/发型特征（选填）</label>
+                <input
+                  v-model.trim="drawAppearance"
+                  class="pop-input"
+                  placeholder="如：穿黑西装短发、辅助精准认人"
+                />
+              </template>
+
+              <template v-else>
+                <label class="pop-label">绑定到服装 / 商品道具</label>
+                <select v-model="drawItemChoice" class="pop-select">
+                  <option value="__new_prop__">+ 新建商品/道具（截取 {{ drawAnchorTime.toFixed(1) }}s 图）</option>
+                  <option value="__new_wardrobe__">+ 新建换装服装（截取 {{ drawAnchorTime.toFixed(1) }}s 图）</option>
+                  <option v-for="it in (items || [])" :key="it.id" :value="String(it.id)">
+                    {{ it.item_type === 'wardrobe' ? '👗 ' : '📦 ' }}{{ it.name }}{{ it.target_image_path ? ' ✓' : '' }}
+                  </option>
+                </select>
+                <input
+                  v-if="drawItemChoice.startsWith('__new_')"
+                  v-model.trim="drawNewName"
+                  class="pop-input"
+                  :placeholder="drawItemChoice === '__new_wardrobe__' ? '输入服装名（如：白色连衣裙）' : '输入商品名（如：磨砂保温杯）'"
+                />
+                <label class="pop-label">原片旧物描述（选填）</label>
+                <input
+                  v-model.trim="drawAppearance"
+                  class="pop-input"
+                  placeholder="如：主播右手拿的白色精华瓶"
+                />
+              </template>
+
               <div class="pop-actions">
                 <button class="pop-cancel" @click="cancelDrawPopover">取消</button>
-                <button class="pop-ok" @click="confirmDrawCharacter">确认绑定</button>
+                <button class="pop-ok" @click="confirmDrawEntity">确认绑定</button>
               </div>
             </div>
           </div>
@@ -248,9 +290,8 @@
       <!-- 右侧替换预览 -->
       <div class="pane">
         <div class="pane-label">
-          <span>{{ viewMode === 'keyframe' ? '替换定妆关键帧' : '替换版' }}</span>
-          <span v-if="viewMode === 'keyframe' && previewKeyframeTake" class="sub-tag">Take #{{ previewKeyframeTake.id }}</span>
-          <span v-else-if="viewMode === 'video' && previewVideoTake" class="sub-tag">
+          <span>替换版</span>
+          <span v-if="previewVideoTake" class="sub-tag">
             Take #{{ previewVideoTake.id }}
             <template v-if="previewVideoTake.duration_fix === 'trim'"> · 精确裁剪</template>
             <template v-else-if="previewVideoTake.duration_fix === 'stretch'"> · 微变速对齐</template>
@@ -258,27 +299,17 @@
           </span>
         </div>
 
-        <template v-if="viewMode === 'keyframe'">
-          <img
-            v-if="previewKeyframeTake && (previewKeyframeTake.normalized_path || previewKeyframeTake.raw_path)"
-            :src="mediaUrl(previewKeyframeTake.normalized_path || previewKeyframeTake.raw_path)"
-            class="pane-media"
-          />
-          <div v-else class="pane-placeholder">尚未生成替换关键帧（可在步骤 ③ 生成或直接跳过）</div>
-        </template>
-        <template v-else>
-          <video
-            v-if="repVideoUrl"
-            ref="repRef"
-            :src="repVideoUrl"
-            muted
-            controls
-            class="pane-media"
-          />
-          <div v-else class="pane-placeholder">
-            该段暂无替换视频（导出时将自动回退原片）
-          </div>
-        </template>
+        <video
+          v-if="repVideoUrl"
+          ref="repRef"
+          :src="repVideoUrl"
+          muted
+          controls
+          class="pane-media"
+        />
+        <div v-else class="pane-placeholder">
+          该段暂无替换视频（导出时将自动回退原片）
+        </div>
       </div>
     </div>
   </div>
@@ -295,9 +326,8 @@ const props = defineProps<{
   project: any
   segment: any | null
   characters: any[]
+  items?: any[]
   previewVideoTake: any | null
-  previewKeyframeTake: any | null
-  activeStep: number
   redetecting?: boolean
 }>()
 
@@ -314,11 +344,22 @@ const emit = defineEmits<{
       anchor_time_sec?: number
     },
   ): void
+  (
+    e: 'drawItem',
+    sid: number,
+    payload: {
+      bbox: [number, number, number, number]
+      item_id?: number
+      item_type?: 'wardrobe' | 'prop'
+      new_name?: string
+      original_description?: string
+      anchor_time_sec?: number
+    },
+  ): void
   (e: 'redetectSegment', sid: number): void
   (e: 'timeChange', sec: number): void
 }>()
 
-const viewMode = ref<'video' | 'keyframe'>('video')
 const origRef = ref<HTMLVideoElement | null>(null)
 const repRef = ref<HTMLVideoElement | null>(null)
 const mediaStageRef = ref<HTMLElement | null>(null)
@@ -336,16 +377,25 @@ const editingBindingIdx = ref<number | null>(null)
 const dragStart = ref<{ x: number; y: number } | null>(null)
 const draftRect = ref<[number, number, number, number] | null>(null)
 const pendingDrawBbox = ref<[number, number, number, number] | null>(null)
+const drawEntityKind = ref<'character' | 'item'>('character')
 const drawTargetChoice = ref<string>('__new__')
+const drawItemChoice = ref<string>('__new_prop__')
 const drawNewName = ref('')
 const drawAppearance = ref('')
 
 const mediaRect = ref({ left: 0, top: 0, width: 0, height: 0 })
 
 const charMap = computed(() => new Map((props.characters || []).map(c => [c.id, c])))
+const itemMap = computed(() => new Map((props.items || []).map(it => [it.id, it])))
 
 function charName(id: number): string {
   return charMap.value.get(id)?.name || `角色#${id}`
+}
+
+function itemName(id: number): string {
+  const it = itemMap.value.get(Number(id))
+  if (!it) return `商品#${id}`
+  return `${it.item_type === 'wardrobe' ? '👗 ' : '📦 '}${it.name}`
 }
 
 function formatAnchor(sec?: number | null): string {
@@ -355,7 +405,7 @@ function formatAnchor(sec?: number | null): string {
 
 function isBindingActiveAtCurrentTime(b: any): boolean {
   const anchor = Number(b?.anchorTimeSec ?? 0)
-  const t = viewMode.value === 'keyframe' ? 0.1 : currentTime.value
+  const t = currentTime.value
   const subShots: Array<{ startSec: number; endSec: number }> = props.segment?.sub_shots || []
   if (subShots.length > 1) {
     const owner = subShots.find((ss, idx) =>
@@ -376,6 +426,19 @@ const visibleBindings = computed(() => {
   for (let i = 0; i < list.length; i++) {
     const b = list[i]
     if (!Array.isArray(b?.bbox) || b.bbox.length !== 4) continue
+    if (boxFilterMode.value === 'all' || isBindingActiveAtCurrentTime(b)) {
+      out.push({ binding: b, idx: i })
+    }
+  }
+  return out
+})
+
+const visibleItemBindings = computed(() => {
+  const list = props.segment?.item_bindings || []
+  const out: Array<{ binding: any; idx: number }> = []
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i]
+    if (b?.disabled || !Array.isArray(b?.bbox) || b.bbox.length !== 4) continue
     if (boxFilterMode.value === 'all' || isBindingActiveAtCurrentTime(b)) {
       out.push({ binding: b, idx: i })
     }
@@ -433,7 +496,6 @@ function updateMediaRect() {
 
 /** 跳转到指定段内秒数并暂停，便于直接校对或补框 */
 function seekTo(sec: number) {
-  viewMode.value = 'video'
   const target = Math.max(0, Number(sec) || 0)
   pendingSeekSec.value = target
   nextTick(() => {
@@ -466,7 +528,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
 })
 
-watch(() => [mediaStageRef.value, props.segment?.id, viewMode.value, props.project?.width], () => {
+watch(() => [mediaStageRef.value, props.segment?.id, props.project?.width], () => {
   editingBindingIdx.value = null
   pendingDrawBbox.value = null
   draftRect.value = null
@@ -476,10 +538,6 @@ watch(() => [mediaStageRef.value, props.segment?.id, viewMode.value, props.proje
     if (resizeObs && mediaStageRef.value) resizeObs.observe(mediaStageRef.value)
     updateMediaRect()
   })
-})
-
-watch(() => props.activeStep, (step) => {
-  viewMode.value = step === 3 ? 'keyframe' : 'video'
 })
 
 watch(currentTime, (val) => {
@@ -582,6 +640,7 @@ function onOverlayMouseUp() {
       Math.round(h * 1000) / 1000,
     ]
     drawTargetChoice.value = props.characters.length ? String(props.characters[0].id) : '__new__'
+    drawItemChoice.value = (props.items || []).length ? String(props.items![0].id) : '__new_prop__'
     drawNewName.value = ''
     drawAppearance.value = ''
   } else {
@@ -594,22 +653,38 @@ function cancelDrawPopover() {
   draftRect.value = null
 }
 
-function confirmDrawCharacter() {
+function confirmDrawEntity() {
   if (!props.segment || !pendingDrawBbox.value) return
   const bbox = pendingDrawBbox.value
-  const payload: any = {
-    bbox,
-    anchor_time_sec: viewMode.value === 'video' ? drawAnchorTime.value : 0,
-  }
-  if (drawAppearance.value) {
-    payload.original_appearance = drawAppearance.value
-  }
-  if (drawTargetChoice.value === '__new__') {
-    payload.new_name = drawNewName.value || '手动补框角色'
+  if (drawEntityKind.value === 'item') {
+    const payload: any = {
+      bbox,
+      anchor_time_sec: drawAnchorTime.value,
+    }
+    if (drawAppearance.value) payload.original_description = drawAppearance.value
+    if (drawItemChoice.value === '__new_prop__') {
+      payload.item_type = 'prop'
+      payload.new_name = drawNewName.value || '商品道具'
+    } else if (drawItemChoice.value === '__new_wardrobe__') {
+      payload.item_type = 'wardrobe'
+      payload.new_name = drawNewName.value || '换装服装'
+    } else {
+      payload.item_id = Number(drawItemChoice.value)
+    }
+    emit('drawItem', props.segment.id, payload)
   } else {
-    payload.character_id = Number(drawTargetChoice.value)
+    const payload: any = {
+      bbox,
+      anchor_time_sec: drawAnchorTime.value,
+    }
+    if (drawAppearance.value) payload.original_appearance = drawAppearance.value
+    if (drawTargetChoice.value === '__new__') {
+      payload.new_name = drawNewName.value || '手动补框角色'
+    } else {
+      payload.character_id = Number(drawTargetChoice.value)
+    }
+    emit('drawCharacter', props.segment.id, payload)
   }
-  emit('drawCharacter', props.segment.id, payload)
   pendingDrawBbox.value = null
   draftRect.value = null
   drawMode.value = false
@@ -742,6 +817,37 @@ function togglePlay() {
 .tool-pill:disabled {
   opacity: 0.55;
   cursor: wait;
+}
+.box-item {
+  border-color: #0ea5e9 !important;
+  background: rgba(14, 165, 233, 0.12);
+}
+.bbox-item-tag {
+  background: #0284c7 !important;
+}
+.draw-kind-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+}
+.dk-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.dk-tab.on {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
 }
 .anchor-strip {
   display: flex;

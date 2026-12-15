@@ -48,9 +48,28 @@ export function formatSec(sec?: number | null): string {
   return `${String(m).padStart(2, '0')}:${r < 10 ? '0' : ''}${r.toFixed(1)}`
 }
 
+export type ReplaceProjectType = 'visual_replace' | 'video_translate'
+
+export const DUB_LANGUAGE_OPTIONS: Array<{ code: string; shortLabel: string; label: string }> = [
+  { code: 'en', shortLabel: 'EN', label: 'English（英语）' },
+  { code: 'es', shortLabel: 'ES', label: 'Español（西班牙语）' },
+  { code: 'ja', shortLabel: 'JA', label: '日本語（日语）' },
+  { code: 'ko', shortLabel: 'KO', label: '한국어（韩语）' },
+  { code: 'id', shortLabel: 'ID', label: 'Bahasa Indonesia（印尼语）' },
+  { code: 'th', shortLabel: 'TH', label: 'ภาษาไทย（泰语）' },
+  { code: 'vi', shortLabel: 'VI', label: 'Tiếng Việt（越南语）' },
+  { code: 'pt', shortLabel: 'PT', label: 'Português（葡萄牙语）' },
+  { code: 'fr', shortLabel: 'FR', label: 'Français（法语）' },
+  { code: 'de', shortLabel: 'DE', label: 'Deutsch（德语）' },
+  { code: 'ar', shortLabel: 'AR', label: 'العربية（阿拉伯语）' },
+  { code: 'ru', shortLabel: 'RU', label: 'Русский（俄语）' },
+  { code: 'zh', shortLabel: 'ZH', label: '简体中文' },
+]
+
 export const replaceAPI = {
   list: () => api.get<{ items: any[] }>('/replace'),
-  create: (title: string, settings?: Record<string, any>) => api.post('/replace', { title, settings }),
+  create: (title: string, projectType: ReplaceProjectType = 'visual_replace', settings?: Record<string, any>) =>
+    api.post('/replace', { title, project_type: projectType, settings }),
   get: (id: number, episodeId?: number | null) => api.get<{
     project: any
     episodes: any[]
@@ -58,7 +77,9 @@ export const replaceAPI = {
     segments: any[]
     characters: any[]
     scenes: any[]
+    items: any[]
     takes: any[]
+    dubs: any[]
   }>(episodeId ? `/replace/${id}?episode_id=${episodeId}` : `/replace/${id}`),
   createEpisode: (id: number, title?: string) => api.post<any>(`/replace/${id}/episodes`, title ? { title } : {}),
   patchEpisode: (id: number, eid: number, payload: { title?: string }) => api.patch<any>(`/replace/${id}/episodes/${eid}`, payload),
@@ -68,8 +89,12 @@ export const replaceAPI = {
   libraryAssets: () => api.get<{
     characters: any[]
     scenes: any[]
+    props: any[]
+    stylings: any[]
     happywan_configs: any[]
     image_configs: any[]
+    seed_audio_configs: any[]
+    media_relay_ready: boolean
   }>('/replace/library/assets'),
 
   /** 流式上传原片并回调上传进度（0-100） */
@@ -156,6 +181,12 @@ export const replaceAPI = {
   setSceneTarget: (id: number, sid: number, payload: Record<string, any>) =>
     api.post(`/replace/${id}/scenes/${sid}/target`, payload),
 
+  createItem: (id: number, payload: Record<string, any>) => api.post(`/replace/${id}/items`, payload),
+  patchItem: (id: number, iid: number, payload: Record<string, any>) => api.patch(`/replace/${id}/items/${iid}`, payload),
+  deleteItem: (id: number, iid: number) => api.del(`/replace/${id}/items/${iid}`),
+  setItemTarget: (id: number, iid: number, payload: Record<string, any>) =>
+    api.post(`/replace/${id}/items/${iid}/target`, payload),
+
   patchSegment: (id: number, sid: number, payload: Record<string, any>) =>
     api.patch(`/replace/${id}/segments/${sid}`, payload),
   redetectSegment: (id: number, sid: number) =>
@@ -175,6 +206,19 @@ export const replaceAPI = {
       anchor_time_sec?: number
     },
   ) => api.post<{ segment: any; character: any }>(`/replace/${id}/segments/${sid}/draw-character`, payload),
+  drawSegmentItem: (
+    id: number,
+    sid: number,
+    payload: {
+      bbox: [number, number, number, number]
+      item_id?: number
+      item_type?: 'wardrobe' | 'prop'
+      new_name?: string
+      bound_character_id?: number | null
+      original_description?: string
+      anchor_time_sec?: number
+    },
+  ) => api.post<{ segment: any; item: any }>(`/replace/${id}/segments/${sid}/draw-item`, payload),
   promptPreview: (id: number, sid: number) =>
     api.get<{ prompt: string; referenceVideoUrls: string[]; referenceImageUrls: string[] }>(
       `/replace/${id}/segments/${sid}/prompt-preview`,
@@ -200,4 +244,55 @@ export const replaceAPI = {
       include_zip: includeZip,
       ...(episodeId ? { episode_id: episodeId } : {}),
     }),
+
+  /** 独立「视频翻译与字幕」SeedAudio 1.5 全自动翻配接口 */
+  createDub: (
+    id: number,
+    payload: {
+      episode_id?: number | null
+      target_language: string
+      dialogue_enhancement?: 'off' | 'low' | 'medium' | 'high'
+      glossaries?: Array<{ source: string; target: string }>
+      audio_config_id?: number | null
+    },
+  ) => api.post<{ started?: boolean; completed?: boolean; dub: any }>(`/replace/${id}/dubs`, payload),
+
+  patchDub: (
+    id: number,
+    dubId: number,
+    payload: {
+      cues?: Array<{ index: number; startSec: number; endSec: number; sourceText: string; targetText: string }>
+      subtitle_mode?: 'target_only' | 'bilingual' | 'off'
+      subtitle_preset?: 'comic_cinema' | 'drama_karaoke' | 'clean_minimal'
+      subtitle_scale?: number
+      margin_v_pct?: number | null
+      dialogue_enhancement?: 'off' | 'low' | 'medium' | 'high'
+      glossaries?: Array<{ source: string; target: string }>
+    },
+  ) => api.patch<any>(`/replace/${id}/dubs/${dubId}`, payload),
+
+  exportDub: (id: number, dubId: number, sync = false) =>
+    api.post<{ started?: boolean; dubbed_video_path?: string; dub?: any }>(`/replace/${id}/dubs/${dubId}/export`, { sync }),
+
+  deleteDub: (id: number, dubId: number) => api.del(`/replace/${id}/dubs/${dubId}`),
+
+  subtitleDownloadUrl: (
+    id: number,
+    dubId: number,
+    format: 'srt' | 'ass' = 'srt',
+    track: 'target' | 'source' | 'bilingual' = 'target',
+  ) => `/api/v1/replace/${id}/dubs/${dubId}/subtitle-file?format=${format}&track=${track}`,
+
+  detectEpisodeSubtitles: (id: number, eid: number) =>
+    api.post<{ subtitle_erase: any; recommended_margin_v_pct: number }>(`/replace/${id}/episodes/${eid}/detect-subtitles`, {}),
+
+  patchEpisodeSubtitleErase: (
+    id: number,
+    eid: number,
+    payload: {
+      mode?: 'off' | 'delogo' | 'frosted_bar'
+      only_during_cues?: boolean
+      box?: { xPct: number; yPct: number; wPct: number; hPct: number }
+    },
+  ) => api.patch<{ subtitle_erase: any; recommended_margin_v_pct: number }>(`/replace/${id}/episodes/${eid}/subtitle-erase`, payload),
 }

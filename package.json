@@ -1,6 +1,6 @@
 {
   "name": "tuotu-drama-studio",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "拓途短剧工作台 — AI 短剧制作与智能精剪系统",
   "scripts": {

@@ -1,5 +1,20 @@
 <template>
-  <div class="studio-shell">
+  <ReplaceTranslateWorkspace
+    v-if="project?.project_type === 'video_translate'"
+    :project="project"
+    :episodes="episodes"
+    :active-episode="activeEpisode"
+    :dubs="dubs"
+    :library-assets="libraryAssets"
+    :creating-episode="creatingEpisode"
+    @reload="epId => loadProject(false, epId)"
+    @select-episode="onSelectEpisode"
+    @create-episode="handleCreateEpisode"
+    @rename-episode="handleRenameEpisode"
+    @delete-episode="handleDeleteEpisode"
+    @cancel-job="handleCancelJob"
+  />
+  <div v-else class="studio-shell">
     <ReplaceStepBar
       :project="project"
       v-model:active-step="activeStep"
@@ -38,8 +53,8 @@
           {{ creatingEpisode ? '新建中…' : '新增一集' }}
         </button>
       </div>
-      <div class="ep-reuse-hint" title="全剧各集共享角色定妆图与设定，后续集数 AI 识别到同一人物时会自动复用已绑角色">
-        全剧共享角色：已配定妆 <strong>{{ configuredCharCount }}</strong> / {{ characters.length }} 人（新集识别自动复用）
+      <div class="ep-reuse-hint" title="全剧各集共享角色、服装与商品道具定妆，后续集数 AI 识别将自动复用">
+        全剧共享：已配角色 <strong>{{ configuredCharCount }}</strong> 人 · 服装道具 <strong>{{ configuredItemCount }}</strong> 件（跨集自动复用）
       </div>
     </div>
 
@@ -70,6 +85,7 @@
       <ReplaceSegmentList
         :segments="segments"
         :characters="characters"
+        :items="items"
         :takes="takes"
         :active-segment-id="activeSegmentId"
         :selected-ids="selectedIds"
@@ -88,12 +104,12 @@
           :project="project"
           :segment="activeSegment"
           :characters="characters"
+          :items="items"
           :preview-video-take="activePreviewVideoTake"
-          :preview-keyframe-take="activePreviewKeyframeTake"
-          :active-step="activeStep"
           :redetecting="redetectingSeg"
           @patch-segment="handlePatchSegment"
           @draw-character="handleDrawCharacter"
+          @draw-item="handleDrawItem"
           @redetect-segment="handleRedetectSegment"
           @time-change="sec => { playerTimeSec = sec }"
         />
@@ -200,13 +216,14 @@
           </p>
         </div>
 
-        <!-- 步骤 ②：角色清单、场景清单（可选）与当前段绑定 -->
+        <!-- 步骤 ②：角色、服装道具与场景设定 -->
         <div v-else-if="activeStep === 2" class="panel-stack">
-          <h4 class="panel-title">② 角色与场景设定</h4>
+          <h4 class="panel-title">② 角色 · 服装道具 · 场景</h4>
           <ReplaceCastScenePanel
             :project-id="projectId"
             :active-episode-id="activeEpisodeId"
             :characters="characters"
+            :items="items"
             :scenes="scenes"
             :segment="activeSegment"
             :library-assets="libraryAssets"
@@ -214,6 +231,8 @@
             @refresh="loadProject(false)"
             @add-character="handleAddCharacter"
             @delete-character="handleDeleteCharacter"
+            @add-item="handleAddItem"
+            @delete-item="handleDeleteItem"
             @add-scene="handleAddScene"
             @delete-scene="handleDeleteScene"
             @patch-segment="handlePatchSegment"
@@ -223,79 +242,9 @@
           />
         </div>
 
-        <!-- 步骤 ③：关键帧定妆（可选/可跳过） -->
+        <!-- 步骤 ③：HappyWan 视频替换与多版本验收 -->
         <div v-else-if="activeStep === 3" class="panel-stack">
-          <h4 class="panel-title">③ 关键帧定妆（可选预览）</h4>
-          <p class="panel-note">
-            用便宜的图像编辑模型先出替换关键帧确认光影与构图；提交 HappyWan 视频编辑时将作为 <code>reference_image</code> 首帧定妆参考。也可以跳过直接进入步骤 ④。
-          </p>
-
-          <label v-if="activeSegment" class="switch-row">
-            <input
-              type="checkbox"
-              :checked="activeSegment.skip_keyframe"
-              @change="e => handlePatchSegment(activeSegment.id, { skip_keyframe: (e.target as HTMLInputElement).checked })"
-            />
-            <span>本段跳过关键帧（直接用定妆图做视频编辑）</span>
-          </label>
-
-          <div class="btn-row">
-            <button
-              class="btn btn-primary"
-              :disabled="!activeSegment"
-              @click="handleGenerateKeyframes([activeSegment.id])"
-            >
-              生成当前段关键帧
-            </button>
-            <button
-              class="btn btn-secondary"
-              :disabled="selectedIds.size === 0"
-              @click="handleGenerateKeyframes(Array.from(selectedIds))"
-            >
-              批量生成 ({{ selectedIds.size }})
-            </button>
-          </div>
-
-          <div v-if="activeSegment" class="take-list">
-            <div class="sub-head">片段 #{{ activeSegment.idx }} 关键帧抽卡历史 ({{ activeKeyframeTakes.length }})</div>
-            <div v-if="!activeKeyframeTakes.length" class="empty-mini">暂无关键帧版本</div>
-            <div
-              v-for="tk in activeKeyframeTakes"
-              :key="tk.id"
-              class="take-card"
-              :class="{ adopted: activeSegment.adopted_keyframe_take_id === tk.id }"
-              @click="previewKeyframeTakeId = tk.id"
-            >
-              <img
-                v-if="tk.normalized_path || tk.raw_path"
-                :src="mediaUrl(tk.normalized_path || tk.raw_path)"
-                class="take-thumb zoomable-thumb"
-                title="点击放大查看关键帧"
-                @click.stop="studioLightboxItem = { kind: 'image', src: tk.normalized_path || tk.raw_path, title: `片段 #${activeSegment.idx} · 关键帧 Take #${tk.id}` }"
-              />
-              <div class="take-info">
-                <div class="take-title">Take #{{ tk.id }} · {{ takeStatusLabel(tk.status) }}</div>
-                <div v-if="tk.error_msg" class="take-err">{{ tk.error_msg }}</div>
-                <div class="take-actions" v-if="tk.status === 'completed'">
-                  <button
-                    v-if="activeSegment.adopted_keyframe_take_id !== tk.id"
-                    class="mini-btn"
-                    @click.stop="handleAdoptTake(tk.id)"
-                  >采用</button>
-                  <button
-                    v-else
-                    class="mini-btn"
-                    @click.stop="handleUnadoptTake(tk.id)"
-                  >取消采用</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 步骤 ④：HappyWan 视频替换与多版本验收 -->
-        <div v-else-if="activeStep === 4" class="panel-stack">
-          <h4 class="panel-title">④ HappyWan 视频替换</h4>
+          <h4 class="panel-title">③ HappyWan 视频替换</h4>
 
           <div class="field-group">
             <label>HappyWan 视频模型配置</label>
@@ -390,9 +339,9 @@
           </div>
         </div>
 
-        <!-- 步骤 ⑤：拼接合成与验收导出 -->
+        <!-- 步骤 ④：拼接合成与验收导出 -->
         <div v-else class="panel-stack">
-          <h4 class="panel-title">⑤ 拼接合成与导出</h4>
+          <h4 class="panel-title">④ 拼接合成与导出</h4>
           <div class="spec-card">
             <div>总分段数：<strong>{{ segments.length }}</strong></div>
             <div>已采用替换版：<strong>{{ adoptedCount }}</strong> 段</div>
@@ -487,6 +436,7 @@ import ReplaceSegmentList from '~/components/replace/ReplaceSegmentList.vue'
 import ReplaceStepBar from '~/components/replace/ReplaceStepBar.vue'
 import ReplaceSubmitConfirmModal from '~/components/replace/ReplaceSubmitConfirmModal.vue'
 import ReplaceTimelineBar from '~/components/replace/ReplaceTimelineBar.vue'
+import ReplaceTranslateWorkspace from '~/components/replace/ReplaceTranslateWorkspace.vue'
 import { formatSec, mediaUrl, replaceAPI } from '~/composables/useReplaceApi'
 
 const route = useRoute()
@@ -499,14 +449,24 @@ const activeEpisodeId = ref<number | null>(null)
 const creatingEpisode = ref(false)
 const segments = ref<any[]>([])
 const characters = ref<any[]>([])
+const items = ref<any[]>([])
 const scenes = ref<any[]>([])
 const takes = ref<any[]>([])
-const libraryAssets = ref<any>({ characters: [], scenes: [], happywan_configs: [], image_configs: [] })
+const dubs = ref<any[]>([])
+const libraryAssets = ref<any>({
+  characters: [],
+  scenes: [],
+  props: [],
+  stylings: [],
+  happywan_configs: [],
+  image_configs: [],
+  seed_audio_configs: [],
+  media_relay_ready: true,
+})
 
 const activeSegmentId = ref<number | null>(null)
 const selectedIds = ref<Set<number>>(new Set())
 const previewVideoTakeId = ref<number | null>(null)
-const previewKeyframeTakeId = ref<number | null>(null)
 
 const uploading = ref(false)
 const uploadPct = ref(0)
@@ -535,6 +495,9 @@ const activeEpisode = computed(() => episodes.value.find(e => e.id === activeEpi
 const configuredCharCount = computed(() =>
   characters.value.filter(c => Boolean(c.target_image_path || c.target_description)).length,
 )
+const configuredItemCount = computed(() =>
+  items.value.filter(it => it.replace_enabled && Boolean(it.target_image_path || it.target_description)).length,
+)
 const adoptedCount = computed(() => segments.value.filter(s => Boolean(s.adopted_video_take_id)).length)
 const selectedSegmentIdList = computed(() =>
   segments.value.filter(s => selectedIds.value.has(s.id)).map(s => s.id),
@@ -542,19 +505,22 @@ const selectedSegmentIdList = computed(() =>
 
 const stepItems = computed(() => [
   { id: 1, num: '①', label: '素材与切镜', badge: segments.value.length ? `${segments.value.length}段` : undefined },
-  { id: 2, num: '②', label: '角色与场景', badge: characters.value.length ? `${characters.value.length}人` : undefined },
-  { id: 3, num: '③', label: '关键帧定妆' },
-  { id: 4, num: '④', label: '视频替换', badge: segments.value.length ? `${adoptedCount.value}/${segments.value.length}` : undefined },
-  { id: 5, num: '⑤', label: '验收与导出' },
+  {
+    id: 2,
+    num: '②',
+    label: '角色·服装·道具',
+    badge: characters.value.length || items.value.length
+      ? `${characters.value.length}人${items.value.length ? `·${items.value.length}物` : ''}`
+      : undefined,
+  },
+  { id: 3, num: '③', label: '视频替换', badge: segments.value.length ? `${adoptedCount.value}/${segments.value.length}` : undefined },
+  { id: 4, num: '④', label: '验收与导出' },
 ])
 
 const activeSegment = computed(() => segments.value.find(s => s.id === activeSegmentId.value) || null)
 
 const activeVideoTakes = computed(() =>
   takes.value.filter(t => t.segment_id === activeSegmentId.value && t.kind === 'video'),
-)
-const activeKeyframeTakes = computed(() =>
-  takes.value.filter(t => t.segment_id === activeSegmentId.value && t.kind === 'keyframe'),
 )
 
 const activePreviewVideoTake = computed(() => {
@@ -570,23 +536,12 @@ const activePreviewVideoTake = computed(() => {
   return activeVideoTakes.value.find(t => t.normalized_path || t.raw_path) || null
 })
 
-const activePreviewKeyframeTake = computed(() => {
-  if (!activeSegment.value) return null
-  if (previewKeyframeTakeId.value) {
-    const found = activeKeyframeTakes.value.find(t => t.id === previewKeyframeTakeId.value)
-    if (found) return found
-  }
-  if (activeSegment.value.adopted_keyframe_take_id) {
-    const adopted = activeKeyframeTakes.value.find(t => t.id === activeSegment.value.adopted_keyframe_take_id)
-    if (adopted) return adopted
-  }
-  return activeKeyframeTakes.value.find(t => t.normalized_path || t.raw_path) || null
-})
-
 const hasActiveBackgroundWork = computed(() => {
   if (isJobRunning.value) return true
   if (takes.value.some(t => t.status === 'queued' || t.status === 'processing')) return true
+  if (dubs.value.some(d => d.status === 'pending' || d.status === 'running')) return true
   if (characters.value.some(c => Boolean(c.target_task_id))) return true
+  if (items.value.some(it => Boolean(it.target_task_id))) return true
   if (scenes.value.some(s => Boolean(s.target_task_id))) return true
   return false
 })
@@ -606,8 +561,10 @@ async function loadProject(initSelection = true, explicitEpisodeId?: number | nu
     }
     segments.value = data.segments || []
     characters.value = data.characters || []
+    items.value = data.items || []
     scenes.value = data.scenes || []
     takes.value = data.takes || []
+    dubs.value = data.dubs || []
     if (data.project?.settings?.maxSegmentSec) {
       maxSegSec.value = data.project.settings.maxSegmentSec
     }
@@ -638,7 +595,6 @@ async function onSelectEpisode(eid: number) {
   activeSegmentId.value = null
   selectedIds.value = new Set()
   previewVideoTakeId.value = null
-  previewKeyframeTakeId.value = null
   promptPreviewText.value = ''
   lastDetectSegIds.value = []
   await loadProject(true, eid)
@@ -697,7 +653,6 @@ async function loadLibrary() {
 function onSelectSegment(id: number) {
   activeSegmentId.value = id
   previewVideoTakeId.value = null
-  previewKeyframeTakeId.value = null
   promptPreviewText.value = ''
 }
 
@@ -866,6 +821,32 @@ async function handleDeleteCharacter(cid: number) {
   }
 }
 
+async function handleAddItem(payload: { item_type: 'wardrobe' | 'prop'; bound_character_id?: number | null }) {
+  try {
+    const label = payload.item_type === 'wardrobe'
+      ? `换装服装 ${items.value.filter(i => i.item_type === 'wardrobe').length + 1}`
+      : `商品道具 ${items.value.filter(i => i.item_type === 'prop').length + 1}`
+    await replaceAPI.createItem(projectId.value, {
+      item_type: payload.item_type,
+      name: label,
+      bound_character_id: payload.bound_character_id ?? null,
+      replace_enabled: true,
+    })
+    await loadProject(false)
+  } catch (err: any) {
+    toast.error(err?.message || '新增服装/道具失败')
+  }
+}
+
+async function handleDeleteItem(iid: number) {
+  try {
+    await replaceAPI.deleteItem(projectId.value, iid)
+    await loadProject(false)
+  } catch (err: any) {
+    toast.error(err?.message || '删除服装/道具失败')
+  }
+}
+
 async function handleAddScene() {
   try {
     await replaceAPI.createScene(projectId.value, { name: `场景 ${scenes.value.length + 1}` })
@@ -919,6 +900,19 @@ async function handleDrawCharacter(
   }
 }
 
+async function handleDrawItem(
+  sid: number,
+  payload: { bbox: [number, number, number, number]; item_id?: number; item_type?: 'wardrobe' | 'prop'; new_name?: string; bound_character_id?: number | null; original_description?: string; anchor_time_sec?: number },
+) {
+  try {
+    const res = await replaceAPI.drawSegmentItem(projectId.value, sid, payload)
+    toast.success(`已绑定「${res.item?.name || '商品/服装'}」到本段`)
+    await loadProject(false)
+  } catch (err: any) {
+    toast.error(err?.message || '框选商品/道具失败')
+  }
+}
+
 async function loadPromptPreview() {
   if (!activeSegment.value) return
   try {
@@ -926,16 +920,6 @@ async function loadPromptPreview() {
     promptPreviewText.value = `${res.prompt}\n\n[参考视频] ${res.referenceVideoUrls.length} 段\n[参考图片] ${res.referenceImageUrls.length} 张`
   } catch (err: any) {
     toast.error(err?.message || '获取提示词预览失败')
-  }
-}
-
-async function handleGenerateKeyframes(segIds: number[]) {
-  try {
-    await replaceAPI.generateKeyframes(projectId.value, segIds)
-    toast.success(`已提交 ${segIds.length} 段关键帧定妆任务`)
-    await loadProject(false)
-  } catch (err: any) {
-    toast.error(err?.message || '提交关键帧失败')
   }
 }
 

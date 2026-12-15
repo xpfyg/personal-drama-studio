@@ -46,16 +46,22 @@
           <div class="seg-tags">
             <span
               v-for="item in summarizeBindings(seg.bindings)"
-              :key="item.characterId"
+              :key="`c-${item.characterId}`"
               class="char-tag"
             >
               {{ charName(item.characterId) }}<template v-if="item.count > 1">×{{ item.count }}</template>
             </span>
-            <span v-if="!seg.bindings?.length" class="muted-tag">未绑定角色</span>
+            <span
+              v-for="it in summarizeSegmentItems(seg)"
+              :key="`i-${it.id}`"
+              class="item-tag"
+            >
+              {{ it.item_type === 'wardrobe' ? '👗' : '📦' }}{{ it.name }}
+            </span>
+            <span v-if="!seg.bindings?.length && !summarizeSegmentItems(seg).length" class="muted-tag">未绑定角色/商品</span>
           </div>
 
           <div class="seg-status-row">
-            <span v-if="seg.adopted_keyframe_take_id" class="st-chip st-kf">关键帧已定妆</span>
             <span class="st-chip" :class="videoStatus(seg).cls">{{ videoStatus(seg).text }}</span>
           </div>
         </div>
@@ -70,6 +76,7 @@ import { formatSec, mediaUrl } from '~/composables/useReplaceApi'
 const props = defineProps<{
   segments: any[]
   characters: any[]
+  items?: any[]
   takes: any[]
   activeSegmentId: number | null
   selectedIds: Set<number>
@@ -85,9 +92,34 @@ defineEmits<{
 }>()
 
 const charMap = computed(() => new Map(props.characters.map(c => [c.id, c])))
+const itemMap = computed(() => new Map((props.items || []).map(it => [it.id, it])))
 
 function charName(id: number): string {
   return charMap.value.get(id)?.name || `角色#${id}`
+}
+
+function summarizeSegmentItems(seg: any): any[] {
+  const out: any[] = []
+  const seen = new Set<number>()
+  const explicit: any[] = Array.isArray(seg.item_bindings) ? seg.item_bindings : []
+  const disabledIds = new Set(explicit.filter(b => b.disabled).map(b => Number(b.itemId)))
+  for (const b of explicit) {
+    if (b.disabled) continue
+    const it = itemMap.value.get(Number(b.itemId))
+    if (it && !seen.has(it.id)) {
+      seen.add(it.id)
+      out.push(it)
+    }
+  }
+  const appearingCharIds = new Set((seg.bindings || []).map((b: any) => Number(b.characterId)))
+  for (const it of props.items || []) {
+    if (!it.replace_enabled || seen.has(it.id) || disabledIds.has(it.id)) continue
+    if (it.bound_character_id && appearingCharIds.has(Number(it.bound_character_id))) {
+      seen.add(it.id)
+      out.push(it)
+    }
+  }
+  return out
 }
 
 function summarizeBindings(bindings?: any[]): Array<{ characterId: number; count: number }> {
@@ -246,6 +278,13 @@ function videoStatus(seg: any): { text: string; cls: string } {
   border-radius: 4px;
   background: var(--bg-2);
   color: var(--text-2);
+}
+.item-tag {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(14, 165, 233, 0.14);
+  color: #0284c7;
 }
 .muted-tag {
   font-size: 10.5px;

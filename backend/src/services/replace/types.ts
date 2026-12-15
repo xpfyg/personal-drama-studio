@@ -49,7 +49,179 @@ export function normalizeOrientation8(raw?: string | null): Orientation8 {
   return 'front'
 }
 
+export type ReplaceProjectType = 'visual_replace' | 'video_translate'
+
+export function normalizeProjectType(raw?: string | null): ReplaceProjectType {
+  return raw === 'video_translate' ? 'video_translate' : 'visual_replace'
+}
+
+export type ReplaceSubtitleMode = 'target_only' | 'bilingual' | 'off'
+export type ReplaceDialogueEnhancement = 'off' | 'low' | 'medium' | 'high'
+
+export interface ReplaceGlossaryItem {
+  source: string
+  target: string
+}
+
+export interface ReplaceDubCue {
+  index: number
+  startSec: number
+  endSec: number
+  sourceText: string
+  targetText: string
+}
+
+export interface ReplaceDubLanguageOption {
+  code: string
+  shortLabel: string
+  label: string
+}
+
+export const REPLACE_DUB_LANGUAGES: readonly ReplaceDubLanguageOption[] = [
+  { code: 'en', shortLabel: 'EN', label: 'English（英语）' },
+  { code: 'es', shortLabel: 'ES', label: 'Español（西班牙语）' },
+  { code: 'ja', shortLabel: 'JA', label: '日本語（日语）' },
+  { code: 'ko', shortLabel: 'KO', label: '한국어（韩语）' },
+  { code: 'id', shortLabel: 'ID', label: 'Bahasa Indonesia（印尼语）' },
+  { code: 'th', shortLabel: 'TH', label: 'ภาษาไทย（泰语）' },
+  { code: 'vi', shortLabel: 'VI', label: 'Tiếng Việt（越南语）' },
+  { code: 'pt', shortLabel: 'PT', label: 'Português（葡萄牙语）' },
+  { code: 'fr', shortLabel: 'FR', label: 'Français（法语）' },
+  { code: 'de', shortLabel: 'DE', label: 'Deutsch（德语）' },
+  { code: 'ar', shortLabel: 'AR', label: 'العربية（阿拉伯语）' },
+  { code: 'ru', shortLabel: 'RU', label: 'Русский（俄语）' },
+  { code: 'zh', shortLabel: 'ZH', label: '简体中文' },
+] as const
+
+export function resolveDubLanguageOption(codeRaw?: string | null): ReplaceDubLanguageOption {
+  const code = String(codeRaw || '').trim().toLowerCase()
+  const hit = REPLACE_DUB_LANGUAGES.find(l => l.code === code)
+  if (hit) return hit
+  const safe = code || 'en'
+  return { code: safe, shortLabel: safe.toUpperCase(), label: safe }
+}
+
+export type ReplaceSubtitleEraseMode = 'off' | 'delogo' | 'frosted_bar'
+export type ReplaceSubtitleDetectStatus = 'unchecked' | 'detected' | 'clean' | 'manual'
+
+export interface ReplaceSubtitleEraseBox {
+  xPct: number
+  yPct: number
+  wPct: number
+  hPct: number
+}
+
+export interface ReplaceSubtitleEraseConfig {
+  detectStatus: ReplaceSubtitleDetectStatus
+  hasHardSubtitles: boolean
+  mode: ReplaceSubtitleEraseMode
+  onlyDuringCues: boolean
+  box: ReplaceSubtitleEraseBox
+  sampleTexts: string[]
+  sampledAtSecs?: number[]
+  reason: string
+  checkedAt?: string | null
+}
+
+export function normalizeSubtitleEraseBox(
+  raw?: Partial<ReplaceSubtitleEraseBox> | null,
+  isPortrait = false,
+): ReplaceSubtitleEraseBox {
+  const def = isPortrait
+    ? { xPct: 6, yPct: 76, wPct: 88, hPct: 10 }
+    : { xPct: 10, yPct: 82, wPct: 80, hPct: 11 }
+  const xPct = Number.isFinite(Number(raw?.xPct)) ? Math.min(48, Math.max(1, Number(raw!.xPct))) : def.xPct
+  const yPct = Number.isFinite(Number(raw?.yPct)) ? Math.min(94, Math.max(35, Number(raw!.yPct))) : def.yPct
+  const wPct = Number.isFinite(Number(raw?.wPct))
+    ? Math.min(98 - xPct, Math.max(15, Number(raw!.wPct)))
+    : Math.min(98 - xPct, def.wPct)
+  const hPct = Number.isFinite(Number(raw?.hPct))
+    ? Math.min(98 - yPct, Math.max(4, Number(raw!.hPct)))
+    : Math.min(98 - yPct, def.hPct)
+  return {
+    xPct: Math.round(xPct * 10) / 10,
+    yPct: Math.round(yPct * 10) / 10,
+    wPct: Math.round(wPct * 10) / 10,
+    hPct: Math.round(hPct * 10) / 10,
+  }
+}
+
+export function parseSubtitleEraseConfig(
+  raw?: string | null,
+  isPortrait = false,
+): ReplaceSubtitleEraseConfig {
+  const fallback: ReplaceSubtitleEraseConfig = {
+    detectStatus: 'unchecked',
+    hasHardSubtitles: false,
+    mode: 'off',
+    onlyDuringCues: true,
+    box: normalizeSubtitleEraseBox(null, isPortrait),
+    sampleTexts: [],
+    sampledAtSecs: [],
+    reason: '',
+    checkedAt: null,
+  }
+  if (!raw) return fallback
+  try {
+    const p = JSON.parse(raw) || {}
+    const detectStatus: ReplaceSubtitleDetectStatus =
+      p.detectStatus === 'detected' || p.detectStatus === 'clean' || p.detectStatus === 'manual'
+        ? p.detectStatus
+        : 'unchecked'
+    const mode: ReplaceSubtitleEraseMode =
+      p.mode === 'delogo' || p.mode === 'frosted_bar' ? p.mode : 'off'
+    return {
+      detectStatus,
+      hasHardSubtitles: Boolean(p.hasHardSubtitles),
+      mode,
+      onlyDuringCues: p.onlyDuringCues !== false,
+      box: normalizeSubtitleEraseBox(p.box, isPortrait),
+      sampleTexts: Array.isArray(p.sampleTexts)
+        ? p.sampleTexts.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 6)
+        : [],
+      sampledAtSecs: Array.isArray(p.sampledAtSecs)
+        ? p.sampledAtSecs
+          .map((n: any) => Number(n))
+          .filter((n: number) => Number.isFinite(n) && n >= 0)
+          .slice(0, 8)
+        : [],
+      reason: String(p.reason || '').trim(),
+      checkedAt: p.checkedAt ? String(p.checkedAt) : null,
+    }
+  } catch {
+    return fallback
+  }
+}
+
 export type ReplaceSegmentMode = 'merged' | 'per_shot'
+
+export type ReplaceCharacterMode = 'replace_actor' | 'wardrobe_only' | 'keep'
+
+export function normalizeCharacterMode(
+  raw?: string | null,
+  replaceEnabled?: boolean | null,
+): ReplaceCharacterMode {
+  if (raw === 'wardrobe_only') return 'wardrobe_only'
+  if (raw === 'keep') return 'keep'
+  if (raw === 'replace_actor') return 'replace_actor'
+  return replaceEnabled === false ? 'keep' : 'replace_actor'
+}
+
+export type ReplaceItemType = 'wardrobe' | 'prop'
+
+export function normalizeItemType(raw?: string | null): ReplaceItemType {
+  return raw === 'wardrobe' ? 'wardrobe' : 'prop'
+}
+
+export interface ReplaceSegmentItemBinding {
+  itemId: number
+  originalDescription?: string
+  screenPosition?: string
+  bbox?: [number, number, number, number]
+  anchorTimeSec?: number
+  subShotIndex?: number
+  disabled?: boolean
+}
 
 export interface ReplaceSubShot {
   startSec: number
@@ -65,7 +237,9 @@ export interface ReplaceProjectSettings {
   videoConfigId?: number | null
   imageConfigId?: number | null
   visionConfigId?: number | null
+  audioConfigId?: number | null
   skipKeyframes?: boolean
+  translationGlossary?: ReplaceGlossaryItem[]
 }
 
 export const DEFAULT_REPLACE_SETTINGS: ReplaceProjectSettings = {
@@ -77,7 +251,9 @@ export const DEFAULT_REPLACE_SETTINGS: ReplaceProjectSettings = {
   videoConfigId: null,
   imageConfigId: null,
   visionConfigId: null,
+  audioConfigId: null,
   skipKeyframes: false,
+  translationGlossary: [],
 }
 
 export function parseReplaceSettings(raw?: string | null): ReplaceProjectSettings {
@@ -97,6 +273,15 @@ export function parseReplaceSettings(raw?: string | null): ReplaceProjectSetting
     const rawRes = String(p.resolution || '').toUpperCase()
     const resolution: '480P' | '720P' | '1080P' =
       rawRes === '480P' || rawRes === '1080P' ? rawRes : '720P'
+    const translationGlossary: ReplaceGlossaryItem[] = Array.isArray(p.translationGlossary)
+      ? p.translationGlossary
+        .filter((g: any) => g && typeof g.source === 'string' && g.source.trim())
+        .slice(0, 100)
+        .map((g: any) => ({
+          source: String(g.source).trim().slice(0, 80),
+          target: String(g.target || '').trim().slice(0, 120),
+        }))
+      : []
     return {
       maxSegmentSec,
       segmentMode,
@@ -106,7 +291,9 @@ export function parseReplaceSettings(raw?: string | null): ReplaceProjectSetting
       videoConfigId: Number.isInteger(Number(p.videoConfigId)) && Number(p.videoConfigId) > 0 ? Number(p.videoConfigId) : null,
       imageConfigId: Number.isInteger(Number(p.imageConfigId)) && Number(p.imageConfigId) > 0 ? Number(p.imageConfigId) : null,
       visionConfigId: Number.isInteger(Number(p.visionConfigId)) && Number(p.visionConfigId) > 0 ? Number(p.visionConfigId) : null,
+      audioConfigId: Number.isInteger(Number(p.audioConfigId)) && Number(p.audioConfigId) > 0 ? Number(p.audioConfigId) : null,
       skipKeyframes: Boolean(p.skipKeyframes),
+      translationGlossary,
     }
   } catch {
     return { ...DEFAULT_REPLACE_SETTINGS }
@@ -138,7 +325,7 @@ export interface ReplaceCharacterAppearance {
 }
 
 export interface ReplaceJobState {
-  type: 'analyze' | 'resegment' | 'detect' | 'export'
+  type: 'analyze' | 'resegment' | 'detect' | 'export' | 'dub' | 'dub_export'
   status: 'running' | 'completed' | 'failed'
   progress: number
   message: string

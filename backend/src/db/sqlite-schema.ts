@@ -433,6 +433,7 @@ export const sqliteSchemaStatements = [
   `CREATE TABLE IF NOT EXISTS replace_projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
+    project_type TEXT NOT NULL DEFAULT 'visual_replace',
     source_path TEXT,
     source_audio_path TEXT,
     poster_path TEXT,
@@ -466,6 +467,7 @@ export const sqliteSchemaStatements = [
     has_audio INTEGER DEFAULT 0,
     export_path TEXT,
     export_zip_path TEXT,
+    subtitle_erase_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
@@ -484,6 +486,7 @@ export const sqliteSchemaStatements = [
     scene_override_mode TEXT DEFAULT 'inherit',
     sub_shots_json TEXT,
     bindings_json TEXT,
+    item_bindings_json TEXT,
     prompt_extra TEXT,
     skip_keyframe INTEGER DEFAULT 0,
     adopted_keyframe_take_id INTEGER,
@@ -503,6 +506,7 @@ export const sqliteSchemaStatements = [
     default_orientation TEXT DEFAULT 'front',
     appearances_json TEXT,
     replace_enabled INTEGER DEFAULT 1,
+    replace_mode TEXT DEFAULT 'replace_actor',
     target_image_path TEXT,
     target_description TEXT,
     target_origin TEXT,
@@ -530,6 +534,26 @@ export const sqliteSchemaStatements = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_replace_scenes_project ON replace_scenes (project_id)`,
 
+  `CREATE TABLE IF NOT EXISTS replace_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    item_type TEXT NOT NULL DEFAULT 'prop',
+    name TEXT NOT NULL,
+    thumb_path TEXT,
+    original_description TEXT,
+    bound_character_id INTEGER,
+    appearances_json TEXT,
+    replace_enabled INTEGER DEFAULT 1,
+    target_image_path TEXT,
+    target_description TEXT,
+    target_origin TEXT,
+    library_item_id INTEGER,
+    target_task_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_replace_items_project ON replace_items (project_id, item_type)`,
+
   `CREATE TABLE IF NOT EXISTS replace_takes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL,
@@ -551,6 +575,33 @@ export const sqliteSchemaStatements = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_replace_takes_segment_kind ON replace_takes (segment_id, kind, id)`,
   `CREATE INDEX IF NOT EXISTS idx_replace_takes_project_status ON replace_takes (project_id, status)`,
+
+  `CREATE TABLE IF NOT EXISTS replace_dubs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    episode_id INTEGER NOT NULL,
+    target_language TEXT NOT NULL,
+    language_label TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    dialogue_enhancement TEXT DEFAULT 'medium',
+    glossaries_json TEXT,
+    cues_json TEXT,
+    subtitle_mode TEXT NOT NULL DEFAULT 'target_only',
+    subtitle_preset TEXT NOT NULL DEFAULT 'comic_cinema',
+    subtitle_scale REAL NOT NULL DEFAULT 1.0,
+    margin_v_pct REAL,
+    dubbed_audio_path TEXT,
+    dubbed_video_path TEXT,
+    source_srt_path TEXT,
+    target_srt_path TEXT,
+    ass_path TEXT,
+    upstream_task_id TEXT,
+    duration_ms INTEGER,
+    error_msg TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_replace_dubs_project_episode ON replace_dubs (project_id, episode_id)`,
 ]
 
 /**
@@ -723,11 +774,30 @@ export function initSqliteSchema(sqlite: Database.Database) {
   if (!replaceSegColumns.has('episode_id')) {
     sqlite.exec('ALTER TABLE replace_segments ADD COLUMN episode_id INTEGER')
   }
+  if (!replaceSegColumns.has('item_bindings_json')) {
+    sqlite.exec('ALTER TABLE replace_segments ADD COLUMN item_bindings_json TEXT')
+  }
   sqlite.exec('CREATE INDEX IF NOT EXISTS idx_replace_segments_episode_idx ON replace_segments (episode_id, idx)')
+
+  const replaceCharColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_characters)').all() as { name: string }[]).map(c => c.name))
+  if (!replaceCharColumns.has('replace_mode')) {
+    sqlite.exec("ALTER TABLE replace_characters ADD COLUMN replace_mode TEXT DEFAULT 'replace_actor'")
+    sqlite.exec("UPDATE replace_characters SET replace_mode = CASE WHEN replace_enabled = 0 THEN 'keep' ELSE 'replace_actor' END WHERE replace_mode IS NULL")
+  }
 
   const replaceTakeColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_takes)').all() as { name: string }[]).map(c => c.name))
   if (!replaceTakeColumns.has('episode_id')) {
     sqlite.exec('ALTER TABLE replace_takes ADD COLUMN episode_id INTEGER')
+  }
+
+  const replaceProjColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_projects)').all() as { name: string }[]).map(c => c.name))
+  if (!replaceProjColumns.has('project_type')) {
+    sqlite.exec("ALTER TABLE replace_projects ADD COLUMN project_type TEXT NOT NULL DEFAULT 'visual_replace'")
+  }
+
+  const replaceEpColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_episodes)').all() as { name: string }[]).map(c => c.name))
+  if (!replaceEpColumns.has('subtitle_erase_json')) {
+    sqlite.exec('ALTER TABLE replace_episodes ADD COLUMN subtitle_erase_json TEXT')
   }
 
   // 存量单集替换项目自动无损迁移为「第 1 集」，保留已有原片、分段与角色/场景定妆数据

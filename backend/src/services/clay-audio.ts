@@ -394,7 +394,6 @@ export function buildSeedAudioPromptFromPlan(
 
 async function findActiveSeedAudioConfig(): Promise<AIConfig | null> {
   const rows = await db.select().from(schema.aiServiceConfigs)
-    .where(eq(schema.aiServiceConfigs.provider, 'volcengine'))
   const hasExplicitSeedModel = (raw: string | null) => {
     try {
       const arr = raw ? JSON.parse(raw) : []
@@ -404,22 +403,30 @@ async function findActiveSeedAudioConfig(): Promise<AIConfig | null> {
     }
   }
   const candidates = rows
-    .filter(r => (r.serviceType === 'tts' || r.serviceType === 'music') && r.isActive && String(r.apiKey || '').trim())
+    .filter(r =>
+      (r.serviceType === 'audio' || r.serviceType === 'tts' || r.serviceType === 'music')
+      && r.isActive
+      && String(r.apiKey || '').trim()
+      && (r.provider === 'volcengine' || hasExplicitSeedModel(r.model)),
+    )
     .sort((a, b) => {
       const prioDiff = (b.priority || 0) - (a.priority || 0)
       if (prioDiff !== 0) return prioDiff
+      const directDiff = Number(b.provider === 'volcengine') - Number(a.provider === 'volcengine')
+      if (directDiff !== 0) return directDiff
       return Number(hasExplicitSeedModel(b.model)) - Number(hasExplicitSeedModel(a.model))
     })
   const chosen = candidates[0]
   if (!chosen) return null
   let models: string[] = []
   try { models = chosen.model ? JSON.parse(chosen.model) : [] } catch {}
+  const explicitSeed = models.find(m => /seed-audio/i.test(String(m || '')))
   return {
     id: chosen.id,
     provider: chosen.provider || 'volcengine',
     baseUrl: chosen.baseUrl,
     apiKey: chosen.apiKey,
-    model: models[0] || DEFAULT_VOLCENGINE_AUDIO_MODEL,
+    model: explicitSeed || models[0] || DEFAULT_VOLCENGINE_AUDIO_MODEL,
   }
 }
 
@@ -1283,9 +1290,18 @@ export async function generateStoryboardPrelayAudio(
           })
           const rawFile = path.join(tmpDir, `prelay_raw.${arkRes.ext}`)
           await fsp.writeFile(rawFile, arkRes.buffer)
+          const filterParts: string[] = []
+          // OpenAI 兼容中转站（/v1/audio/speech）不透传 audio_config.speech_rate，若目标语速倍率偏离 1.0 则本地补做保调 atempo
+          if (arkRes.viaRelaySpeechEndpoint && speechRate !== 0) {
+            const mult = Math.max(0.5, Math.min(2.0, Math.round((1 + speechRate / 100) * 100) / 100))
+            if (Math.abs(mult - 1.0) >= 0.03) {
+              filterParts.push(`atempo=${mult.toFixed(3)}`)
+            }
+          }
+          filterParts.push('aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11')
           await execFileAsync(ffmpegBin, [
             '-y', '-i', rawFile,
-            '-af', 'aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11',
+            '-af', filterParts.join(','),
             '-c:a', 'pcm_s16le', outAbsPath,
           ], { timeout: 60_000 })
 
@@ -1300,6 +1316,31 @@ export async function generateStoryboardPrelayAudio(
           }
           if (subtitlesJsonl) {
             parsedTiming = parseSeedAudioSubtitlesJsonl(subtitlesJsonl)
+          } else {
+            // 中转站未返回 subtitles.jsonl 时，按实际输出音频时长与台词字数占比生成兜底句级时间戳
+            const finalProbe = await probeMediaAudioInfo(outAbsPath)
+            const totalDur = Math.max(1, finalProbe.durationSec || 8)
+            const lines = plan.flatMap(seg => seg.lines)
+            if (lines.length > 0) {
+              const weights = lines.map(l => Math.max(2, l.text.replace(/\s+/g, '').length))
+              const totalW = weights.reduce((a, b) => a + b, 0)
+              const usableStart = Math.min(0.25, totalDur * 0.04)
+              const usableSpan = Math.max(0.6, totalDur - usableStart - Math.min(0.35, totalDur * 0.06))
+              let cursorSec = usableStart
+              const utterances: PrelayUtterance[] = []
+              for (let i = 0; i < lines.length; i++) {
+                const segDur = (weights[i] / totalW) * usableSpan
+                const startSec = Math.round(cursorSec * 1000) / 1000
+                const endSec = Math.round(Math.min(totalDur, cursorSec + segDur) * 1000) / 1000
+                utterances.push({ text: lines[i].text, start_sec: startSec, end_sec: endSec })
+                cursorSec += segDur
+              }
+              parsedTiming = {
+                utterances,
+                first_speech_sec: utterances[0]?.start_sec || 0,
+                last_speech_sec: utterances[utterances.length - 1]?.end_sec || totalDur,
+              }
+            }
           }
           engineUsed = 'seed_audio_1_5'
           actualHasBgm = includeBgm

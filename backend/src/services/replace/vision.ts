@@ -26,12 +26,15 @@ import {
 } from './ffmpeg-ops.js'
 import { setProjectJobIfActive, startProjectJobToken } from './job-control.js'
 import {
+  normalizeItemType,
   normalizeOrientation8,
   parseReplaceSettings,
   type Orientation8,
   type ReplaceCharacterAppearance,
+  type ReplaceItemType,
   type ReplaceQaReport,
   type ReplaceSegmentBinding,
+  type ReplaceSegmentItemBinding,
   type ReplaceSubShot,
 } from './types.js'
 
@@ -192,6 +195,18 @@ interface RawDetectedPerson {
   subShotIndex: number
 }
 
+interface RawDetectedItem {
+  matchedItemId?: number | null
+  itemType: ReplaceItemType
+  label: string
+  originalDescription: string
+  holderLabel?: string | null
+  screenPosition: string
+  bbox?: [number, number, number, number]
+  anchorTimeSec: number
+  subShotIndex: number
+}
+
 interface RawSegmentDetection {
   segmentId: number
   segmentIdx: number
@@ -199,6 +214,7 @@ interface RawSegmentDetection {
   durationSec: number
   keyframePath: string | null
   people: RawDetectedPerson[]
+  items: RawDetectedItem[]
   scene: { matchedSceneId?: number | null; label: string; description: string }
 }
 
@@ -296,9 +312,13 @@ export async function runProjectDetection(
   const existingScenes = await db.select().from(schema.replaceScenes)
     .where(eq(schema.replaceScenes.projectId, projectId))
     .orderBy(schema.replaceScenes.id)
+  const existingItems = await db.select().from(schema.replaceItems)
+    .where(eq(schema.replaceItems.projectId, projectId))
+    .orderBy(schema.replaceItems.id)
 
   const existingCharById = new Map(existingChars.map(c => [c.id, c]))
   const existingSceneById = new Map(existingScenes.map(s => [s.id, s]))
+  const existingItemById = new Map(existingItems.map(it => [it.id, it]))
 
   const tempDir = path.join(STORAGE_ROOT, 'temp')
   await fsp.mkdir(tempDir, { recursive: true })
@@ -337,6 +357,12 @@ export async function runProjectDetection(
       id: s.id,
       name: s.name,
       description: s.originalDescription || '',
+    }))
+    const existingItemDesc = existingItems.slice(0, 24).map(it => ({
+      id: it.id,
+      itemType: it.itemType,
+      name: it.name,
+      originalDescription: it.originalDescription || '',
     }))
 
     const CONCURRENCY = 3
@@ -380,7 +406,14 @@ export async function runProjectDetection(
                     '若本段场景与已有场景库相同，请在 scene 中填写 matchedSceneId（数字 id）；否则填 null。',
                   ]
                 : []),
+              ...(existingItemDesc.length
+                ? [
+                    `本剧已有商品/道具库：${JSON.stringify(existingItemDesc)}`,
+                    '若画面中出现同款手持道具或展示商品，请在 items 中填写 matchedItemId（数字 id）；否则填 null。',
+                  ]
+                : []),
               '请识别每张画面中出现的所有前景和中景人物——务必包含过肩镜头前景的侧脸/背影对话人，仅忽略极远处完全虚化的背景路人。',
+              '同时在 items 中仅识别镜头里人物手持交互或前景特写重点展示的核心道具/电商商品（最多 3 件，如护肤品瓶、水杯、手机、包袋、对讲机等；忽略普通背景家具杂物，无核心道具可返回空数组 []）。',
               segSubShots.length > 1
                 ? `本段包含 ${segSubShots.length} 个连续子镜头！如果同一位人物在多个不同子镜头（不同图）中都有清晰出镜，请为他在各自子镜头分别输出一条记录并标注对应 frameIndex（1..${frames.length}），以便精确锚定每个子镜头的画面位置。`
                 : `如果该段中途发生镜头切换或人物后入画，请为每个人填写他/她最清晰出现的 frameIndex（1 到 ${frames.length}）以及在该张单帧中的归一化 bbox。`,
@@ -396,13 +429,25 @@ export async function runProjectDetection(
               '      "bbox": [x, y, w, h]',
               '    }',
               '  ],',
+              '  "items": [',
+              '    {',
+              ...(existingItemDesc.length ? ['      "matchedItemId": null,'] : []),
+              '      "itemType": "prop",',
+              '      "label": "简短道具/商品名（如：白色精华瓶、黑色对讲机）",',
+              '      "originalDescription": "10-25字外貌与手持/摆放状态",',
+              '      "holderLabel": "持有人物label或null",',
+              '      "frameIndex": 1,',
+              '      "screenPosition": "左侧|左中|居中|右中|右侧",',
+              '      "bbox": [x, y, w, h]',
+              '    }',
+              '  ],',
               '  "scene": {',
               ...(existingSceneDesc.length ? ['    "matchedSceneId": 12,'] : []),
               '    "label": "简短场景名（如：现代办公室、雨夜街道）",',
               '    "description": "20字以内空间环境与光线描述"',
               '  }',
               '}',
-              '重要：bbox 为对应 frameIndex 单帧内的归一化边界框 [x, y, w, h]（0~1）；若未匹配已有角色/场景，matchedCharacterId/matchedSceneId 填 null。',
+              '重要：bbox 为对应 frameIndex 单帧内的归一化边界框 [x, y, w, h]（0~1）；若未匹配已有角色/场景/道具，matchedCharacterId/matchedSceneId/matchedItemId 填 null。',
             ].join('\n')
 
             try {
@@ -432,6 +477,31 @@ export async function runProjectDetection(
                     }
                   })
                 : []
+              const items: RawDetectedItem[] = Array.isArray(parsed?.items)
+                ? parsed.items
+                  .filter((it: any) => it && (it.label || it.originalDescription || it.matchedItemId))
+                  .slice(0, 4)
+                  .map((it: any, idx: number) => {
+                    const fIdx = Math.min(frames.length, Math.max(1, Math.round(Number(it.frameIndex) || 1)))
+                    const frameMeta = frames[fIdx - 1] ?? frames[0]
+                    const rawMatchedItemId = Number(it.matchedItemId)
+                    const validItemId = Number.isInteger(rawMatchedItemId) && existingItemById.has(rawMatchedItemId)
+                      ? rawMatchedItemId
+                      : null
+                    const matchedIt = validItemId ? existingItemById.get(validItemId) : null
+                    return {
+                      matchedItemId: validItemId,
+                      itemType: matchedIt ? normalizeItemType(matchedIt.itemType) : normalizeItemType(it.itemType),
+                      label: matchedIt ? matchedIt.name : String(it.label || `商品道具${idx + 1}`).trim().slice(0, 24),
+                      originalDescription: String(it.originalDescription || it.label || matchedIt?.originalDescription || '').trim().slice(0, 80),
+                      holderLabel: it.holderLabel ? String(it.holderLabel).trim().slice(0, 24) : null,
+                      screenPosition: String(it.screenPosition || '居中').trim().slice(0, 12),
+                      bbox: normalizeBbox(it.bbox),
+                      anchorTimeSec: frameMeta.timeSec,
+                      subShotIndex: frameMeta.subShotIndex,
+                    }
+                  })
+                : []
               const rawMatchedSceneId = Number(parsed?.scene?.matchedSceneId)
               const validMatchedSceneId = Number.isInteger(rawMatchedSceneId) && existingSceneById.has(rawMatchedSceneId)
                 ? rawMatchedSceneId
@@ -449,6 +519,7 @@ export async function runProjectDetection(
                 durationSec: segDur,
                 keyframePath: seg.keyframePath,
                 people,
+                items,
                 scene,
               }
               succeededCount += 1
@@ -461,6 +532,7 @@ export async function runProjectDetection(
                 durationSec: segDur,
                 keyframePath: seg.keyframePath,
                 people: [],
+                items: [],
                 scene: { matchedSceneId: null, label: `场景 ${seg.idx}`, description: '' },
               }
             }
@@ -784,11 +856,129 @@ export async function runProjectDetection(
         .where(eq(schema.replaceCharacters.id, cid))
     }
 
+    // 2.5 道具/商品归并（直绑 matchedItemId + 名称归一化 Upsert，新发现道具默认 replaceEnabled=false，电商一键开启即替换）
+    const existingItemByKey = new Map(existingItems.map(it => [normalizeKey(it.name), it]))
+    const segItemBindingsMap = new Map<number, ReplaceSegmentItemBinding[]>()
+    const itemAppearancesById = new Map<number, ReplaceCharacterAppearance[]>()
+    const dirtyItemIds = new Set<number>()
+    for (const ei of existingItems) {
+      let parsedApps: ReplaceCharacterAppearance[] = []
+      try {
+        const raw = JSON.parse(ei.appearancesJson || '[]')
+        if (Array.isArray(raw)) parsedApps = raw
+      } catch {}
+      const filtered = parsedApps.filter(a => !targetSegIdSet.has(Number(a?.segmentId)))
+      if (filtered.length !== parsedApps.length) dirtyItemIds.add(ei.id)
+      itemAppearancesById.set(ei.id, filtered)
+    }
+
+    // 保留本段已手动配置的 disabled 覆盖或手动框选道具
+    for (const seg of segments) {
+      if (!seg.itemBindingsJson) continue
+      try {
+        const prev = JSON.parse(seg.itemBindingsJson)
+        if (Array.isArray(prev)) {
+          const disabledOnes = prev.filter((b: any) => b && b.disabled && Number.isInteger(Number(b.itemId)))
+          if (disabledOnes.length) segItemBindingsMap.set(seg.id, disabledOnes)
+        }
+      } catch {}
+    }
+
+    const pushItemBinding = (itemId: number, det: RawSegmentDetection, rawItem: RawDetectedItem) => {
+      const list = segItemBindingsMap.get(det.segmentId) || []
+      const exists = list.some(b => b.itemId === itemId)
+      if (!exists) {
+        list.push({
+          itemId,
+          originalDescription: rawItem.originalDescription || undefined,
+          screenPosition: rawItem.screenPosition,
+          bbox: rawItem.bbox,
+          anchorTimeSec: rawItem.anchorTimeSec,
+          subShotIndex: rawItem.subShotIndex,
+        })
+        segItemBindingsMap.set(det.segmentId, list)
+      }
+    }
+
+    const allCharsNow = await db.select().from(schema.replaceCharacters)
+      .where(eq(schema.replaceCharacters.projectId, projectId))
+    const charByKeyNow = new Map(allCharsNow.map(c => [normalizeKey(c.name), c]))
+
+    for (const det of detections) {
+      for (let idx = 0; idx < det.items.length; idx++) {
+        const rawIt = det.items[idx]
+        const appRecord: ReplaceCharacterAppearance = {
+          episodeId: activeEpisode?.id,
+          episodeNo: activeEpisode?.episodeNo,
+          segmentId: det.segmentId,
+          segmentIdx: det.segmentIdx,
+          orientation: 'front',
+          screenPosition: rawIt.screenPosition,
+          originalAppearance: rawIt.originalDescription,
+          bbox: rawIt.bbox,
+          anchorTimeSec: rawIt.anchorTimeSec,
+        }
+
+        let itemId: number | null = rawIt.matchedItemId && existingItemById.has(rawIt.matchedItemId)
+          ? rawIt.matchedItemId
+          : null
+        if (!itemId) {
+          const matchedByName = existingItemByKey.get(normalizeKey(rawIt.label))
+          if (matchedByName) itemId = matchedByName.id
+        }
+
+        if (itemId) {
+          const mergedApps = [...(itemAppearancesById.get(itemId) || []), appRecord]
+          itemAppearancesById.set(itemId, mergedApps)
+          dirtyItemIds.add(itemId)
+          pushItemBinding(itemId, det, rawIt)
+        } else {
+          let thumbRel: string | null = det.keyframePath
+          const thumbAbs = path.join(thumbsDir, `item_${det.segmentIdx}_${idx}_${uuid().slice(0, 6)}.jpg`)
+          if (det.clipPath && rawIt.anchorTimeSec > 0.2 && fs.existsSync(toAbsPath(det.clipPath))) {
+            try {
+              await cropCharacterThumbFromVideoAtTime(toAbsPath(det.clipPath), rawIt.anchorTimeSec, det.durationSec, rawIt.bbox, thumbAbs)
+              thumbRel = toRelPath(thumbAbs)
+            } catch {}
+          } else if (det.keyframePath && fs.existsSync(toAbsPath(det.keyframePath))) {
+            try {
+              await cropCharacterThumb(toAbsPath(det.keyframePath), rawIt.bbox, thumbAbs)
+              thumbRel = toRelPath(thumbAbs)
+            } catch {}
+          }
+          const holderChar = rawIt.holderLabel ? charByKeyNow.get(normalizeKey(rawIt.holderLabel)) : null
+          const inserted = db.insert(schema.replaceItems).values({
+            projectId,
+            itemType: rawIt.itemType,
+            name: rawIt.label,
+            thumbPath: thumbRel,
+            originalDescription: rawIt.originalDescription,
+            boundCharacterId: holderChar?.id ?? null,
+            appearancesJson: JSON.stringify([appRecord]),
+            replaceEnabled: false,
+            createdAt: ts,
+            updatedAt: ts,
+          }).returning().get()
+          existingItemByKey.set(normalizeKey(rawIt.label), inserted)
+          existingItemById.set(inserted.id, inserted)
+          itemAppearancesById.set(inserted.id, [appRecord])
+          pushItemBinding(inserted.id, det, rawIt)
+        }
+      }
+    }
+
+    for (const iid of dirtyItemIds) {
+      await db.update(schema.replaceItems)
+        .set({ appearancesJson: JSON.stringify(itemAppearancesById.get(iid) || []), updatedAt: ts })
+        .where(eq(schema.replaceItems.id, iid))
+    }
+
     // 3. 仅更新本次勾选识别的分段
     for (const seg of segments) {
       await db.update(schema.replaceSegments).set({
         sceneId: segSceneMap.get(seg.id) ?? seg.sceneId ?? null,
         bindingsJson: JSON.stringify(segBindingsMap.get(seg.id) || []),
+        itemBindingsJson: JSON.stringify(segItemBindingsMap.get(seg.id) || []),
         updatedAt: now(),
       }).where(eq(schema.replaceSegments.id, seg.id))
     }

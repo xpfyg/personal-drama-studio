@@ -1,0 +1,2137 @@
+<template>
+  <div class="translate-shell">
+    <!-- 顶部栏 -->
+    <header class="tr-topbar">
+      <div class="tr-left">
+        <button class="back-btn" @click="navigateTo('/replace')">
+          <ArrowLeft :size="15" />
+          <span>列表</span>
+        </button>
+        <div class="proj-meta">
+          <div class="proj-title-row">
+            <span class="proj-title">{{ project?.title || '视频翻译与字幕' }}</span>
+            <span class="mode-pill">
+              <Languages :size="12" />
+              视频翻译与字幕 · SeedAudio 1.5
+            </span>
+          </div>
+          <span v-if="activeEpisode?.duration_sec" class="proj-sub">
+            {{ activeEpisode.title }} · {{ formatSec(activeEpisode.duration_sec) }} · {{ activeEpisode.width }}×{{ activeEpisode.height }} · {{ activeEpisode.fps }}fps
+          </span>
+        </div>
+      </div>
+      <div class="tr-right">
+        <button class="ghost-btn" @click="showGlossaryModal = true">
+          <BookOpen :size="14" />
+          全剧术语表 ({{ projectGlossary.length }})
+        </button>
+      </div>
+    </header>
+
+    <!-- 多集切换栏 -->
+    <div v-if="episodes.length" class="episode-bar">
+      <div class="ep-tabs">
+        <span class="ep-bar-label">剧集：</span>
+        <div
+          v-for="ep in episodes"
+          :key="ep.id"
+          class="ep-tab"
+          :class="{ active: ep.id === activeEpisode?.id }"
+          @click="$emit('select-episode', ep.id)"
+        >
+          <span class="ep-title" @dblclick.stop="$emit('rename-episode', ep)">{{ ep.title }}</span>
+          <span class="ep-meta">
+            {{ ep.duration_sec ? formatSec(ep.duration_sec) : (ep.source_path ? '已传片' : '待传片') }}
+          </span>
+          <span v-if="ep.dub_languages?.length" class="ep-langs">{{ ep.dub_languages.join('/') }}</span>
+          <button
+            v-if="ep.id === activeEpisode?.id && episodes.length > 1"
+            type="button"
+            class="ep-del"
+            title="删除本集"
+            @click.stop="$emit('delete-episode', ep)"
+          >
+            ×
+          </button>
+        </div>
+        <button type="button" class="ep-add-btn" :disabled="creatingEpisode" @click="$emit('create-episode')">
+          <Plus :size="13" />
+          {{ creatingEpisode ? '新建中…' : '新增一集' }}
+        </button>
+      </div>
+      <div class="ep-hint">纯原片全自动多语种克隆译制（自动保留原片 BGM 与音效，无需传字幕）</div>
+    </div>
+
+    <!-- 后台任务进度横幅 -->
+    <div v-if="project?.job && project.job.status === 'running'" class="job-banner">
+      <Loader2 :size="14" class="spin" />
+      <span>{{ project.job.message }}</span>
+      <span class="job-pct">{{ project.job.progress }}%</span>
+      <button type="button" class="banner-btn" @click="$emit('cancel-job')">取消 / 重置</button>
+    </div>
+    <div v-else-if="project?.job && project.job.status === 'failed'" class="job-banner err">
+      <span>{{ project.job.message }}{{ project.job.error ? `：${project.job.error}` : '' }}</span>
+      <button type="button" class="banner-btn" @click="$emit('cancel-job')">关闭</button>
+    </div>
+
+    <!-- 主工作区：左（音画同步实时字幕预览 + 自动字幕校对台） / 右（多语种自动翻配 + 样式 + 导出） -->
+    <div class="tr-body">
+      <section class="tr-main">
+        <!-- 未上传原片：大上传区 -->
+        <div v-if="!activeEpisode?.source_path" class="empty-upload-stage">
+          <label class="upload-hero" :class="{ busy: uploading }">
+            <UploadCloud :size="40" :stroke-width="1.6" />
+            <h3>{{ uploading ? `正在流式上传原片… ${uploadPct}%` : `上传「${activeEpisode?.title || '第 1 集'}」原片视频` }}</h3>
+            <p>支持 MP4 / MOV / M4V / WebM（单文件最大 2GB），上传后直接调用 SeedAudio 1.5 全自动识别原声、翻译多语种配音并生成字幕。</p>
+            <span class="upload-cta">{{ uploading ? `上传进度 ${uploadPct}%` : '选择本地视频文件' }}</span>
+            <input
+              type="file"
+              accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.m4v,.webm"
+              hidden
+              :disabled="uploading"
+              @change="onUploadSource"
+            />
+          </label>
+        </div>
+
+        <!-- 已上传原片：播放器 + 实时字幕叠层 + 字幕时间轴 -->
+        <template v-else>
+          <div class="player-card">
+            <div class="player-toolbar">
+              <div class="audio-switch">
+                <button
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: previewAudioSource === 'dub' && Boolean(activeDub?.dubbed_audio_path) }"
+                  :disabled="!activeDub?.dubbed_audio_path"
+                  @click="setAudioSource('dub')"
+                >
+                  <Volume2 :size="14" />
+                  试听译制配音{{ activeDub ? `（${activeDub.short_label}）` : '' }}
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: previewAudioSource === 'original' || !activeDub?.dubbed_audio_path }"
+                  @click="setAudioSource('original')"
+                >
+                  <Volume1 :size="14" />
+                  试听原片原声
+                </button>
+              </div>
+              <div class="toolbar-right">
+                <span class="spec-chip">{{ activeEpisode.width }}×{{ activeEpisode.height }} · {{ activeEpisode.aspect_ratio }}</span>
+                <label class="reupload-chip" :class="{ busy: uploading }">
+                  <UploadCloud :size="13" />
+                  {{ uploading ? `${uploadPct}%` : '更换原片' }}
+                  <input
+                    type="file"
+                    accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.m4v,.webm"
+                    hidden
+                    :disabled="uploading"
+                    @change="onUploadSource"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div class="video-stage">
+              <div ref="videoFrameRef" class="video-frame" :class="{ portrait: isPortraitVideo }">
+                <video
+                  ref="videoRef"
+                  :src="mediaUrl(activeEpisode.source_path)"
+                  controls
+                  playsinline
+                  class="stage-video"
+                  @play="onVideoPlay"
+                  @pause="onVideoPause"
+                  @seeking="onVideoSeek"
+                  @ratechange="onVideoRateChange"
+                  @timeupdate="onVideoTimeUpdate"
+                  @ended="onVideoPause"
+                />
+                <audio
+                  v-if="activeDub?.dubbed_audio_path"
+                  ref="dubAudioRef"
+                  :src="mediaUrl(activeDub.dubbed_audio_path)"
+                  preload="auto"
+                />
+
+                <!-- 原片硬字幕快速擦除实时预览框（支持开启辅助线时直接鼠标上下拖拽调整位置） -->
+                <div
+                  v-if="shouldRenderEraseOverlay"
+                  class="erase-overlay"
+                  :class="[
+                    `erase-${localEraseMode}`,
+                    { 'with-guide': showEraseGuide, dragging: draggingEraseBox },
+                  ]"
+                  :style="eraseOverlayStyle"
+                  @mousedown="onEraseBoxMouseDown"
+                >
+                  <span v-if="showEraseGuide" class="erase-guide-label">
+                    {{ localEraseMode === 'frosted_bar' ? '毛玻璃擦除区' : 'delogo 擦除区' }} · 按住上下拖动
+                  </span>
+                </div>
+
+                <!-- 所见即所得实时字幕预览叠层 -->
+                <div
+                  v-if="activeSubtitleCue && localSubtitleMode !== 'off'"
+                  class="subtitle-overlay"
+                  :style="subtitleOverlayStyle"
+                >
+                  <div class="sub-primary" :class="`preset-${localSubtitlePreset}`">
+                    {{ activeSubtitleCue.targetText || activeSubtitleCue.sourceText }}
+                  </div>
+                  <div
+                    v-if="localSubtitleMode === 'bilingual' && activeSubtitleCue.targetText && activeSubtitleCue.sourceText"
+                    class="sub-secondary"
+                  >
+                    {{ activeSubtitleCue.sourceText }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 下方：自动生成的双语字幕时间轴校对台 -->
+          <div class="cue-panel">
+            <div class="cue-header">
+              <div class="cue-head-left">
+                <h4>
+                  自动识别与译文字幕
+                  <span v-if="activeDub" class="cue-lang-tag">{{ activeDub.language_label }}</span>
+                  <span class="cue-count">{{ editingCues.length }} 条</span>
+                </h4>
+                <span class="cue-tip">点击任意行跳转播放；修改文字后保存可零成本烧录新字幕</span>
+              </div>
+              <div class="cue-head-actions">
+                <button
+                  v-if="activeDub"
+                  type="button"
+                  class="mini-btn"
+                  @click="addCueRow"
+                >
+                  <Plus :size="13" />
+                  新增字幕行
+                </button>
+                <button
+                  v-if="activeDub && cuesDirty"
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="savingCues"
+                  @click="saveSubtitleChanges"
+                >
+                  <Save :size="13" />
+                  {{ savingCues ? '保存中…' : '保存字幕修改' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="!activeDub" class="cue-empty">
+              请在右侧选择目标语种并点击「✨ AI 自动翻译配音」，SeedAudio 1.5 将自动生成译制配音与对齐字幕。
+            </div>
+            <div v-else-if="activeDub.status === 'running' || activeDub.status === 'pending'" class="cue-empty">
+              <Loader2 :size="16" class="spin" />
+              正在由 SeedAudio 1.5 自动识别语音并翻译配音中，完成后字幕将自动载入…
+            </div>
+            <div v-else-if="!editingCues.length" class="cue-empty">
+              当前译制轨暂无字幕条目（原片可能无对白或未返回字幕），可点击右上角「新增字幕行」手动补充。
+            </div>
+            <div v-else class="cue-list">
+              <div
+                v-for="(cue, idx) in editingCues"
+                :key="idx"
+                class="cue-row"
+                :class="{ active: idx === activeCueIndex }"
+                @click="seekToTime(cue.startSec)"
+              >
+                <div class="cue-idx">#{{ idx + 1 }}</div>
+                <div class="cue-time" @click.stop>
+                  <input
+                    v-model.number="cue.startSec"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    class="time-input"
+                    @change="markCuesDirty"
+                  />
+                  <span>→</span>
+                  <input
+                    v-model.number="cue.endSec"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    class="time-input"
+                    @change="markCuesDirty"
+                  />
+                </div>
+                <div class="cue-texts" @click.stop>
+                  <input
+                    v-model="cue.targetText"
+                    class="cue-target-input"
+                    placeholder="目标语种译文字幕"
+                    @input="markCuesDirty"
+                    @focus="seekToTime(cue.startSec)"
+                  />
+                  <input
+                    v-model="cue.sourceText"
+                    class="cue-source-input"
+                    placeholder="识别原文（双语模式显示在下方）"
+                    @input="markCuesDirty"
+                  />
+                </div>
+                <button
+                  type="button"
+                  class="cue-del"
+                  title="删除此条字幕"
+                  @click.stop="removeCueRow(idx)"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+      </section>
+
+      <!-- 右侧控制栏 -->
+      <aside class="tr-inspector">
+        <!-- 环境就绪检测提示 -->
+        <div v-if="!seedAudioReady || !mediaRelayReady" class="warn-card">
+          <div class="warn-title">
+            <AlertTriangle :size="14" />
+            前置配置提醒
+          </div>
+          <ul class="warn-list">
+            <li v-if="!seedAudioReady">
+              未检测到已启用的 <strong>SeedAudio 1.5</strong> 音频模型配置，请前往「设置 → 音频模型」启用拓途办公或火山方舟的 <code>doubao-seed-audio-1-5-261128</code>。
+            </li>
+            <li v-if="!mediaRelayReady">
+              未检测到公网地址或云存储中转，请前往「设置 → 存储位置」配置云存储中转，以便方舟读取本机原片视频。
+            </li>
+          </ul>
+        </div>
+
+        <!-- 卡片 ①：多语种自动翻译配音 -->
+        <div class="insp-card">
+          <h4 class="insp-title">① 多语种自动翻译配音</h4>
+          <p class="insp-desc">
+            调用 SeedAudio 1.5 原生视频翻配，无需上传字幕：自动翻译对白、克隆原说话人音色并保留原片 BGM 与音效。
+          </p>
+
+          <!-- 本集已有语种轨 -->
+          <div v-if="dubs.length" class="dub-pills">
+            <div
+              v-for="d in dubs"
+              :key="d.id"
+              class="dub-pill"
+              :class="{ active: d.id === activeDubId, failed: d.status === 'failed' }"
+              @click="selectDub(d.id)"
+            >
+              <span class="pill-code">{{ d.short_label }}</span>
+              <span class="pill-status">
+                {{ dubStatusLabel(d.status) }}
+              </span>
+              <button
+                type="button"
+                class="pill-del"
+                title="删除此语种译制轨"
+                @click.stop="handleDeleteDub(d)"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
+          <div v-if="dubbingConfigs.length" class="field-group">
+            <label>SeedAudio 1.5 模型线路</label>
+            <select
+              v-model.number="selectedAudioConfigId"
+              class="field-select"
+              @change="onChangeAudioConfig"
+            >
+              <option v-for="cfg in dubbingConfigs" :key="cfg.id" :value="cfg.id">
+                [{{ cfg.channel_label || (cfg.provider === 'volcengine' ? '官方直连' : '中转站') }}] {{ cfg.name }} · {{ cfg.model }}
+              </option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label>目标翻译语种</label>
+            <select v-model="selectedTargetLang" class="field-select">
+              <option v-for="opt in DUB_LANGUAGE_OPTIONS" :key="opt.code" :value="opt.code">
+                {{ opt.label }}
+              </option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label>人声清晰度增强</label>
+            <select v-model="selectedEnhancement" class="field-select">
+              <option value="medium">适中（推荐）</option>
+              <option value="high">强增强（嘈杂原片）</option>
+              <option value="low">轻微</option>
+              <option value="off">关闭</option>
+            </select>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-primary full-btn"
+            :disabled="!activeEpisode?.source_path || submittingDub || isJobRunning"
+            @click="handleStartDub"
+          >
+            <Sparkles :size="15" />
+            {{ submittingDub ? '提交中…' : (hasExistingForSelectedLang ? `重新译制 ${selectedLangShort}` : `AI 自动翻译配音（${selectedLangShort}）`) }}
+          </button>
+
+          <div v-if="activeDub?.status === 'failed' && activeDub.error_msg" class="err-box">
+            {{ activeDub.error_msg }}
+          </div>
+        </div>
+
+        <!-- 卡片 ②：原片硬字幕 AI 抽帧检测与快速遮罩擦除 -->
+        <div v-if="activeEpisode?.source_path" class="insp-card">
+          <div class="insp-head-row">
+            <h4 class="insp-title">② 原片硬字幕检测与擦除</h4>
+            <button
+              type="button"
+              class="mini-btn"
+              :disabled="detectingSubtitles"
+              @click="handleDetectHardSubtitles"
+            >
+              <Loader2 v-if="detectingSubtitles" :size="12" class="spin" />
+              <ScanSearch v-else :size="12" />
+              {{ detectingSubtitles ? '抽帧检测中…' : 'AI 抽帧检测' }}
+            </button>
+          </div>
+
+          <div class="detect-status-box" :class="`st-${eraseDetectStatus}`">
+            <span class="detect-badge">
+              {{
+                eraseDetectStatus === 'detected'
+                  ? '🎯 AI 检测到原片硬字幕'
+                  : eraseDetectStatus === 'clean'
+                    ? '✓ AI 检测无原字幕（免擦除）'
+                    : eraseDetectStatus === 'manual'
+                      ? '手动擦除设置'
+                      : '待 AI 抽帧检测（自动翻配时也会自动检测）'
+              }}
+            </span>
+            <p v-if="eraseReason" class="detect-reason">{{ eraseReason }}</p>
+            <div v-if="eraseSampleTexts.length" class="detect-samples">
+              原字幕示例：{{ eraseSampleTexts.join(' / ') }}
+            </div>
+            <div v-if="eraseSampledAtSecs.length" class="sampled-times">
+              <span class="sampled-label">人声波段抽帧点：</span>
+              <button
+                v-for="(sec, i) in eraseSampledAtSecs"
+                :key="i"
+                type="button"
+                class="time-pill"
+                title="点击跳到该说话帧验看原片字幕"
+                @click="seekToTime(sec)"
+              >
+                {{ formatSec(sec) }}
+              </button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label>原片硬字幕擦除方式（0 成本极速）</label>
+            <div class="radio-row">
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: localEraseMode === 'off' }"
+                @click="onChangeEraseMode('off')"
+              >不擦除</button>
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: localEraseMode === 'delogo' }"
+                @click="onChangeEraseMode('delogo')"
+              >delogo 擦除</button>
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: localEraseMode === 'frosted_bar' }"
+                @click="onChangeEraseMode('frosted_bar')"
+              >毛玻璃底条</button>
+            </div>
+          </div>
+
+          <template v-if="localEraseMode !== 'off'">
+            <label class="switch-inline">
+              <input
+                v-model="localEraseOnlyDuringCues"
+                type="checkbox"
+                @change="saveEraseConfig"
+              />
+              <span>仅在有对白时间段擦除（无台词空镜保持原画）</span>
+            </label>
+
+            <div class="erase-tools-row">
+              <button
+                type="button"
+                class="mini-btn"
+                :class="{ 'btn-on': showEraseGuide }"
+                @click="showEraseGuide = !showEraseGuide"
+              >
+                {{ showEraseGuide ? '隐藏擦除框辅助线' : '显示并拖动擦除框' }}
+              </button>
+              <button
+                v-if="activeDub"
+                type="button"
+                class="mini-btn"
+                @click="alignNewSubtitleToEraseBox"
+              >
+                新字幕对齐到擦除区
+              </button>
+            </div>
+
+            <div class="field-group">
+              <label>擦除框垂直位置（距顶）：<strong>{{ localEraseBox.yPct.toFixed(1) }}%</strong></label>
+              <input
+                v-model.number="localEraseBox.yPct"
+                type="range"
+                min="40"
+                max="92"
+                step="0.5"
+                class="range-input"
+                @input="showEraseGuide = true"
+                @change="saveEraseConfig"
+              />
+            </div>
+            <div class="field-group">
+              <label>擦除框高度：<strong>{{ localEraseBox.hPct.toFixed(1) }}%</strong></label>
+              <input
+                v-model.number="localEraseBox.hPct"
+                type="range"
+                min="4"
+                max="24"
+                step="0.5"
+                class="range-input"
+                @input="showEraseGuide = true"
+                @change="saveEraseConfig"
+              />
+            </div>
+            <div class="field-group">
+              <label>擦除框宽度（居中）：<strong>{{ localEraseBox.wPct.toFixed(0) }}%</strong></label>
+              <input
+                v-model.number="localEraseBox.wPct"
+                type="range"
+                min="24"
+                max="96"
+                step="1"
+                class="range-input"
+                @input="onEraseWidthInput"
+                @change="saveEraseConfig"
+              />
+            </div>
+          </template>
+        </div>
+
+        <!-- 卡片 ③：短剧字幕样式与排版 -->
+        <div v-if="activeDub" class="insp-card">
+          <h4 class="insp-title">③ 短剧字幕样式（实时预览）</h4>
+
+          <div class="field-group">
+            <label>字幕内容模式</label>
+            <div class="radio-row">
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: localSubtitleMode === 'target_only' }"
+                @click="onChangeStyle({ subtitleMode: 'target_only' })"
+              >仅译文</button>
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: localSubtitleMode === 'bilingual' }"
+                @click="onChangeStyle({ subtitleMode: 'bilingual' })"
+              >双语对照</button>
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: localSubtitleMode === 'off' }"
+                @click="onChangeStyle({ subtitleMode: 'off' })"
+              >不烧录字幕</button>
+            </div>
+          </div>
+
+          <template v-if="localSubtitleMode !== 'off'">
+            <div class="field-group">
+              <label>字幕视觉预设</label>
+              <select
+                v-model="localSubtitlePreset"
+                class="field-select"
+                @change="onChangeStyle({})"
+              >
+                <option value="comic_cinema">短剧漫影厚描边（推荐）</option>
+                <option value="drama_karaoke">海外短剧逐词高光卡拉OK</option>
+                <option value="clean_minimal">极简影视白字</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label>字号倍率：<strong>{{ localSubtitleScale.toFixed(2) }}x</strong></label>
+              <input
+                v-model.number="localSubtitleScale"
+                type="range"
+                min="0.7"
+                max="1.5"
+                step="0.05"
+                class="range-input"
+                @change="onChangeStyle({})"
+              />
+            </div>
+
+            <div class="field-group">
+              <label>底部安全边距：<strong>{{ effectiveMarginPct.toFixed(1) }}%</strong></label>
+              <input
+                v-model.number="localMarginPct"
+                type="range"
+                min="4"
+                max="30"
+                step="0.5"
+                class="range-input"
+                @change="onChangeStyle({})"
+              />
+            </div>
+          </template>
+        </div>
+
+        <!-- 卡片 ④：成片合成与导出 -->
+        <div v-if="activeDub && activeDub.status === 'completed'" class="insp-card">
+          <h4 class="insp-title">④ 合成导出（{{ activeDub.short_label }}）</h4>
+          <button
+            type="button"
+            class="btn btn-primary full-btn"
+            :disabled="exportingDub || isJobRunning"
+            @click="handleExportDub"
+          >
+            <Download :size="15" />
+            {{ exportingDub ? '正在合成导出…' : (localSubtitleMode === 'off' ? '导出译制配音版 MP4' : '烧录字幕并导出 MP4') }}
+          </button>
+
+          <div v-if="activeDub.dubbed_video_path" class="export-preview">
+            <div class="sub-head">最新译制成片</div>
+            <video :src="mediaUrl(activeDub.dubbed_video_path)" controls class="export-video" />
+            <a :href="mediaUrl(activeDub.dubbed_video_path)" download class="btn btn-primary btn-sm full-btn">
+              <Download :size="13" />
+              下载译制成片 MP4
+            </a>
+          </div>
+
+          <div class="download-grid">
+            <a
+              :href="replaceAPI.subtitleDownloadUrl(project.id, activeDub.id, 'srt', localSubtitleMode === 'bilingual' ? 'bilingual' : 'target')"
+              download
+              class="dl-link"
+            >下载 .SRT</a>
+            <a
+              :href="replaceAPI.subtitleDownloadUrl(project.id, activeDub.id, 'ass', localSubtitleMode === 'bilingual' ? 'bilingual' : 'target')"
+              download
+              class="dl-link"
+            >下载 .ASS</a>
+            <a
+              v-if="activeDub.dubbed_audio_path"
+              :href="mediaUrl(activeDub.dubbed_audio_path)"
+              download
+              class="dl-link"
+            >下载纯音轨</a>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- 全剧共享术语表弹窗 -->
+    <div v-if="showGlossaryModal" class="modal-mask" @click.self="showGlossaryModal = false">
+      <div class="modal-box glossary-modal">
+        <h3>全剧共享专有名词 / 人名译名表</h3>
+        <p class="modal-sub">填写剧中人名、公司名或商品品牌的标准外文译名，SeedAudio 1.5 在自动翻译各集时会优先遵循此对照表。</p>
+        <div class="glossary-rows">
+          <div v-for="(item, idx) in draftGlossary" :key="idx" class="glossary-row">
+            <input v-model.trim="item.source" class="field-input" placeholder="原文（如：林渊）" />
+            <span class="arrow">→</span>
+            <input v-model.trim="item.target" class="field-input" placeholder="目标译名（如：Lin Yuan）" />
+            <button type="button" class="cue-del" @click="draftGlossary.splice(idx, 1)">×</button>
+          </div>
+        </div>
+        <button type="button" class="mini-btn" @click="draftGlossary.push({ source: '', target: '' })">
+          <Plus :size="13" />
+          新增词条
+        </button>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" @click="showGlossaryModal = false">取消</button>
+          <button type="button" class="btn btn-primary" :disabled="savingGlossary" @click="saveProjectGlossary">
+            {{ savingGlossary ? '保存中…' : '保存术语表' }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import {
+  AlertTriangle,
+  ArrowLeft,
+  BookOpen,
+  Download,
+  Languages,
+  Loader2,
+  Plus,
+  Save,
+  ScanSearch,
+  Sparkles,
+  UploadCloud,
+  Volume1,
+  Volume2,
+} from 'lucide-vue-next'
+import { toast } from 'vue-sonner'
+import { DUB_LANGUAGE_OPTIONS, formatSec, mediaUrl, replaceAPI } from '~/composables/useReplaceApi'
+
+const props = defineProps<{
+  project: any
+  episodes: any[]
+  activeEpisode: any
+  dubs: any[]
+  libraryAssets: any
+  creatingEpisode?: boolean
+}>()
+
+const emit = defineEmits<{
+  reload: [episodeId?: number | null]
+  'select-episode': [episodeId: number]
+  'create-episode': []
+  'rename-episode': [ep: any]
+  'delete-episode': [ep: any]
+  'cancel-job': []
+}>()
+
+const uploading = ref(false)
+const uploadPct = ref(0)
+const submittingDub = ref(false)
+const exportingDub = ref(false)
+const savingCues = ref(false)
+const savingGlossary = ref(false)
+
+const activeDubId = ref<number | null>(null)
+const selectedAudioConfigId = ref<number | null>(null)
+const selectedTargetLang = ref('en')
+const selectedEnhancement = ref<'off' | 'low' | 'medium' | 'high'>('medium')
+
+const previewAudioSource = ref<'dub' | 'original'>('dub')
+const videoFrameRef = ref<HTMLElement | null>(null)
+const videoRef = ref<HTMLVideoElement | null>(null)
+const dubAudioRef = ref<HTMLAudioElement | null>(null)
+const currentTimeSec = ref(0)
+
+// 原片硬字幕检测与擦除状态
+const detectingSubtitles = ref(false)
+const showEraseGuide = ref(false)
+const draggingEraseBox = ref(false)
+const eraseDetectStatus = ref<'unchecked' | 'detected' | 'clean' | 'manual'>('unchecked')
+const eraseReason = ref('')
+const eraseSampleTexts = ref<string[]>([])
+const eraseSampledAtSecs = ref<number[]>([])
+const localEraseMode = ref<'off' | 'delogo' | 'frosted_bar'>('off')
+const localEraseOnlyDuringCues = ref(true)
+const localEraseBox = reactive({ xPct: 6, yPct: 76, wPct: 88, hPct: 10 })
+
+const editingCues = ref<Array<{ index: number; startSec: number; endSec: number; sourceText: string; targetText: string }>>([])
+const cuesDirty = ref(false)
+const localSubtitleMode = ref<'target_only' | 'bilingual' | 'off'>('target_only')
+const localSubtitlePreset = ref<'comic_cinema' | 'drama_karaoke' | 'clean_minimal'>('comic_cinema')
+const localSubtitleScale = ref(1.0)
+const localMarginPct = ref(15.5)
+
+const showGlossaryModal = ref(false)
+const draftGlossary = ref<Array<{ source: string; target: string }>>([])
+
+const isJobRunning = computed(() => props.project?.job?.status === 'running')
+const isPortraitVideo = computed(() => {
+  const w = Number(props.activeEpisode?.width || props.project?.width || 1280)
+  const h = Number(props.activeEpisode?.height || props.project?.height || 720)
+  return h > w
+})
+const defaultMarginPct = computed(() => (isPortraitVideo.value ? 15.5 : 7.5))
+const effectiveMarginPct = computed(() => Number(localMarginPct.value || defaultMarginPct.value))
+
+const activeDub = computed(() => props.dubs.find(d => d.id === activeDubId.value) || null)
+const projectGlossary = computed<Array<{ source: string; target: string }>>(
+  () => props.project?.settings?.translationGlossary || [],
+)
+
+const dubbingConfigs = computed<any[]>(() => {
+  const list = props.libraryAssets?.seed_audio_configs || []
+  return list.filter((c: any) => c.supports_video_dubbing)
+})
+const selectedAudioConfig = computed(() =>
+  dubbingConfigs.value.find(c => c.id === selectedAudioConfigId.value) || null,
+)
+const seedAudioReady = computed(() => dubbingConfigs.value.length > 0)
+const mediaRelayReady = computed(() => props.libraryAssets?.media_relay_ready !== false)
+
+watch(
+  [() => props.project?.settings?.audioConfigId, dubbingConfigs],
+  ([savedId, list]) => {
+    if (!list.length) {
+      selectedAudioConfigId.value = null
+      return
+    }
+    if (savedId && list.some(c => c.id === Number(savedId))) {
+      selectedAudioConfigId.value = Number(savedId)
+      return
+    }
+    if (!selectedAudioConfigId.value || !list.some(c => c.id === selectedAudioConfigId.value)) {
+      const preferred = list.find(c => c.is_active) || list[0]
+      selectedAudioConfigId.value = preferred.id
+    }
+  },
+  { immediate: true },
+)
+
+async function onChangeAudioConfig() {
+  if (!props.project?.id || !selectedAudioConfigId.value) return
+  try {
+    await replaceAPI.patch(props.project.id, {
+      settings: { audioConfigId: selectedAudioConfigId.value },
+    })
+  } catch {}
+}
+
+const selectedLangShort = computed(() => {
+  return DUB_LANGUAGE_OPTIONS.find(o => o.code === selectedTargetLang.value)?.shortLabel || selectedTargetLang.value.toUpperCase()
+})
+const hasExistingForSelectedLang = computed(() =>
+  props.dubs.some(d => d.target_language === selectedTargetLang.value),
+)
+
+const activeCueIndex = computed(() => {
+  const t = currentTimeSec.value
+  return editingCues.value.findIndex(c => t >= c.startSec && t <= c.endSec)
+})
+const activeSubtitleCue = computed(() =>
+  activeCueIndex.value >= 0 ? editingCues.value[activeCueIndex.value] : null,
+)
+
+const subtitleOverlayStyle = computed(() => {
+  const basePx = isPortraitVideo.value ? 17 : 20
+  return {
+    bottom: `${effectiveMarginPct.value}%`,
+    fontSize: `${Math.round(basePx * localSubtitleScale.value)}px`,
+  }
+})
+
+const shouldRenderEraseOverlay = computed(() => {
+  if (localEraseMode.value === 'off') return false
+  if (showEraseGuide.value || draggingEraseBox.value) return true
+  if (!localEraseOnlyDuringCues.value) return true
+  if (!editingCues.value.length) return true
+  return Boolean(activeSubtitleCue.value)
+})
+
+const eraseOverlayStyle = computed(() => ({
+  left: `${localEraseBox.xPct}%`,
+  top: `${localEraseBox.yPct}%`,
+  width: `${localEraseBox.wPct}%`,
+  height: `${localEraseBox.hPct}%`,
+}))
+
+function syncEraseStateFromEpisode(ep: any | null) {
+  const cfg = ep?.subtitle_erase
+  if (!cfg) {
+    eraseDetectStatus.value = 'unchecked'
+    eraseReason.value = ''
+    eraseSampleTexts.value = []
+    eraseSampledAtSecs.value = []
+    localEraseMode.value = 'off'
+    localEraseOnlyDuringCues.value = true
+    return
+  }
+  eraseDetectStatus.value = cfg.detectStatus || 'unchecked'
+  eraseReason.value = cfg.reason || ''
+  eraseSampleTexts.value = Array.isArray(cfg.sampleTexts) ? cfg.sampleTexts : []
+  eraseSampledAtSecs.value = Array.isArray(cfg.sampledAtSecs) ? cfg.sampledAtSecs : []
+  localEraseMode.value = cfg.mode || 'off'
+  localEraseOnlyDuringCues.value = cfg.onlyDuringCues !== false
+  if (cfg.box) {
+    localEraseBox.xPct = Number(cfg.box.xPct ?? 6)
+    localEraseBox.yPct = Number(cfg.box.yPct ?? 76)
+    localEraseBox.wPct = Number(cfg.box.wPct ?? 88)
+    localEraseBox.hPct = Number(cfg.box.hPct ?? 10)
+  }
+}
+
+watch(
+  () => props.activeEpisode,
+  (ep) => {
+    syncEraseStateFromEpisode(ep)
+  },
+  { immediate: true, deep: true },
+)
+
+async function handleDetectHardSubtitles() {
+  if (!props.project?.id || !props.activeEpisode?.id) return
+  detectingSubtitles.value = true
+  try {
+    const res = await replaceAPI.detectEpisodeSubtitles(props.project.id, props.activeEpisode.id)
+    const cfg = res.subtitle_erase
+    syncEraseStateFromEpisode({ subtitle_erase: cfg })
+    if (cfg?.hasHardSubtitles) {
+      showEraseGuide.value = true
+      toast.success('AI 检测到原片硬字幕，已自动开启擦除并定位擦除框')
+      if (activeDub.value && activeDub.value.margin_v_pct == null && res.recommended_margin_v_pct) {
+        localMarginPct.value = res.recommended_margin_v_pct
+        await onChangeStyle({})
+      }
+    } else {
+      showEraseGuide.value = false
+      toast.success('AI 抽帧检测完成：原片无硬字幕，无需遮罩擦除')
+    }
+    emit('reload', props.activeEpisode.id)
+  } catch (err: any) {
+    toast.error(err?.message || '视觉检测原片字幕失败')
+  } finally {
+    detectingSubtitles.value = false
+  }
+}
+
+function onEraseWidthInput() {
+  showEraseGuide.value = true
+  localEraseBox.xPct = Math.max(1, Math.round(((100 - localEraseBox.wPct) / 2) * 10) / 10)
+}
+
+async function onChangeEraseMode(mode: 'off' | 'delogo' | 'frosted_bar') {
+  localEraseMode.value = mode
+  if (mode !== 'off') showEraseGuide.value = true
+  else showEraseGuide.value = false
+  await saveEraseConfig()
+}
+
+async function saveEraseConfig() {
+  if (!props.project?.id || !props.activeEpisode?.id) return
+  try {
+    const res = await replaceAPI.patchEpisodeSubtitleErase(props.project.id, props.activeEpisode.id, {
+      mode: localEraseMode.value,
+      only_during_cues: localEraseOnlyDuringCues.value,
+      box: { ...localEraseBox },
+    })
+    if (res?.subtitle_erase) {
+      eraseDetectStatus.value = res.subtitle_erase.detectStatus
+    }
+  } catch (err: any) {
+    toast.error(err?.message || '保存擦除配置失败')
+  }
+}
+
+async function alignNewSubtitleToEraseBox() {
+  const bottomFromEdge = 100 - (localEraseBox.yPct + localEraseBox.hPct)
+  const lift = Math.max(0, (localEraseBox.hPct - 6) * 0.3)
+  localMarginPct.value = Math.round(Math.min(32, Math.max(4, bottomFromEdge + lift)) * 10) / 10
+  await onChangeStyle({})
+  toast.success(`已将新字幕底部高度对齐至 ${localMarginPct.value}%`)
+}
+
+function onEraseBoxMouseDown(ev: MouseEvent) {
+  if (!showEraseGuide.value || !videoFrameRef.value) return
+  ev.preventDefault()
+  draggingEraseBox.value = true
+  const startClientY = ev.clientY
+  const startYPct = localEraseBox.yPct
+  const frameRect = videoFrameRef.value.getBoundingClientRect()
+
+  const onMove = (moveEv: MouseEvent) => {
+    const dy = moveEv.clientY - startClientY
+    const dPct = (dy / Math.max(1, frameRect.height)) * 100
+    localEraseBox.yPct = Math.round(Math.min(96 - localEraseBox.hPct, Math.max(35, startYPct + dPct)) * 10) / 10
+  }
+  const onUp = () => {
+    draggingEraseBox.value = false
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    void saveEraseConfig()
+  }
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+}
+
+function syncLocalStateFromDub(dub: any | null) {
+  if (!dub) {
+    editingCues.value = []
+    cuesDirty.value = false
+    return
+  }
+  if (!cuesDirty.value) {
+    editingCues.value = (dub.cues || []).map((c: any, idx: number) => ({
+      index: idx + 1,
+      startSec: Number(c.startSec ?? 0),
+      endSec: Number(c.endSec ?? 1),
+      sourceText: String(c.sourceText || ''),
+      targetText: String(c.targetText || ''),
+    }))
+  }
+  localSubtitleMode.value = dub.subtitle_mode || 'target_only'
+  localSubtitlePreset.value = dub.subtitle_preset || 'comic_cinema'
+  localSubtitleScale.value = Number(dub.subtitle_scale || 1.0)
+  localMarginPct.value = dub.margin_v_pct != null ? Number(dub.margin_v_pct) : defaultMarginPct.value
+}
+
+watch(
+  () => props.dubs,
+  (list) => {
+    if (!list.length) {
+      activeDubId.value = null
+      syncLocalStateFromDub(null)
+      return
+    }
+    if (!activeDubId.value || !list.some(d => d.id === activeDubId.value)) {
+      const preferred = list.find(d => d.status === 'completed') || list[0]
+      activeDubId.value = preferred.id
+      cuesDirty.value = false
+    }
+    syncLocalStateFromDub(list.find(d => d.id === activeDubId.value) || null)
+  },
+  { immediate: true, deep: true },
+)
+
+watch(
+  () => props.activeEpisode?.id,
+  () => {
+    cuesDirty.value = false
+    currentTimeSec.value = 0
+  },
+)
+
+watch(showGlossaryModal, (open) => {
+  if (open) {
+    draftGlossary.value = projectGlossary.value.length
+      ? projectGlossary.value.map(g => ({ source: g.source, target: g.target }))
+      : [{ source: '', target: '' }]
+  }
+})
+
+function selectDub(dubId: number) {
+  if (activeDubId.value === dubId) return
+  activeDubId.value = dubId
+  cuesDirty.value = false
+  const found = props.dubs.find(d => d.id === dubId) || null
+  syncLocalStateFromDub(found)
+  if (found?.target_language) {
+    selectedTargetLang.value = found.target_language
+  }
+  nextTick(() => applyMuteState())
+}
+
+function dubStatusLabel(status: string): string {
+  if (status === 'completed') return '已完成'
+  if (status === 'running' || status === 'pending') return '译制中…'
+  if (status === 'failed') return '失败'
+  return status
+}
+
+function applyMuteState() {
+  const v = videoRef.value
+  const a = dubAudioRef.value
+  if (!v) return
+  const useDub = previewAudioSource.value === 'dub' && Boolean(activeDub.value?.dubbed_audio_path)
+  v.muted = useDub
+  if (!useDub && a && !a.paused) {
+    a.pause()
+  } else if (useDub && a && !v.paused) {
+    a.currentTime = v.currentTime
+    a.playbackRate = v.playbackRate
+    a.play().catch(() => {})
+  }
+}
+
+function setAudioSource(mode: 'dub' | 'original') {
+  previewAudioSource.value = mode
+  nextTick(() => applyMuteState())
+}
+
+function onVideoPlay() {
+  const v = videoRef.value
+  const a = dubAudioRef.value
+  const useDub = previewAudioSource.value === 'dub' && Boolean(activeDub.value?.dubbed_audio_path)
+  if (v) v.muted = useDub
+  if (useDub && v && a) {
+    a.currentTime = v.currentTime
+    a.playbackRate = v.playbackRate
+    a.play().catch(() => {})
+  }
+}
+
+function onVideoPause() {
+  const a = dubAudioRef.value
+  if (a && !a.paused) a.pause()
+}
+
+function onVideoSeek() {
+  const v = videoRef.value
+  const a = dubAudioRef.value
+  if (!v) return
+  currentTimeSec.value = v.currentTime
+  if (a && previewAudioSource.value === 'dub' && activeDub.value?.dubbed_audio_path) {
+    a.currentTime = v.currentTime
+  }
+}
+
+function onVideoRateChange() {
+  const v = videoRef.value
+  const a = dubAudioRef.value
+  if (v && a) a.playbackRate = v.playbackRate
+}
+
+function onVideoTimeUpdate() {
+  const v = videoRef.value
+  const a = dubAudioRef.value
+  if (!v) return
+  currentTimeSec.value = v.currentTime
+  if (a && previewAudioSource.value === 'dub' && activeDub.value?.dubbed_audio_path && !v.paused) {
+    if (Math.abs(a.currentTime - v.currentTime) > 0.25) {
+      a.currentTime = v.currentTime
+    }
+  }
+}
+
+function seekToTime(sec: number) {
+  const v = videoRef.value
+  if (!v) return
+  v.currentTime = Math.max(0, Number(sec || 0))
+  currentTimeSec.value = v.currentTime
+  if (dubAudioRef.value && previewAudioSource.value === 'dub') {
+    dubAudioRef.value.currentTime = v.currentTime
+  }
+}
+
+async function onUploadSource(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || !props.project?.id) return
+  uploading.value = true
+  uploadPct.value = 0
+  try {
+    await replaceAPI.uploadSourceWithProgress(
+      props.project.id,
+      file,
+      (pct) => { uploadPct.value = pct },
+      props.activeEpisode?.id,
+    )
+    toast.success('原片上传成功，现在可选择语种一键 AI 自动翻译配音')
+    emit('reload', props.activeEpisode?.id)
+  } catch (err: any) {
+    toast.error(err?.message || '上传失败')
+  } finally {
+    uploading.value = false
+  }
+}
+
+async function handleStartDub() {
+  if (!props.project?.id || !props.activeEpisode?.id) return
+  submittingDub.value = true
+  try {
+    const res = await replaceAPI.createDub(props.project.id, {
+      episode_id: props.activeEpisode.id,
+      target_language: selectedTargetLang.value,
+      dialogue_enhancement: selectedEnhancement.value,
+      glossaries: projectGlossary.value,
+      audio_config_id: selectedAudioConfigId.value,
+    })
+    if (res?.dub?.id) {
+      activeDubId.value = res.dub.id
+    }
+    cuesDirty.value = false
+    toast.success(`已发起 ${selectedLangShort.value} 自动翻译配音，SeedAudio 1.5 正在处理…`)
+    emit('reload', props.activeEpisode.id)
+  } catch (err: any) {
+    toast.error(err?.message || '发起翻译配音失败')
+  } finally {
+    submittingDub.value = false
+  }
+}
+
+async function handleDeleteDub(dub: any) {
+  if (!window.confirm(`确定删除「${dub.language_label}」译制轨及其音频字幕吗？`)) return
+  try {
+    await replaceAPI.deleteDub(props.project.id, dub.id)
+    toast.success('已删除译制轨')
+    if (activeDubId.value === dub.id) {
+      activeDubId.value = null
+      cuesDirty.value = false
+    }
+    emit('reload', props.activeEpisode?.id)
+  } catch (err: any) {
+    toast.error(err?.message || '删除失败')
+  }
+}
+
+function markCuesDirty() {
+  cuesDirty.value = true
+}
+
+function addCueRow() {
+  const last = editingCues.value[editingCues.value.length - 1]
+  const start = last ? Number((last.endSec + 0.1).toFixed(2)) : Number(currentTimeSec.value.toFixed(2))
+  editingCues.value.push({
+    index: editingCues.value.length + 1,
+    startSec: start,
+    endSec: Number((start + 2.0).toFixed(2)),
+    sourceText: '',
+    targetText: '',
+  })
+  cuesDirty.value = true
+}
+
+function removeCueRow(idx: number) {
+  editingCues.value.splice(idx, 1)
+  cuesDirty.value = true
+}
+
+async function saveSubtitleChanges() {
+  if (!activeDub.value) return
+  savingCues.value = true
+  try {
+    await replaceAPI.patchDub(props.project.id, activeDub.value.id, {
+      cues: editingCues.value,
+      subtitle_mode: localSubtitleMode.value,
+      subtitle_preset: localSubtitlePreset.value,
+      subtitle_scale: localSubtitleScale.value,
+      margin_v_pct: localMarginPct.value,
+    })
+    cuesDirty.value = false
+    toast.success('字幕已保存（导出时将直接烧录最新字幕）')
+    emit('reload', props.activeEpisode?.id)
+  } catch (err: any) {
+    toast.error(err?.message || '保存字幕失败')
+  } finally {
+    savingCues.value = false
+  }
+}
+
+async function onChangeStyle(patch: { subtitleMode?: 'target_only' | 'bilingual' | 'off' }) {
+  if (patch.subtitleMode) localSubtitleMode.value = patch.subtitleMode
+  if (!activeDub.value) return
+  try {
+    await replaceAPI.patchDub(props.project.id, activeDub.value.id, {
+      subtitle_mode: localSubtitleMode.value,
+      subtitle_preset: localSubtitlePreset.value,
+      subtitle_scale: localSubtitleScale.value,
+      margin_v_pct: localMarginPct.value,
+    })
+  } catch (err: any) {
+    toast.error(err?.message || '保存样式失败')
+  }
+}
+
+async function handleExportDub() {
+  if (!activeDub.value) return
+  if (cuesDirty.value) {
+    await saveSubtitleChanges()
+  }
+  exportingDub.value = true
+  try {
+    await replaceAPI.exportDub(props.project.id, activeDub.value.id, false)
+    toast.success('已开始合成导出译制成片 MP4…')
+    emit('reload', props.activeEpisode?.id)
+  } catch (err: any) {
+    toast.error(err?.message || '导出失败')
+  } finally {
+    exportingDub.value = false
+  }
+}
+
+async function saveProjectGlossary() {
+  savingGlossary.value = true
+  try {
+    const cleaned = draftGlossary.value
+      .filter(g => g.source.trim())
+      .map(g => ({ source: g.source.trim(), target: g.target.trim() }))
+    await replaceAPI.patch(props.project.id, {
+      settings: { translationGlossary: cleaned },
+    })
+    showGlossaryModal.value = false
+    toast.success(`已保存全剧术语表（${cleaned.length} 条）`)
+    emit('reload', props.activeEpisode?.id)
+  } catch (err: any) {
+    toast.error(err?.message || '保存术语表失败')
+  } finally {
+    savingGlossary.value = false
+  }
+}
+</script>
+
+<style scoped>
+.translate-shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-1);
+  overflow: hidden;
+}
+.tr-topbar {
+  height: 52px;
+  padding: 0 16px;
+  background: var(--bg-0);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+.tr-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.back-btn, .ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.back-btn:hover, .ghost-btn:hover {
+  border-color: var(--accent);
+}
+.proj-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.proj-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.proj-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(14, 116, 144, 0.14);
+  color: #0e7490;
+}
+.proj-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.episode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 16px;
+  background: var(--bg-0);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.ep-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+}
+.ep-bar-label {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.ep-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ep-tab.active {
+  border-color: var(--accent);
+  background: rgba(79, 70, 229, 0.1);
+  color: var(--text-1);
+  font-weight: 600;
+}
+.ep-meta {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.ep-langs {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(14, 116, 144, 0.16);
+  color: #0e7490;
+}
+.ep-del {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 0 2px;
+}
+.ep-del:hover {
+  color: #ef4444;
+}
+.ep-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.ep-add-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ep-hint {
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.job-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  background: rgba(79, 70, 229, 0.1);
+  color: var(--accent);
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+.job-banner.err {
+  background: rgba(239, 68, 68, 0.1);
+  color: #dc2626;
+}
+.job-pct {
+  font-weight: 700;
+  margin-left: auto;
+}
+.banner-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.spin {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+.tr-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 350px;
+  gap: 14px;
+  padding: 14px 16px;
+  overflow: hidden;
+}
+.tr-main {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+.empty-upload-stage {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.upload-hero {
+  width: 100%;
+  max-width: 560px;
+  padding: 48px 32px;
+  border-radius: 16px;
+  border: 2px dashed var(--border);
+  background: var(--bg-0);
+  text-align: center;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-2);
+  transition: border-color 0.16s ease;
+}
+.upload-hero:hover {
+  border-color: var(--accent);
+}
+.upload-hero h3 {
+  margin: 4px 0 0;
+  font-size: 17px;
+  color: var(--text-1);
+}
+.upload-hero p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  max-width: 420px;
+}
+.upload-cta {
+  margin-top: 8px;
+  padding: 8px 18px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+}
+.player-card {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+.player-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.audio-switch {
+  display: inline-flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-1);
+}
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.seg-btn.active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.spec-chip {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.reupload-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.video-stage {
+  background: #0b0d12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+}
+.video-frame {
+  position: relative;
+  width: 100%;
+  max-height: 360px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.video-frame.portrait {
+  max-width: 260px;
+}
+.stage-video {
+  width: 100%;
+  max-height: 356px;
+  border-radius: 6px;
+  background: #000;
+}
+.subtitle-overlay {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  text-align: center;
+  pointer-events: none;
+  z-index: 4;
+  line-height: 1.3;
+}
+.erase-overlay {
+  position: absolute;
+  z-index: 3;
+  border-radius: 6px;
+  pointer-events: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  transition: background-color 0.15s ease;
+}
+.erase-overlay.erase-delogo {
+  backdrop-filter: blur(7px);
+  -webkit-backdrop-filter: blur(7px);
+  background: rgba(15, 23, 42, 0.12);
+}
+.erase-overlay.erase-frosted_bar {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  background: rgba(15, 23, 42, 0.34);
+}
+.erase-overlay.with-guide {
+  pointer-events: auto;
+  cursor: ns-resize;
+  border: 1.5px dashed #38bdf8;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+.erase-overlay.dragging {
+  border-style: solid;
+  border-color: #facc15;
+}
+.erase-guide-label {
+  margin-top: -18px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(14, 116, 144, 0.9);
+  color: #fff;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.insp-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.detect-status-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  font-size: 12px;
+}
+.detect-status-box.st-clean {
+  border-color: rgba(22, 163, 74, 0.35);
+  background: rgba(22, 163, 74, 0.08);
+  color: #15803d;
+}
+.detect-status-box.st-detected {
+  border-color: rgba(14, 116, 144, 0.4);
+  background: rgba(14, 116, 144, 0.09);
+  color: #0e7490;
+}
+.detect-badge {
+  font-weight: 600;
+  display: block;
+}
+.detect-reason {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+.detect-samples {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.sampled-times {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.sampled-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.time-pill {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.time-pill:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.switch-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.erase-tools-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.mini-btn.btn-on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(79, 70, 229, 0.08);
+}
+.sub-primary {
+  font-weight: 800;
+  color: #ffffff;
+  word-break: break-word;
+}
+.sub-primary.preset-comic_cinema {
+  text-shadow:
+    -2px -2px 0 #0d0d0d,
+    2px -2px 0 #0d0d0d,
+    -2px 2px 0 #0d0d0d,
+    2px 2px 0 #0d0d0d,
+    0 3px 6px rgba(0, 0, 0, 0.85);
+}
+.sub-primary.preset-drama_karaoke {
+  color: #ffd938;
+  text-shadow:
+    -2px -2px 0 #101010,
+    2px -2px 0 #101010,
+    -2px 2px 0 #101010,
+    2px 2px 0 #101010,
+    0 3px 8px rgba(0, 0, 0, 0.9);
+}
+.sub-primary.preset-clean_minimal {
+  font-weight: 600;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.92);
+}
+.sub-secondary {
+  margin-top: 3px;
+  font-size: 0.76em;
+  color: #e2e8f0;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+}
+.cue-panel {
+  flex: 1;
+  min-height: 0;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.cue-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.cue-head-left h4 {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text-1);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cue-lang-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(14, 116, 144, 0.14);
+  color: #0e7490;
+}
+.cue-count {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+.cue-tip {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.cue-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cue-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  font-size: 13px;
+  color: var(--text-3);
+  text-align: center;
+}
+.cue-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cue-row {
+  display: grid;
+  grid-template-columns: 32px 132px 1fr 24px;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  cursor: pointer;
+}
+.cue-row.active {
+  border-color: var(--accent);
+  background: rgba(79, 70, 229, 0.08);
+}
+.cue-idx {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-3);
+}
+.cue-time {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.time-input {
+  width: 54px;
+  padding: 3px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-1);
+  font-size: 11.5px;
+}
+.cue-texts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cue-target-input, .cue-source-input {
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-1);
+  font-size: 12.5px;
+}
+.cue-source-input {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.cue-del {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 16px;
+  cursor: pointer;
+}
+.cue-del:hover {
+  color: #ef4444;
+}
+.tr-inspector {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.warn-card {
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.09);
+  color: #b45309;
+  font-size: 12px;
+}
+.warn-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+.warn-list {
+  margin: 0;
+  padding-left: 16px;
+  line-height: 1.5;
+}
+.insp-card {
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.insp-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.insp-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+.dub-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dub-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  font-size: 12px;
+  cursor: pointer;
+}
+.dub-pill.active {
+  border-color: var(--accent);
+  background: rgba(79, 70, 229, 0.12);
+}
+.dub-pill.failed {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+.pill-code {
+  font-weight: 700;
+  color: var(--text-1);
+}
+.pill-status {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.pill-del {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 0 2px;
+}
+.pill-del:hover {
+  color: #ef4444;
+}
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.field-group label {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.field-select, .field-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-size: 12.5px;
+}
+.radio-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.chip-btn {
+  padding: 6px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.chip-btn.active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.range-input {
+  width: 100%;
+}
+.full-btn {
+  width: 100%;
+  justify-content: center;
+}
+.err-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.1);
+  color: #dc2626;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.export-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.sub-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.export-video {
+  width: 100%;
+  max-height: 200px;
+  border-radius: 8px;
+  background: #000;
+}
+.download-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.dl-link {
+  text-align: center;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-size: 12px;
+  text-decoration: none;
+}
+.dl-link:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-size: 12px;
+  cursor: pointer;
+}
+.modal-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 70;
+}
+.glossary-modal {
+  width: 500px;
+  max-width: 92vw;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 20px;
+}
+.glossary-modal h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  color: var(--text-1);
+}
+.modal-sub {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.glossary-rows {
+  max-height: 260px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.glossary-row {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.arrow {
+  color: var(--text-3);
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+</style>

@@ -675,3 +675,134 @@ test('multi-episode Replace Studio defaults to per_shot, isolates episode segmen
   assert.equal(afterDel.segments.length, 1)
   assert.equal(afterDel.characters.some((c: any) => c.id === charId), true)
 })
+
+test('e-commerce wardrobe_only, actor+wardrobe+prop, pure product closeup prompts & draw-item API', async () => {
+  // 1. 模特仅换装（保留原脸）+ 手持电商商品
+  const ecomPrompt = buildHappyWanVideoEditPrompt({
+    clipPath: 'static/replace/1/clips/seg_001.mp4',
+    skipKeyframe: true,
+    characters: [
+      {
+        characterId: 10,
+        name: '女主播',
+        replaceEnabled: true,
+        replaceMode: 'wardrobe_only',
+        originalAppearance: '穿灰色T恤长发女性',
+        screenPosition: '居中',
+      },
+    ],
+    items: [
+      {
+        itemId: 101,
+        itemType: 'wardrobe',
+        name: '米白法式连衣裙',
+        originalDescription: '灰色短袖T恤',
+        boundCharacterId: 10,
+        boundCharacterName: '女主播',
+        replaceEnabled: true,
+        targetImagePath: 'static/replace/1/targets/dress_101.png',
+        targetDescription: '亚麻收腰连衣裙，珍珠纽扣',
+      },
+      {
+        itemId: 102,
+        itemType: 'prop',
+        name: '极简磨砂保温杯',
+        originalDescription: '白色塑料水杯',
+        boundCharacterId: 10,
+        boundCharacterName: '女主播',
+        replaceEnabled: true,
+        targetImagePath: 'static/replace/1/targets/cup_102.png',
+        targetDescription: '哑光银色圆柱形保温杯',
+      },
+    ],
+  })
+  assert.deepEqual(ecomPrompt.referenceImageUrls, [
+    'static/replace/1/targets/dress_101.png',
+    'static/replace/1/targets/cup_102.png',
+  ])
+  assert.match(ecomPrompt.prompt, /严格保留 @视频1 中该人物原有的五官面容、肤色、发型与身体姿态完全不变/)
+  assert.match(ecomPrompt.prompt, /@图片1 所示服装（米白法式连衣裙）/)
+  assert.match(ecomPrompt.prompt, /【商品与道具替换（电商级外观复刻）】/)
+  assert.match(ecomPrompt.prompt, /@图片2 所示商品\/道具（极简磨砂保温杯）/)
+
+  // 2. 纯桌面商品特写（无人物，仅商品道具）
+  const pureProduct = buildHappyWanVideoEditPrompt({
+    clipPath: 'static/replace/1/clips/seg_002.mp4',
+    skipKeyframe: true,
+    characters: [],
+    items: [
+      {
+        itemId: 201,
+        itemType: 'prop',
+        name: '新款面霜瓶',
+        originalDescription: '桌上的蓝色面霜罐',
+        screenPosition: '居中',
+        replaceEnabled: true,
+        targetImagePath: 'static/replace/1/targets/cream_201.png',
+        targetDescription: '金色磨砂玻璃面霜瓶',
+      },
+    ],
+  })
+  assert.deepEqual(pureProduct.referenceImageUrls, ['static/replace/1/targets/cream_201.png'])
+  assert.match(pureProduct.prompt, /位于画面居中的「桌上的蓝色面霜罐」精准替换为 @图片1 所示商品\/道具（新款面霜瓶）/)
+
+  // 3. 端到端 API：创建服装/道具 + 框选商品 + 预览提示词
+  const synthPath = path.join(root, 'synthetic_ecom_4s.mp4')
+  await runFfmpegArgs([
+    '-y', '-hide_banner',
+    '-f', 'lavfi', '-i', 'color=c=white:s=320x240:r=24:d=4',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+    synthPath,
+  ])
+  const app = new Hono()
+  app.route('/api/v1/replace', replaceRoutes)
+  const projId = ((await (await app.request('/api/v1/replace', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ title: '电商服装道具测试' }),
+  })).json()) as any).data.id
+
+  const boundary = '----EcomBoundary'
+  const formBody = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="ad.mp4"\r\nContent-Type: video/mp4\r\n\r\n`),
+    fs.readFileSync(synthPath),
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ])
+  assert.equal((await app.request(`/api/v1/replace/${projId}/source`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    body: formBody,
+  })).status, 200)
+  const anJson: any = await (await app.request(`/api/v1/replace/${projId}/analyze`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sync: true }),
+  })).json()
+  const segId = anJson.data.segments[0].id
+
+  const drawItemResp = await app.request(`/api/v1/replace/${projId}/segments/${segId}/draw-item`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      bbox: [0.35, 0.3, 0.3, 0.4],
+      item_type: 'prop',
+      new_name: '极简保温杯',
+      original_description: '桌面白色杯子',
+      anchor_time_sec: 1.0,
+    }),
+  })
+  assert.equal(drawItemResp.status, 200)
+  const drawItemJson: any = await drawItemResp.json()
+  assert.equal(drawItemJson.data.item.name, '极简保温杯')
+  assert.ok(drawItemJson.data.item.thumb_path)
+
+  await app.request(`/api/v1/replace/${projId}/items/${drawItemJson.data.item.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ target_description: '哑光银色保温杯，黑色旋盖' }),
+  })
+
+  const previewJson: any = await (await app.request(`/api/v1/replace/${projId}/segments/${segId}/prompt-preview`)).json()
+  assert.match(previewJson.data.prompt, /极简保温杯/)
+  assert.match(previewJson.data.prompt, /商品与道具替换/)
+})

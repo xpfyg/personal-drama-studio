@@ -20,6 +20,8 @@ export interface SubtitleCue {
   /** dialogue（主台词轨，底部）或 narration（旁白/防重叠上浮轨） */
   track?: 'dialogue' | 'narration'
   text: string
+  /** 可选双语副行字幕（如译文下方展示的浅灰原文） */
+  secondaryText?: string
 }
 
 export interface ShotSubtitleInput {
@@ -151,6 +153,46 @@ export function formatSrt(cues: SubtitleCue[]): string {
     .join('\n')
 }
 
+/**
+ * 解析标准 SRT 字幕文本（兼容 UTF-8 BOM、CRLF、逗号/句点毫秒分隔符及多行字幕）
+ */
+export function parseSrt(raw: string): SubtitleCue[] {
+  const normalized = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim()
+  if (!normalized) return []
+  const timeRe = /^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/
+  const toSec = (h: string, m: string, s: string, ms: string) => {
+    const msNum = Number(ms.padEnd(3, '0').slice(0, 3))
+    return Number((Number(h) * 3600 + Number(m) * 60 + Number(s) + msNum / 1000).toFixed(3))
+  }
+
+  const blocks = normalized.split(/\n{2,}/)
+  const cues: SubtitleCue[] = []
+  let idx = 1
+
+  for (const block of blocks) {
+    const lines = block.split('\n').map(l => l.trimEnd())
+    const timeLineIdx = lines.findIndex(l => timeRe.test(l.trim()))
+    if (timeLineIdx < 0) continue
+    const m = lines[timeLineIdx].trim().match(timeRe)
+    if (!m) continue
+    const startSec = toSec(m[1], m[2], m[3], m[4])
+    const endSec = Math.max(startSec + 0.05, toSec(m[5], m[6], m[7], m[8]))
+    const text = lines
+      .slice(timeLineIdx + 1)
+      .join('\n')
+      .replace(/<\/?[ibu]>/gi, '')
+      .trim()
+    if (!text) continue
+    cues.push({
+      index: idx++,
+      startSec,
+      endSec,
+      text,
+    })
+  }
+  return cues
+}
+
 function isPredominantlyLatin(text: string): boolean {
   const nonSpace = text.replace(/\s+/g, '')
   if (!nonSpace) return false
@@ -251,7 +293,14 @@ export function splitDialogueIntoShortClauses(text: string, maxChars = 14): stri
 
 export function formatAss(
   cues: SubtitleCue[],
-  options: { width?: number; height?: number; title?: string; preset?: SubtitlePresetId } = {},
+  options: {
+    width?: number
+    height?: number
+    title?: string
+    preset?: SubtitlePresetId
+    fontScale?: number
+    marginVPct?: number | null
+  } = {},
 ): string {
   const width = options.width || 1280
   const height = options.height || 720
@@ -260,18 +309,26 @@ export function formatAss(
   const allText = cues.map(c => c.text).join(' ')
   const hasCjk = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/u.test(allText)
   const hasLatin = /[A-Za-z]{2,}/.test(allText)
-  const isBilingual = hasCjk && hasLatin
+  const hasSecondary = cues.some(c => Boolean(c.secondaryText && c.secondaryText.trim()))
+  const isBilingual = (hasCjk && hasLatin) || hasSecondary
   const latinMode = !hasCjk && isPredominantlyLatin(allText)
   const fontName = hasCjk ? 'PingFang SC' : 'Arial'
+  const scale = Number.isFinite(Number(options.fontScale))
+    ? Math.min(1.6, Math.max(0.65, Number(options.fontScale)))
+    : 1
 
   // 竖屏 9:16 抬高到底部 15.5% 安全区，避开 TikTok/Reels/抖音 底部文案栏
   const baseRatio = isBilingual ? 0.043 : (latinMode ? 0.046 : 0.054)
-  const fontSize = preset === 'drama_karaoke'
+  const rawFontSize = preset === 'drama_karaoke'
     ? (isPortrait ? Math.round(width * (baseRatio + 0.004)) : Math.round(height * (baseRatio + 0.002)))
     : preset === 'clean_minimal'
       ? (isPortrait ? Math.round(width * (baseRatio - 0.005)) : Math.round(height * (baseRatio - 0.005)))
       : (isPortrait ? Math.round(width * baseRatio) : Math.round(height * (baseRatio - 0.002)))
-  const marginV = isPortrait ? Math.round(height * 0.155) : Math.round(height * 0.07)
+  const fontSize = Math.max(16, Math.round(rawFontSize * scale))
+  const defaultMarginV = isPortrait ? Math.round(height * 0.155) : Math.round(height * 0.07)
+  const marginV = Number.isFinite(Number(options.marginVPct)) && Number(options.marginVPct) > 0
+    ? Math.round(height * (Math.min(35, Math.max(3, Number(options.marginVPct))) / 100))
+    : defaultMarginV
 
   let styleLine: string
   if (preset === 'drama_karaoke') {
@@ -290,6 +347,10 @@ export function formatAss(
   const narrMarginV = marginV + Math.round(fontSize * 1.55)
   const narrationStyleLine = `Style: Narration,${fontName},${narrFontSize},&H00E8F6FF,&H00FFFFFF,&H00121212,&H68000000,1,1,0,0,100,100,0.4,0,1,2.8,1.2,2,36,36,${narrMarginV},1`
 
+  // 双语对照副行样式（主译文下方浅灰原文小字）
+  const secFontSize = Math.max(14, Math.round(fontSize * 0.76))
+  const secondaryStyleLine = `Style: SubSecondary,PingFang SC,${secFontSize},&H00DCDCDC,&H00FFFFFF,&H00101010,&H68000000,0,0,0,0,100,100,0.3,0,1,2.2,1.0,2,36,36,${marginV},1`
+
   const header = [
     '[Script Info]',
     `Title: ${options.title || 'Tuotu Drama Studio Subtitles'}`,
@@ -303,6 +364,7 @@ export function formatAss(
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
     styleLine,
     narrationStyleLine,
+    secondaryStyleLine,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -311,6 +373,7 @@ export function formatAss(
   let lastDefaultEndSec = -1
   const events = cues.map(c => {
     const cleanText = c.text.replace(/\r?\n/g, '\\N').replace(/[{}]/g, '')
+    const cleanSecondary = (c.secondaryText || '').trim().replace(/\r?\n/g, ' ').replace(/[{}]/g, '')
     const speaker = (c.speaker || '').replace(/,/g, ' ')
     const isNarrationOrOverlap = c.track === 'narration' || (c.startSec < lastDefaultEndSec - 0.05)
     const styleName = isNarrationOrOverlap ? 'Narration' : 'Default'
@@ -339,6 +402,9 @@ export function formatAss(
         const karaoke = chars.map(ch => `{\\kf${perChar}}${ch}`).join('')
         formattedBody = `{\\fad(70,50)}${karaoke}`
       }
+    }
+    if (cleanSecondary) {
+      formattedBody = `${formattedBody}\\N{\\rSubSecondary}${cleanSecondary}`
     }
     return `Dialogue: ${layer},${formatAssTimestamp(c.startSec)},${formatAssTimestamp(c.endSec)},${styleName},${speaker},0,0,0,,${formattedBody}`
   })

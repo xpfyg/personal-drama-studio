@@ -1,22 +1,36 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { OpenAIVideoAdapter } from '../src/services/adapters/openai-video.js'
-import { OpenAIImageAdapter } from '../src/services/adapters/openai-image.js'
-import { getVideoAdapter } from '../src/services/adapters/registry.js'
-import { isOfficialProvider } from '../src/services/ai.js'
-import { resolveSameOriginAuthHeaders } from '../src/services/video-download.js'
-import { prepareReferenceAudio } from '../src/services/reference-audio.js'
-import {
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'huobao-tokensatu-test-'))
+process.env.SQLITE_PATH = path.join(tmpDataDir, 'test.sqlite3')
+process.env.HUOBAO_DATA_DIR = tmpDataDir
+process.env.STORAGE_PATH = path.join(tmpDataDir, 'static')
+process.env.MYSQL_AUTO_IMPORT = 'false'
+
+const { OpenAIVideoAdapter } = await import('../src/services/adapters/openai-video.js')
+const { OpenAIImageAdapter } = await import('../src/services/adapters/openai-image.js')
+const { getVideoAdapter } = await import('../src/services/adapters/registry.js')
+const { isOfficialProvider } = await import('../src/services/ai.js')
+const { resolveSameOriginAuthHeaders } = await import('../src/services/video-download.js')
+const { prepareReferenceAudio } = await import('../src/services/reference-audio.js')
+const {
   isFiremuxBaseUrl,
   isTokensatuBaseUrl,
   calculateFiremuxTextCost,
   calculateFiremuxImageCost,
   calculateFiremuxVideoCost,
-} from '../src/services/firemux-pricing.js'
-import {
+} = await import('../src/services/firemux-pricing.js')
+const {
   inferDiscoveredModelType,
   evaluateOpenAIModelProbe,
-} from '../src/routes/aiConfigs.js'
+} = await import('../src/routes/aiConfigs.js')
+
+test.after(() => {
+  fs.rmSync(tmpDataDir, { recursive: true, force: true })
+})
 
 const tokensatuCfg = (model: string) => ({
   id: 8,
@@ -334,10 +348,21 @@ test('inferDiscoveredModelType and evaluateOpenAIModelProbe classify models and 
   assert.equal(inferDiscoveredModelType('seedance-2-5-260628', { billing_usage_schema: { resolution: {}, video_input: {} } }), 'video')
   assert.equal(inferDiscoveredModelType('seedream-5-0-pro-260628', { billing_usage_schema: { images_above_1_5k: {} } }), 'image')
   assert.equal(inferDiscoveredModelType('qwen-image-3.0', { supported_endpoint_types: ['image-generation', 'openai'] }), 'image')
+  assert.equal(inferDiscoveredModelType('doubao-seed-audio-1-5-261128', { tags: '音频' }), 'audio')
+  assert.equal(inferDiscoveredModelType('doubao-seed-audio-1-5-261128'), 'audio')
   assert.equal(inferDiscoveredModelType('deepseek-v4-pro'), 'text')
+  assert.equal(isOfficialProvider('audio', 'openai'), true)
+  assert.equal(isOfficialProvider('audio', 'volcengine'), true)
 
   const ok400 = evaluateOpenAIModelProbe(400, '{"error":{"message":"prompt is required"}}', false)
   assert.equal(ok400.available, true)
+
+  const okSeedAudioPlugin500 = evaluateOpenAIModelProbe(
+    500,
+    '{"error":{"message":"plugin doubao-seed-audio@1.0.0 hook convertRequest failed: Error: input is required","code":"convert_request_failed"}}',
+    false,
+  )
+  assert.equal(okSeedAudioPlugin500.available, true)
 
   const noChannel503 = evaluateOpenAIModelProbe(
     503,

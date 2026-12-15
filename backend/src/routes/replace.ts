@@ -24,27 +24,51 @@ import {
   detectSceneCuts,
   extractSegmentKeyframe,
   extractSourceAudio,
+  muxDubAudioAndBurnSubtitles,
   probeSourceVideo,
 } from '../services/replace/ffmpeg-ops.js'
+import {
+  buildAssForDub,
+  buildSrtForTrack,
+  isDubbingMediaInputReachable,
+  listAvailableSeedAudioConfigs,
+  normalizeDialogueEnhancement,
+  normalizeSubtitleMode,
+  normalizeSubtitlePreset,
+  runEpisodeVideoDubbing,
+  writeDubSubtitleArtifacts,
+} from '../services/replace/dubbing.js'
 import { streamMultipartFileToDisk } from '../services/replace/multipart-stream.js'
 import { cancelProjectJob, setProjectJobIfActive, startProjectJobToken } from '../services/replace/job-control.js'
 import {
   enqueueVideoEditTakes,
   previewSegmentVideoEditPrompt,
   startCharacterTargetGeneration,
+  startItemTargetGeneration,
   startSceneTargetGeneration,
   submitKeyframeTakes,
 } from '../services/replace/runner.js'
 import { deriveSubShotsFromCuts, planSegments, validateManualCutPoints } from '../services/replace/segment-planner.js'
 import {
   DEFAULT_REPLACE_SETTINGS,
+  normalizeCharacterMode,
+  normalizeItemType,
   normalizeOrientation8,
+  normalizeProjectType,
+  normalizeSubtitleEraseBox,
   parseReplaceSettings,
+  parseSubtitleEraseConfig,
+  resolveDubLanguageOption,
+  type ReplaceDubCue,
+  type ReplaceGlossaryItem,
   type ReplaceJobState,
   type ReplaceSegmentBinding,
+  type ReplaceSegmentItemBinding,
   type ReplaceSegmentMode,
   type ReplaceSubShot,
+  type ReplaceSubtitleEraseMode,
 } from '../services/replace/types.js'
+import { computeRecommendedMarginVPct, detectEpisodeHardSubtitles } from '../services/replace/subtitle-erase.js'
 import { redetectSegmentWithCast, runProjectDetection, runVideoTakeVisionQa } from '../services/replace/vision.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { badRequest, created, notFound, now, success } from '../utils/response.js'
@@ -75,7 +99,7 @@ function parseJsonSafe<T>(raw?: string | null, fallback?: T): T {
 
 function formatEpisode(
   ep: typeof schema.replaceEpisodes.$inferSelect,
-  stats?: { segmentCount?: number; adoptedCount?: number },
+  stats?: { segmentCount?: number; adoptedCount?: number; dubCount?: number; dubLanguages?: string[] },
 ) {
   return {
     id: ep.id,
@@ -93,10 +117,43 @@ function formatEpisode(
     has_audio: Boolean(ep.hasAudio),
     export_path: ep.exportPath,
     export_zip_path: ep.exportZipPath,
+    subtitle_erase: parseSubtitleEraseConfig(ep.subtitleEraseJson, Number(ep.height || 0) > Number(ep.width || 0)),
     segment_count: stats?.segmentCount ?? 0,
     adopted_count: stats?.adoptedCount ?? 0,
+    dub_count: stats?.dubCount ?? 0,
+    dub_languages: stats?.dubLanguages ?? [],
     created_at: ep.createdAt,
     updated_at: ep.updatedAt,
+  }
+}
+
+function formatDub(row: typeof schema.replaceDubs.$inferSelect) {
+  const lang = resolveDubLanguageOption(row.targetLanguage)
+  return {
+    id: row.id,
+    project_id: row.projectId,
+    episode_id: row.episodeId,
+    target_language: row.targetLanguage,
+    short_label: lang.shortLabel,
+    language_label: row.languageLabel || lang.label,
+    status: row.status,
+    dialogue_enhancement: normalizeDialogueEnhancement(row.dialogueEnhancement),
+    glossaries: parseJsonSafe<ReplaceGlossaryItem[]>(row.glossariesJson, []),
+    cues: parseJsonSafe<ReplaceDubCue[]>(row.cuesJson, []),
+    subtitle_mode: normalizeSubtitleMode(row.subtitleMode),
+    subtitle_preset: normalizeSubtitlePreset(row.subtitlePreset),
+    subtitle_scale: Number.isFinite(Number(row.subtitleScale)) ? Number(row.subtitleScale) : 1.0,
+    margin_v_pct: row.marginVPct ?? null,
+    dubbed_audio_path: row.dubbedAudioPath,
+    dubbed_video_path: row.dubbedVideoPath,
+    source_srt_path: row.sourceSrtPath,
+    target_srt_path: row.targetSrtPath,
+    ass_path: row.assPath,
+    upstream_task_id: row.upstreamTaskId,
+    duration_ms: row.durationMs,
+    error_msg: row.errorMsg,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
   }
 }
 
@@ -108,6 +165,7 @@ function formatProject(
   return {
     id: row.id,
     title: row.title,
+    project_type: normalizeProjectType(row.projectType),
     active_episode_id: activeEp?.id ?? null,
     episode_count: extra?.episodeCount ?? 1,
     source_path: activeEp ? activeEp.sourcePath : row.sourcePath,
@@ -146,6 +204,7 @@ function formatSegment(row: typeof schema.replaceSegments.$inferSelect) {
     scene_override_mode: row.sceneOverrideMode || 'inherit',
     sub_shots: subShots,
     bindings: parseJsonSafe<ReplaceSegmentBinding[]>(row.bindingsJson, []),
+    item_bindings: parseJsonSafe<ReplaceSegmentItemBinding[]>(row.itemBindingsJson, []),
     prompt_extra: row.promptExtra || '',
     skip_keyframe: Boolean(row.skipKeyframe),
     adopted_keyframe_take_id: row.adoptedKeyframeTakeId,
@@ -157,6 +216,7 @@ function formatSegment(row: typeof schema.replaceSegments.$inferSelect) {
 }
 
 function formatCharacter(row: typeof schema.replaceCharacters.$inferSelect) {
+  const replaceMode = normalizeCharacterMode(row.replaceMode, row.replaceEnabled)
   return {
     id: row.id,
     project_id: row.projectId,
@@ -165,11 +225,33 @@ function formatCharacter(row: typeof schema.replaceCharacters.$inferSelect) {
     original_appearance: row.originalAppearance || '',
     default_orientation: normalizeOrientation8(row.defaultOrientation),
     appearances: parseJsonSafe<any[]>(row.appearancesJson, []),
-    replace_enabled: row.replaceEnabled !== false,
+    replace_enabled: replaceMode !== 'keep',
+    replace_mode: replaceMode,
     target_image_path: row.targetImagePath,
     target_description: row.targetDescription || '',
     target_origin: row.targetOrigin,
     library_character_id: row.libraryCharacterId,
+    target_task_id: row.targetTaskId,
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
+  }
+}
+
+function formatItem(row: typeof schema.replaceItems.$inferSelect) {
+  return {
+    id: row.id,
+    project_id: row.projectId,
+    item_type: normalizeItemType(row.itemType),
+    name: row.name,
+    thumb_path: row.thumbPath,
+    original_description: row.originalDescription || '',
+    bound_character_id: row.boundCharacterId ?? null,
+    appearances: parseJsonSafe<any[]>(row.appearancesJson, []),
+    replace_enabled: Boolean(row.replaceEnabled),
+    target_image_path: row.targetImagePath,
+    target_description: row.targetDescription || '',
+    target_origin: row.targetOrigin,
+    library_item_id: row.libraryItemId,
     target_task_id: row.targetTaskId,
     created_at: row.createdAt,
     updated_at: row.updatedAt,
@@ -309,6 +391,31 @@ app.get('/library/assets', async (c) => {
       image_url: sc.imageUrl,
     }))
 
+  const props = (await db.select().from(schema.props).where(isNull(schema.props.deletedAt)))
+    .filter(p => dramaMap.has(p.dramaId) && Boolean(p.imageUrl))
+    .map(p => ({
+      id: p.id,
+      source_table: 'prop',
+      drama_id: p.dramaId,
+      drama_title: dramaMap.get(p.dramaId) || '',
+      name: p.name,
+      description: p.description || p.prompt || '',
+      image_url: p.imageUrl,
+    }))
+
+  const charNameById = new Map(chars.map(ch => [ch.id, ch.name]))
+  const stylings = (await db.select().from(schema.characterStylings).where(isNull(schema.characterStylings.deletedAt)))
+    .filter(st => dramaMap.has(st.dramaId) && Boolean(st.imageUrl))
+    .map(st => ({
+      id: st.id,
+      source_table: 'styling',
+      drama_id: st.dramaId,
+      drama_title: dramaMap.get(st.dramaId) || '',
+      name: charNameById.has(st.characterId) ? `${charNameById.get(st.characterId)} · ${st.name}` : st.name,
+      description: st.styling || '',
+      image_url: st.imageUrl,
+    }))
+
   const happywanConfigs = await listAvailableHappyWanConfigs()
   const imageConfigs = (await db.select().from(schema.aiServiceConfigs)
     .where(eq(schema.aiServiceConfigs.serviceType, 'image')))
@@ -324,11 +431,16 @@ app.get('/library/assets', async (c) => {
       }
     })
 
+  const seedAudioConfigs = await listAvailableSeedAudioConfigs()
   return success(c, {
     characters: chars,
     scenes,
+    props,
+    stylings,
     happywan_configs: happywanConfigs,
     image_configs: imageConfigs,
+    seed_audio_configs: seedAudioConfigs,
+    media_relay_ready: isDubbingMediaInputReachable(),
   })
 })
 
@@ -339,6 +451,7 @@ app.get('/', async (c) => {
   const allEpisodes = await db.select().from(schema.replaceEpisodes)
     .orderBy(schema.replaceEpisodes.episodeNo, schema.replaceEpisodes.id)
   const allSegs = await db.select().from(schema.replaceSegments)
+  const allDubs = await db.select().from(schema.replaceDubs)
 
   const epsByProject = new Map<number, Array<typeof schema.replaceEpisodes.$inferSelect>>()
   for (const ep of allEpisodes) {
@@ -355,15 +468,28 @@ app.get('/', async (c) => {
     segStats.set(s.projectId, cur)
   }
 
+  const dubStats = new Map<number, { count: number; languages: Set<string> }>()
+  for (const d of allDubs) {
+    const cur = dubStats.get(d.projectId) || { count: 0, languages: new Set<string>() }
+    if (d.status === 'completed') {
+      cur.count += 1
+      cur.languages.add(resolveDubLanguageOption(d.targetLanguage).shortLabel)
+    }
+    dubStats.set(d.projectId, cur)
+  }
+
   return success(c, {
     items: projects.map(p => {
       const eps = epsByProject.get(p.id) || []
       const coverEp = eps.find(e => Boolean(e.posterPath)) || eps[0] || null
+      const dStat = dubStats.get(p.id)
       return {
         ...formatProject(p, coverEp, { episodeCount: eps.length || 1 }),
         episode_count: eps.length || 1,
         segment_count: segStats.get(p.id)?.total || 0,
         adopted_count: segStats.get(p.id)?.adopted || 0,
+        dub_count: dStat?.count || 0,
+        dub_languages: dStat ? Array.from(dStat.languages) : [],
       }
     }),
   })
@@ -371,11 +497,14 @@ app.get('/', async (c) => {
 
 app.post('/', async (c) => {
   const body = await c.req.json().catch(() => ({}))
-  const title = String(body.title || '').trim() || `替换项目 ${new Date().toLocaleDateString('zh-CN')}`
+  const projectType = normalizeProjectType(body.project_type)
+  const defaultPrefix = projectType === 'video_translate' ? '视频翻译项目' : '替换项目'
+  const title = String(body.title || '').trim() || `${defaultPrefix} ${new Date().toLocaleDateString('zh-CN')}`
   const settings = parseReplaceSettings(body.settings ? JSON.stringify(body.settings) : JSON.stringify(DEFAULT_REPLACE_SETTINGS))
   const ts = now()
   const inserted = db.insert(schema.replaceProjects).values({
     title,
+    projectType,
     settingsJson: JSON.stringify(settings),
     createdAt: ts,
     updatedAt: ts,
@@ -414,22 +543,44 @@ app.get('/:id', async (c) => {
     .where(eq(schema.replaceSegments.projectId, id))
     .orderBy(schema.replaceSegments.idx)
 
-  const epStats = new Map<number, { segmentCount: number; adoptedCount: number }>()
+  const allProjectDubs = await db.select().from(schema.replaceDubs)
+    .where(eq(schema.replaceDubs.projectId, id))
+    .orderBy(schema.replaceDubs.id)
+
+  const epStats = new Map<number, { segmentCount: number; adoptedCount: number; dubCount: number; dubLanguages: string[] }>()
+  const ensureEpStat = (eid: number) => {
+    let cur = epStats.get(eid)
+    if (!cur) {
+      cur = { segmentCount: 0, adoptedCount: 0, dubCount: 0, dubLanguages: [] }
+      epStats.set(eid, cur)
+    }
+    return cur
+  }
   for (const s of allProjectSegs) {
-    const eid = s.episodeId ?? activeEp.id
-    const cur = epStats.get(eid) || { segmentCount: 0, adoptedCount: 0 }
+    const cur = ensureEpStat(s.episodeId ?? activeEp.id)
     cur.segmentCount += 1
     if (s.adoptedVideoTakeId) cur.adoptedCount += 1
-    epStats.set(eid, cur)
+  }
+  for (const d of allProjectDubs) {
+    const cur = ensureEpStat(d.episodeId)
+    if (d.status === 'completed') {
+      cur.dubCount += 1
+      const short = resolveDubLanguageOption(d.targetLanguage).shortLabel
+      if (!cur.dubLanguages.includes(short)) cur.dubLanguages.push(short)
+    }
   }
 
   const segments = allProjectSegs.filter(s => s.episodeId === activeEp.id)
+  const epDubs = allProjectDubs.filter(d => d.episodeId === activeEp.id)
   const characters = await db.select().from(schema.replaceCharacters)
     .where(eq(schema.replaceCharacters.projectId, id))
     .orderBy(schema.replaceCharacters.id)
   const scenes = await db.select().from(schema.replaceScenes)
     .where(eq(schema.replaceScenes.projectId, id))
     .orderBy(schema.replaceScenes.id)
+  const items = await db.select().from(schema.replaceItems)
+    .where(eq(schema.replaceItems.projectId, id))
+    .orderBy(schema.replaceItems.id)
   const allTakes = await db.select().from(schema.replaceTakes)
     .where(eq(schema.replaceTakes.projectId, id))
     .orderBy(desc(schema.replaceTakes.id))
@@ -443,7 +594,9 @@ app.get('/:id', async (c) => {
     segments: segments.map(formatSegment),
     characters: characters.map(formatCharacter),
     scenes: scenes.map(formatScene),
+    items: items.map(formatItem),
     takes: takes.map(formatTake),
+    dubs: epDubs.map(formatDub),
   })
 })
 
@@ -510,6 +663,8 @@ app.delete('/:id/episodes/:eid', async (c) => {
     .where(and(eq(schema.replaceTakes.projectId, id), eq(schema.replaceTakes.episodeId, eid)))
   await db.delete(schema.replaceSegments)
     .where(and(eq(schema.replaceSegments.projectId, id), eq(schema.replaceSegments.episodeId, eid)))
+  await db.delete(schema.replaceDubs)
+    .where(and(eq(schema.replaceDubs.projectId, id), eq(schema.replaceDubs.episodeId, eid)))
   await db.delete(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
 
   await stripEpisodeAppearancesFromCharacters(id, eid, epSegIds)
@@ -546,9 +701,11 @@ app.delete('/:id', async (c) => {
 
   await db.delete(schema.replaceTakes).where(eq(schema.replaceTakes.projectId, id))
   await db.delete(schema.replaceSegments).where(eq(schema.replaceSegments.projectId, id))
+  await db.delete(schema.replaceDubs).where(eq(schema.replaceDubs.projectId, id))
   await db.delete(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.projectId, id))
   await db.delete(schema.replaceCharacters).where(eq(schema.replaceCharacters.projectId, id))
   await db.delete(schema.replaceScenes).where(eq(schema.replaceScenes.projectId, id))
+  await db.delete(schema.replaceItems).where(eq(schema.replaceItems.projectId, id))
   await db.delete(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
 
   const projectDir = path.join(STORAGE_ROOT, 'replace', String(id))
@@ -578,16 +735,44 @@ app.post(
     }
 
     const sourceDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${ep.id}`, 'source')
-    let uploaded
-    try {
-      uploaded = await streamMultipartFileToDisk(c.req.raw, {
-        destDir: sourceDir,
-        allowedExt: SOURCE_VIDEO_EXT,
-        maxBytes: SOURCE_VIDEO_MAX,
-        targetBaseName: `source_${Date.now()}`,
-      })
-    } catch (err: any) {
-      return badRequest(c, err?.message || '原片上传失败')
+    let uploaded: { destPath: string }
+    const contentType = String(c.req.header('content-type') || '').toLowerCase()
+    if (contentType.includes('application/json')) {
+      const body = await c.req.json().catch(() => ({}))
+      const rawFilePath = typeof body?.file_path === 'string' ? body.file_path.trim() : ''
+      if (!rawFilePath) {
+        return badRequest(c, '请提供有效的本地视频路径 file_path')
+      }
+      const absSrc = path.resolve(rawFilePath)
+      if (!fs.existsSync(absSrc)) {
+        return badRequest(c, `本地视频文件不存在: ${absSrc}`)
+      }
+      const stat = await fsp.stat(absSrc)
+      if (!stat.isFile() || stat.size <= 0) {
+        return badRequest(c, '本地视频文件无效或为空')
+      }
+      if (stat.size > SOURCE_VIDEO_MAX) {
+        return badRequest(c, '原片大小不能超过 2GB')
+      }
+      const ext = path.extname(absSrc).toLowerCase()
+      if (!SOURCE_VIDEO_EXT.has(ext)) {
+        return badRequest(c, `不支持的视频格式 ${ext || '(无扩展名)'}，仅支持 ${Array.from(SOURCE_VIDEO_EXT).join(' / ')}`)
+      }
+      await fsp.mkdir(sourceDir, { recursive: true })
+      const destPath = path.join(sourceDir, `source_${Date.now()}${ext}`)
+      await fsp.copyFile(absSrc, destPath)
+      uploaded = { destPath }
+    } else {
+      try {
+        uploaded = await streamMultipartFileToDisk(c.req.raw, {
+          destDir: sourceDir,
+          allowedExt: SOURCE_VIDEO_EXT,
+          maxBytes: SOURCE_VIDEO_MAX,
+          targetBaseName: `source_${Date.now()}`,
+        })
+      } catch (err: any) {
+        return badRequest(c, err?.message || '原片上传失败')
+      }
     }
 
     let probe
@@ -640,6 +825,7 @@ app.post(
       hasAudio: probe.hasAudio,
       exportPath: null,
       exportZipPath: null,
+      subtitleEraseJson: null,
       updatedAt: ts,
     }).where(eq(schema.replaceEpisodes.id, ep.id))
 
@@ -1213,6 +1399,7 @@ app.post('/:id/characters', async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => ({}))
   const name = String(body.name || '').trim() || '新角色'
+  const replaceMode = normalizeCharacterMode(body.replace_mode, body.replace_enabled)
   const ts = now()
   const inserted = db.insert(schema.replaceCharacters).values({
     projectId: id,
@@ -1220,7 +1407,8 @@ app.post('/:id/characters', async (c) => {
     originalAppearance: String(body.original_appearance || '').trim(),
     defaultOrientation: normalizeOrientation8(body.default_orientation),
     appearancesJson: '[]',
-    replaceEnabled: body.replace_enabled !== false,
+    replaceEnabled: replaceMode !== 'keep',
+    replaceMode,
     targetDescription: String(body.target_description || '').trim(),
     createdAt: ts,
     updatedAt: ts,
@@ -1238,7 +1426,16 @@ app.patch('/:id/characters/:cid', async (c) => {
   if (typeof body.name === 'string' && body.name.trim()) updates.name = body.name.trim().slice(0, 60)
   if (typeof body.original_appearance === 'string') updates.originalAppearance = body.original_appearance.trim()
   if (typeof body.default_orientation === 'string') updates.defaultOrientation = normalizeOrientation8(body.default_orientation)
-  if (typeof body.replace_enabled === 'boolean') updates.replaceEnabled = body.replace_enabled
+  if (typeof body.replace_mode === 'string') {
+    const mode = normalizeCharacterMode(body.replace_mode)
+    updates.replaceMode = mode
+    updates.replaceEnabled = mode !== 'keep'
+  } else if (typeof body.replace_enabled === 'boolean') {
+    updates.replaceEnabled = body.replace_enabled
+    updates.replaceMode = body.replace_enabled
+      ? (ch.replaceMode === 'wardrobe_only' ? 'wardrobe_only' : 'replace_actor')
+      : 'keep'
+  }
   if (typeof body.target_description === 'string') updates.targetDescription = body.target_description.trim()
   if (body.target_image_path === null) {
     updates.targetImagePath = null
@@ -1254,6 +1451,9 @@ app.delete('/:id/characters/:cid', async (c) => {
   const id = Number(c.req.param('id'))
   const cid = Number(c.req.param('cid'))
   await db.delete(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+  await db.update(schema.replaceItems)
+    .set({ boundCharacterId: null, updatedAt: now() })
+    .where(and(eq(schema.replaceItems.projectId, id), eq(schema.replaceItems.boundCharacterId, cid)))
   // 清理各段对该角色的绑定
   const segs = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.projectId, id))
   for (const s of segs) {
@@ -1465,6 +1665,139 @@ app.post('/:id/scenes/:sid/target', async (c) => {
   return success(c, { scene: formatScene(updated) })
 })
 
+// ─── 服装与商品道具清单 CRUD 与目标图（电商换装 / 换道具复刻）───
+
+app.post('/:id/items', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const itemType = normalizeItemType(body.item_type)
+  const name = String(body.name || '').trim() || (itemType === 'wardrobe' ? '新换装服装' : '新商品/道具')
+  const boundCharId = Number.isInteger(Number(body.bound_character_id)) && Number(body.bound_character_id) > 0
+    ? Number(body.bound_character_id)
+    : null
+  const ts = now()
+  const inserted = db.insert(schema.replaceItems).values({
+    projectId: id,
+    itemType,
+    name,
+    originalDescription: String(body.original_description || '').trim(),
+    boundCharacterId: boundCharId,
+    appearancesJson: '[]',
+    replaceEnabled: body.replace_enabled !== false,
+    targetDescription: String(body.target_description || '').trim(),
+    createdAt: ts,
+    updatedAt: ts,
+  }).returning().get()
+  return created(c, formatItem(inserted))
+})
+
+app.patch('/:id/items/:iid', async (c) => {
+  const iid = Number(c.req.param('iid'))
+  const [it] = await db.select().from(schema.replaceItems).where(eq(schema.replaceItems.id, iid))
+  if (!it) return notFound(c, '服装/道具不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  const updates: Record<string, any> = { updatedAt: now() }
+  if (typeof body.name === 'string' && body.name.trim()) updates.name = body.name.trim().slice(0, 60)
+  if (typeof body.item_type === 'string') updates.itemType = normalizeItemType(body.item_type)
+  if (typeof body.original_description === 'string') updates.originalDescription = body.original_description.trim()
+  if ('bound_character_id' in body) {
+    const cid = Number(body.bound_character_id)
+    updates.boundCharacterId = Number.isInteger(cid) && cid > 0 ? cid : null
+  }
+  if (typeof body.replace_enabled === 'boolean') updates.replaceEnabled = body.replace_enabled
+  if (typeof body.target_description === 'string') updates.targetDescription = body.target_description.trim()
+  if (body.target_image_path === null) {
+    updates.targetImagePath = null
+    updates.targetOrigin = null
+  }
+
+  await db.update(schema.replaceItems).set(updates).where(eq(schema.replaceItems.id, iid))
+  const [updated] = await db.select().from(schema.replaceItems).where(eq(schema.replaceItems.id, iid))
+  return success(c, formatItem(updated))
+})
+
+app.delete('/:id/items/:iid', async (c) => {
+  const id = Number(c.req.param('id'))
+  const iid = Number(c.req.param('iid'))
+  await db.delete(schema.replaceItems).where(eq(schema.replaceItems.id, iid))
+  const segs = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.projectId, id))
+  for (const s of segs) {
+    const bindings = parseJsonSafe<ReplaceSegmentItemBinding[]>(s.itemBindingsJson, [])
+    const filtered = bindings.filter(b => b.itemId !== iid)
+    if (filtered.length !== bindings.length) {
+      await db.update(schema.replaceSegments)
+        .set({ itemBindingsJson: JSON.stringify(filtered), updatedAt: now() })
+        .where(eq(schema.replaceSegments.id, s.id))
+    }
+  }
+  return success(c, { deleted: true })
+})
+
+app.post('/:id/items/:iid/target', async (c) => {
+  const id = Number(c.req.param('id'))
+  const iid = Number(c.req.param('iid'))
+  const [it] = await db.select().from(schema.replaceItems).where(eq(schema.replaceItems.id, iid))
+  if (!it || it.projectId !== id) return notFound(c, '服装/道具不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const mode = String(body.mode || '')
+
+  try {
+    if (mode === 'upload') {
+      const imagePath = String(body.image_path || '').trim()
+      if (!imagePath) return badRequest(c, '缺少上传图片路径')
+      const rel = await copyImageIntoProjectTargets(id, imagePath, `item_${iid}`)
+      await db.update(schema.replaceItems).set({
+        targetImagePath: rel,
+        targetDescription: typeof body.target_description === 'string' ? body.target_description.trim() : it.targetDescription,
+        targetOrigin: 'upload',
+        targetTaskId: null,
+        replaceEnabled: true,
+        updatedAt: now(),
+      }).where(eq(schema.replaceItems.id, iid))
+    } else if (mode === 'library') {
+      const sourceTable = String(body.source_table || 'prop')
+      const libId = Number(body.library_item_id)
+      let srcUrl: string | null = null
+      let srcDesc = ''
+      if (sourceTable === 'styling') {
+        const [st] = await db.select().from(schema.characterStylings).where(eq(schema.characterStylings.id, libId))
+        if (!st || !st.imageUrl) return notFound(c, '造型卡不存在或暂无图片')
+        srcUrl = st.imageUrl
+        srcDesc = st.styling || st.name
+      } else {
+        const [pr] = await db.select().from(schema.props).where(eq(schema.props.id, libId))
+        if (!pr || !pr.imageUrl) return notFound(c, '道具库资产不存在或暂无图片')
+        srcUrl = pr.imageUrl
+        srcDesc = pr.description || pr.prompt || pr.name
+      }
+      const rel = await copyImageIntoProjectTargets(id, srcUrl, `item_${iid}_lib`)
+      await db.update(schema.replaceItems).set({
+        targetImagePath: rel,
+        targetDescription: String(body.target_description || srcDesc || '').trim(),
+        targetOrigin: 'library',
+        libraryItemId: libId,
+        targetTaskId: null,
+        replaceEnabled: true,
+        updatedAt: now(),
+      }).where(eq(schema.replaceItems.id, iid))
+    } else if (mode === 'generate') {
+      const promptText = String(body.prompt || body.target_description || it.targetDescription || '').trim()
+      if (!promptText) return badRequest(c, '请先输入目标服装或商品描述')
+      const res = await startItemTargetGeneration(iid, promptText, body.config_id ? Number(body.config_id) : undefined)
+      const [updated] = await db.select().from(schema.replaceItems).where(eq(schema.replaceItems.id, iid))
+      return success(c, { item: formatItem(updated), task_id: res.taskId })
+    } else {
+      return badRequest(c, '不支持的 mode，仅支持 upload / library / generate')
+    }
+  } catch (err: any) {
+    return badRequest(c, err?.message || '设置目标商品/服装图失败')
+  }
+
+  const [updated] = await db.select().from(schema.replaceItems).where(eq(schema.replaceItems.id, iid))
+  return success(c, { item: formatItem(updated) })
+})
+
 // ─── 单段配置与 HappyWan 提示词预览 ───
 
 app.patch('/:id/segments/:sid', async (c) => {
@@ -1488,6 +1821,21 @@ app.patch('/:id/segments/:sid', async (c) => {
           : undefined,
       }))
     updates.bindingsJson = JSON.stringify(cleaned)
+  }
+  if (Array.isArray(body.item_bindings)) {
+    const cleanedItems: ReplaceSegmentItemBinding[] = body.item_bindings
+      .filter((b: any) => b && Number.isInteger(Number(b.itemId)))
+      .map((b: any) => ({
+        itemId: Number(b.itemId),
+        originalDescription: b.originalDescription ? String(b.originalDescription).trim() : undefined,
+        screenPosition: b.screenPosition ? String(b.screenPosition).trim() : undefined,
+        bbox: Array.isArray(b.bbox) && b.bbox.length === 4 ? b.bbox.map(Number) as [number, number, number, number] : undefined,
+        anchorTimeSec: Number.isFinite(Number(b.anchorTimeSec)) && Number(b.anchorTimeSec) >= 0
+          ? Math.round(Number(b.anchorTimeSec) * 100) / 100
+          : undefined,
+        disabled: Boolean(b.disabled),
+      }))
+    updates.itemBindingsJson = JSON.stringify(cleanedItems)
   }
   if ('scene_id' in body) {
     updates.sceneId = body.scene_id ? Number(body.scene_id) : null
@@ -1697,6 +2045,145 @@ app.post('/:id/segments/:sid/draw-character', async (c) => {
   return success(c, {
     segment: formatSegment(updatedSeg),
     character: formatCharacter(charRow!),
+  })
+})
+
+// 在画面上手动画框绑定/新建商品道具或服装（适配电商特写镜与手持道具定位）
+app.post('/:id/segments/:sid/draw-item', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  const [seg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  if (!seg || seg.projectId !== id) return notFound(c, '分段不存在')
+
+  const body = await c.req.json().catch(() => ({}))
+  if (!Array.isArray(body.bbox) || body.bbox.length !== 4) {
+    return badRequest(c, 'bbox 必须为 [x, y, w, h] 归一化数组')
+  }
+  const nums = body.bbox.map(Number)
+  if (nums.some((n: number) => !Number.isFinite(n))) {
+    return badRequest(c, 'bbox 坐标无效')
+  }
+  const x = Math.max(0, Math.min(0.98, nums[0]))
+  const y = Math.max(0, Math.min(0.98, nums[1]))
+  const w = Math.max(0.02, Math.min(1 - x, nums[2]))
+  const h = Math.max(0.02, Math.min(1 - y, nums[3]))
+  const bbox: [number, number, number, number] = [
+    Math.round(x * 1000) / 1000,
+    Math.round(y * 1000) / 1000,
+    Math.round(w * 1000) / 1000,
+    Math.round(h * 1000) / 1000,
+  ]
+
+  const centerX = x + w / 2
+  const screenPosition = centerX < 0.28
+    ? '左侧'
+    : centerX < 0.44
+      ? '左中'
+      : centerX < 0.56
+        ? '居中'
+        : centerX < 0.72
+          ? '右中'
+          : '右侧'
+  const segDur = Math.max(0.5, seg.endSec - seg.startSec)
+  const rawAnchor = Number(body.anchor_time_sec)
+  const anchorTimeSec = Number.isFinite(rawAnchor) && rawAnchor >= 0
+    ? Math.round(Math.min(rawAnchor, segDur) * 100) / 100
+    : 0
+  const ts = now()
+
+  const segEp = seg.episodeId
+    ? (await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, seg.episodeId)))[0]
+    : null
+
+  const cropFromAnchorFrame = async (thumbAbs: string): Promise<boolean> => {
+    if (anchorTimeSec > 0.2 && seg.clipPath && fs.existsSync(toAbsPath(seg.clipPath))) {
+      try {
+        await cropCharacterThumbFromVideoAtTime(toAbsPath(seg.clipPath), anchorTimeSec, segDur, bbox, thumbAbs)
+        return true
+      } catch {}
+    }
+    if (seg.keyframePath && fs.existsSync(toAbsPath(seg.keyframePath))) {
+      try {
+        await cropCharacterThumb(toAbsPath(seg.keyframePath), bbox, thumbAbs)
+        return true
+      } catch {}
+    }
+    return false
+  }
+
+  let itemRow: typeof schema.replaceItems.$inferSelect | undefined
+  const explicitItemId = Number(body.item_id)
+  if (Number.isInteger(explicitItemId) && explicitItemId > 0) {
+    const [found] = await db.select().from(schema.replaceItems).where(eq(schema.replaceItems.id, explicitItemId))
+    if (!found || found.projectId !== id) return notFound(c, '所选商品/服装不存在')
+    itemRow = found
+    if (!itemRow.thumbPath) {
+      const thumbsDir = path.join(STORAGE_ROOT, 'replace', String(id), 'thumbs')
+      const thumbAbs = path.join(thumbsDir, `item_draw_${itemRow.id}_${Date.now()}.jpg`)
+      if (await cropFromAnchorFrame(thumbAbs)) {
+        await db.update(schema.replaceItems)
+          .set({ thumbPath: toRelPath(thumbAbs), updatedAt: ts })
+          .where(eq(schema.replaceItems.id, itemRow.id))
+        const [reloaded] = await db.select().from(schema.replaceItems).where(eq(schema.replaceItems.id, itemRow.id))
+        itemRow = reloaded
+      }
+    }
+  } else {
+    const itemType = normalizeItemType(body.item_type)
+    const newName = String(body.new_name || '').trim().slice(0, 60)
+      || (itemType === 'wardrobe' ? `换装服装 ${Date.now() % 1000}` : `商品道具 ${Date.now() % 1000}`)
+    const boundCharId = Number.isInteger(Number(body.bound_character_id)) && Number(body.bound_character_id) > 0
+      ? Number(body.bound_character_id)
+      : null
+    let thumbRel: string | null = seg.keyframePath
+    const thumbsDir = path.join(STORAGE_ROOT, 'replace', String(id), 'thumbs')
+    const thumbAbs = path.join(thumbsDir, `item_draw_${Date.now()}.jpg`)
+    if (await cropFromAnchorFrame(thumbAbs)) thumbRel = toRelPath(thumbAbs)
+
+    itemRow = db.insert(schema.replaceItems).values({
+      projectId: id,
+      itemType,
+      name: newName,
+      thumbPath: thumbRel,
+      originalDescription: String(body.original_description || '').trim(),
+      boundCharacterId: boundCharId,
+      appearancesJson: JSON.stringify([{
+        episodeId: segEp?.id ?? seg.episodeId ?? undefined,
+        episodeNo: segEp?.episodeNo ?? undefined,
+        segmentId: seg.id,
+        segmentIdx: seg.idx,
+        orientation: 'front',
+        screenPosition,
+        bbox,
+        anchorTimeSec,
+      }]),
+      replaceEnabled: true,
+      createdAt: ts,
+      updatedAt: ts,
+    }).returning().get()
+  }
+
+  const itemBindings = parseJsonSafe<ReplaceSegmentItemBinding[]>(seg.itemBindingsJson, [])
+  const existingIdx = itemBindings.findIndex(b => b.itemId === itemRow!.id)
+  const nextBinding: ReplaceSegmentItemBinding = {
+    itemId: itemRow!.id,
+    screenPosition,
+    originalDescription: String(body.original_description || itemRow!.originalDescription || '').trim() || undefined,
+    bbox,
+    anchorTimeSec,
+    disabled: false,
+  }
+  if (existingIdx >= 0) itemBindings[existingIdx] = nextBinding
+  else itemBindings.push(nextBinding)
+
+  await db.update(schema.replaceSegments)
+    .set({ itemBindingsJson: JSON.stringify(itemBindings), updatedAt: ts })
+    .where(eq(schema.replaceSegments.id, sid))
+
+  const [updatedSeg] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+  return success(c, {
+    segment: formatSegment(updatedSeg),
+    item: formatItem(itemRow!),
   })
 })
 
@@ -1965,6 +2452,494 @@ app.post('/:id/export', async (c) => {
 
   void executeExportProject(id, ep.id, includeZip).catch(() => {})
   return success(c, { started: true, episode_id: ep.id })
+})
+
+// ─── 独立「视频翻译与字幕」SeedAudio 1.5 全自动翻配接口 ───
+
+function sanitizeGlossaries(raw: unknown): ReplaceGlossaryItem[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((g: any) => g && typeof g.source === 'string' && g.source.trim())
+    .slice(0, 100)
+    .map((g: any) => ({
+      source: String(g.source).trim().slice(0, 80),
+      target: String(g.target || '').trim().slice(0, 120),
+    }))
+}
+
+function sanitizeDubCues(raw: unknown): ReplaceDubCue[] {
+  if (!Array.isArray(raw)) return []
+  const list: ReplaceDubCue[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const startSec = Math.max(0, Number((item as any).startSec ?? (item as any).start_sec ?? 0))
+    const rawEnd = Number((item as any).endSec ?? (item as any).end_sec ?? startSec + 1)
+    const endSec = Math.max(startSec + 0.05, Number.isFinite(rawEnd) ? rawEnd : startSec + 1)
+    const sourceText = String((item as any).sourceText ?? (item as any).source_text ?? '').trim()
+    const targetText = String((item as any).targetText ?? (item as any).target_text ?? '').trim()
+    if (!sourceText && !targetText) continue
+    list.push({
+      index: list.length + 1,
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+      sourceText,
+      targetText,
+    })
+  }
+  return list
+    .sort((a, b) => a.startSec - b.startSec)
+    .map((c, idx) => ({ ...c, index: idx + 1 }))
+}
+
+app.post('/:id/dubs', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '项目不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  let ep: typeof schema.replaceEpisodes.$inferSelect
+  try {
+    ep = await resolveEpisodeForProject(id, body.episode_id)
+  } catch (err: any) {
+    return notFound(c, err?.message || '剧集不存在')
+  }
+
+  const sourceOverride = typeof body.source_video_override_url === 'string' && body.source_video_override_url.trim()
+    ? body.source_video_override_url.trim()
+    : undefined
+
+  if (!sourceOverride && (!ep.sourcePath || !fs.existsSync(toAbsPath(ep.sourcePath)))) {
+    return badRequest(c, '请先上传本集原片视频后再发起 AI 自动翻译配音')
+  }
+
+  const langOpt = resolveDubLanguageOption(body.target_language || 'en')
+  const dialogueEnhancement = normalizeDialogueEnhancement(body.dialogue_enhancement)
+  const glossaries = sanitizeGlossaries(body.glossaries)
+  const requestedAudioConfigId = Number.isInteger(Number(body.audio_config_id)) && Number(body.audio_config_id) > 0
+    ? Number(body.audio_config_id)
+    : undefined
+  const ts = now()
+
+  // 若传入了术语表或指定了音频模型线路，同步沉淀到项目设置中供后续集数共享
+  if (Array.isArray(body.glossaries) || requestedAudioConfigId) {
+    const curSettings = parseReplaceSettings(project.settingsJson)
+    const nextSettings = {
+      ...curSettings,
+      ...(Array.isArray(body.glossaries) ? { translationGlossary: glossaries } : {}),
+      ...(requestedAudioConfigId ? { audioConfigId: requestedAudioConfigId } : {}),
+    }
+    await db.update(schema.replaceProjects)
+      .set({ settingsJson: JSON.stringify(nextSettings), updatedAt: ts })
+      .where(eq(schema.replaceProjects.id, id))
+  }
+
+  const existingDubs = await db.select().from(schema.replaceDubs)
+    .where(and(
+      eq(schema.replaceDubs.projectId, id),
+      eq(schema.replaceDubs.episodeId, ep.id),
+      eq(schema.replaceDubs.targetLanguage, langOpt.code),
+    ))
+
+  let dubRow: typeof schema.replaceDubs.$inferSelect
+  if (existingDubs.length > 0) {
+    const targetId = existingDubs[0].id
+    await db.update(schema.replaceDubs)
+      .set({
+        languageLabel: langOpt.label,
+        status: 'pending',
+        dialogueEnhancement,
+        glossariesJson: JSON.stringify(glossaries),
+        errorMsg: null,
+        updatedAt: ts,
+      })
+      .where(eq(schema.replaceDubs.id, targetId))
+    const [refetched] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, targetId))
+    dubRow = refetched
+  } else {
+    dubRow = db.insert(schema.replaceDubs).values({
+      projectId: id,
+      episodeId: ep.id,
+      targetLanguage: langOpt.code,
+      languageLabel: langOpt.label,
+      status: 'pending',
+      dialogueEnhancement,
+      glossariesJson: JSON.stringify(glossaries),
+      cuesJson: '[]',
+      subtitleMode: 'target_only',
+      subtitlePreset: 'comic_cinema',
+      subtitleScale: 1.0,
+      createdAt: ts,
+      updatedAt: ts,
+    }).returning().get()
+  }
+
+  if (body.sync === true) {
+    try {
+      const finished = await runEpisodeVideoDubbing({
+        projectId: id,
+        episodeId: ep.id,
+        dubId: dubRow.id,
+        audioConfigId: requestedAudioConfigId,
+        sourceVideoOverrideUrl: sourceOverride,
+      })
+      return success(c, { completed: true, dub: formatDub(finished) })
+    } catch (err: any) {
+      return badRequest(c, err?.message || '自动翻译配音失败')
+    }
+  }
+
+  void runEpisodeVideoDubbing({
+    projectId: id,
+    episodeId: ep.id,
+    dubId: dubRow.id,
+    audioConfigId: requestedAudioConfigId,
+    sourceVideoOverrideUrl: sourceOverride,
+  }).catch(() => {})
+
+  return created(c, { started: true, dub: formatDub(dubRow) })
+})
+
+app.patch('/:id/dubs/:dubId', async (c) => {
+  const id = Number(c.req.param('id'))
+  const dubId = Number(c.req.param('dubId'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '项目不存在')
+  const [dub] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
+  if (!dub || dub.projectId !== id) return notFound(c, '译制轨不存在')
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, dub.episodeId))
+
+  const body = await c.req.json().catch(() => ({}))
+  const cues = Array.isArray(body.cues)
+    ? sanitizeDubCues(body.cues)
+    : parseJsonSafe<ReplaceDubCue[]>(dub.cuesJson, [])
+  const subtitleMode = body.subtitle_mode !== undefined
+    ? normalizeSubtitleMode(body.subtitle_mode)
+    : normalizeSubtitleMode(dub.subtitleMode)
+  const subtitlePreset = body.subtitle_preset !== undefined
+    ? normalizeSubtitlePreset(body.subtitle_preset)
+    : normalizeSubtitlePreset(dub.subtitlePreset)
+  const subtitleScale = body.subtitle_scale !== undefined && Number.isFinite(Number(body.subtitle_scale))
+    ? Math.min(1.6, Math.max(0.65, Number(body.subtitle_scale)))
+    : (Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : 1.0)
+  const marginVPct = body.margin_v_pct === null
+    ? null
+    : (body.margin_v_pct !== undefined && Number.isFinite(Number(body.margin_v_pct))
+      ? Math.min(35, Math.max(3, Number(body.margin_v_pct)))
+      : dub.marginVPct)
+  const dialogueEnhancement = body.dialogue_enhancement !== undefined
+    ? normalizeDialogueEnhancement(body.dialogue_enhancement)
+    : normalizeDialogueEnhancement(dub.dialogueEnhancement)
+  const glossaries = Array.isArray(body.glossaries)
+    ? sanitizeGlossaries(body.glossaries)
+    : parseJsonSafe<ReplaceGlossaryItem[]>(dub.glossariesJson, [])
+
+  const langOpt = resolveDubLanguageOption(dub.targetLanguage)
+  const subArtifacts = await writeDubSubtitleArtifacts({
+    projectId: id,
+    episodeId: dub.episodeId,
+    dubId,
+    targetLanguage: dub.targetLanguage,
+    title: `${project.title} - ${ep?.title || 'EP'} (${langOpt.shortLabel})`,
+    width: ep?.width || project.width || 1280,
+    height: ep?.height || project.height || 720,
+    cues,
+    subtitleMode,
+    subtitlePreset,
+    subtitleScale,
+    marginVPct,
+  })
+
+  const ts = now()
+  await db.update(schema.replaceDubs)
+    .set({
+      cuesJson: JSON.stringify(cues),
+      subtitleMode,
+      subtitlePreset,
+      subtitleScale,
+      marginVPct,
+      dialogueEnhancement,
+      glossariesJson: JSON.stringify(glossaries),
+      sourceSrtPath: subArtifacts.sourceSrtPath,
+      targetSrtPath: subArtifacts.targetSrtPath,
+      assPath: subArtifacts.assPath,
+      updatedAt: ts,
+    })
+    .where(eq(schema.replaceDubs.id, dubId))
+
+  const [updated] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
+  return success(c, formatDub(updated))
+})
+
+async function executeExportDubVideo(projectId: number, dubId: number) {
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, projectId))
+  if (!project) throw new Error('项目不存在')
+  const [dub] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
+  if (!dub || dub.projectId !== projectId) throw new Error('译制轨不存在')
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, dub.episodeId))
+  if (!ep || !ep.sourcePath || !fs.existsSync(toAbsPath(ep.sourcePath))) {
+    throw new Error('原片视频不存在，无法导出译制成片')
+  }
+  if (!dub.dubbedAudioPath || !fs.existsSync(toAbsPath(dub.dubbedAudioPath))) {
+    throw new Error('译制音轨尚未生成，请先执行 AI 自动翻译配音')
+  }
+
+  const ctl = startProjectJobToken(projectId)
+  const langOpt = resolveDubLanguageOption(dub.targetLanguage)
+  const subtitleMode = normalizeSubtitleMode(dub.subtitleMode)
+  const subtitlePreset = normalizeSubtitlePreset(dub.subtitlePreset)
+  const subtitleScale = Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : 1.0
+  const cues = parseJsonSafe<ReplaceDubCue[]>(dub.cuesJson, [])
+
+  await setProjectJobIfActive(projectId, ctl.token, {
+    type: 'dub_export',
+    status: 'running',
+    progress: 25,
+    episodeId: ep.id,
+    message: subtitleMode === 'off'
+      ? `正在混流 ${ep.title} · ${langOpt.label} 译制音轨…`
+      : `正在烧录 ${ep.title} · ${langOpt.label} 字幕并混流译制音轨…`,
+    updatedAt: now(),
+  })
+
+  try {
+    const subArtifacts = await writeDubSubtitleArtifacts({
+      projectId,
+      episodeId: ep.id,
+      dubId,
+      targetLanguage: dub.targetLanguage,
+      title: `${project.title} - ${ep.title} (${langOpt.shortLabel})`,
+      width: ep.width || project.width || 1280,
+      height: ep.height || project.height || 720,
+      cues,
+      subtitleMode,
+      subtitlePreset,
+      subtitleScale,
+      marginVPct: dub.marginVPct,
+    })
+
+    const exportDir = path.join(STORAGE_ROOT, 'replace', String(projectId), `ep_${ep.id}`, 'export')
+    await fsp.mkdir(exportDir, { recursive: true })
+    const safeLang = dub.targetLanguage.replace(/[^a-z0-9_-]/gi, '') || 'dub'
+    const outAbs = path.join(exportDir, `dub_${safeLang}_ep${ep.episodeNo}_${Date.now()}.mp4`)
+
+    const eraseConfig = parseSubtitleEraseConfig(
+      ep.subtitleEraseJson,
+      Number(ep.height || project.height || 720) > Number(ep.width || project.width || 1280),
+    )
+
+    await muxDubAudioAndBurnSubtitles({
+      absSourceVideo: toAbsPath(ep.sourcePath),
+      absDubAudio: toAbsPath(dub.dubbedAudioPath),
+      absAssPath: subtitleMode !== 'off' && subArtifacts.assPath ? toAbsPath(subArtifacts.assPath) : null,
+      eraseConfig,
+      cues,
+      totalDurationSec: ep.durationSec,
+      absOutputMp4: outAbs,
+    })
+
+    if (ctl.isCancelled()) return { dubbed_video_path: null }
+
+    const outRel = toRelPath(outAbs)
+    const ts = now()
+    await db.update(schema.replaceDubs)
+      .set({
+        dubbedVideoPath: outRel,
+        sourceSrtPath: subArtifacts.sourceSrtPath,
+        targetSrtPath: subArtifacts.targetSrtPath,
+        assPath: subArtifacts.assPath,
+        updatedAt: ts,
+      })
+      .where(eq(schema.replaceDubs.id, dubId))
+
+    await db.update(schema.replaceEpisodes)
+      .set({ exportPath: outRel, updatedAt: ts })
+      .where(eq(schema.replaceEpisodes.id, ep.id))
+
+    await setProjectJobIfActive(projectId, ctl.token, {
+      type: 'dub_export',
+      status: 'completed',
+      progress: 100,
+      episodeId: ep.id,
+      message: `${ep.title} · ${langOpt.label} 译制成片 MP4 导出完成`,
+      updatedAt: ts,
+    })
+
+    const [updated] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
+    return { dubbed_video_path: outRel, dub: formatDub(updated) }
+  } catch (err: any) {
+    await setProjectJobIfActive(projectId, ctl.token, {
+      type: 'dub_export',
+      status: 'failed',
+      progress: 0,
+      episodeId: ep.id,
+      message: `${langOpt.label} 译制成片导出失败`,
+      error: err?.message || String(err),
+      updatedAt: now(),
+    })
+    throw err
+  }
+}
+
+app.post('/:id/dubs/:dubId/export', async (c) => {
+  const id = Number(c.req.param('id'))
+  const dubId = Number(c.req.param('dubId'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '项目不存在')
+  const [dub] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
+  if (!dub || dub.projectId !== id) return notFound(c, '译制轨不存在')
+  const body = await c.req.json().catch(() => ({}))
+
+  if (body.sync === true) {
+    try {
+      const res = await executeExportDubVideo(id, dubId)
+      return success(c, res)
+    } catch (err: any) {
+      return badRequest(c, err?.message || '译制成片导出失败')
+    }
+  }
+
+  void executeExportDubVideo(id, dubId).catch(() => {})
+  return success(c, { started: true, dub_id: dubId })
+})
+
+app.get('/:id/dubs/:dubId/subtitle-file', async (c) => {
+  const id = Number(c.req.param('id'))
+  const dubId = Number(c.req.param('dubId'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '项目不存在')
+  const [dub] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
+  if (!dub || dub.projectId !== id) return notFound(c, '译制轨不存在')
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, dub.episodeId))
+
+  const fmt = c.req.query('format') === 'ass' ? 'ass' : 'srt'
+  const rawTrack = c.req.query('track')
+  const track: 'target' | 'source' | 'bilingual' =
+    rawTrack === 'source' || rawTrack === 'bilingual' ? rawTrack : 'target'
+  const cues = parseJsonSafe<ReplaceDubCue[]>(dub.cuesJson, [])
+  const safeLang = dub.targetLanguage.replace(/[^a-z0-9_-]/gi, '') || 'dub'
+  const langOpt = resolveDubLanguageOption(dub.targetLanguage)
+
+  let content = ''
+  if (fmt === 'ass') {
+    const mode = track === 'bilingual' ? 'bilingual' : 'target_only'
+    content = buildAssForDub({
+      cues,
+      subtitleMode: mode,
+      subtitlePreset: normalizeSubtitlePreset(dub.subtitlePreset),
+      subtitleScale: Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : 1.0,
+      marginVPct: dub.marginVPct,
+      width: ep?.width || project.width || 1280,
+      height: ep?.height || project.height || 720,
+      title: `${project.title} - ${ep?.title || 'EP'} (${langOpt.shortLabel})`,
+    })
+  } else {
+    content = buildSrtForTrack(cues, track)
+  }
+
+  const filename = `ep${ep?.episodeNo || 1}_${safeLang}_${track}.${fmt}`
+  return new Response(content, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+    },
+  })
+})
+
+app.delete('/:id/dubs/:dubId', async (c) => {
+  const id = Number(c.req.param('id'))
+  const dubId = Number(c.req.param('dubId'))
+  const [dub] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
+  if (!dub || dub.projectId !== id) return notFound(c, '译制轨不存在')
+
+  const rels = [
+    dub.dubbedAudioPath,
+    dub.dubbedVideoPath,
+    dub.sourceSrtPath,
+    dub.targetSrtPath,
+    dub.assPath,
+  ].filter((p): p is string => Boolean(p))
+  for (const rel of rels) {
+    await fsp.rm(toAbsPath(rel), { force: true }).catch(() => {})
+  }
+  await db.delete(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
+  return success(c, { deleted: true })
+})
+
+// ─── 原片硬字幕 AI 抽帧检测与擦除框配置 ───
+
+app.post('/:id/episodes/:eid/detect-subtitles', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+  if (!ep || ep.projectId !== id) return notFound(c, '剧集不存在')
+  if (!ep.sourcePath || !fs.existsSync(toAbsPath(ep.sourcePath))) {
+    return badRequest(c, '请先上传本集原片视频后再检测原片硬字幕')
+  }
+
+  // 若本集已有译制轨，复用其对白时间轴以精准抽帧
+  const epDubs = await db.select().from(schema.replaceDubs)
+    .where(and(eq(schema.replaceDubs.projectId, id), eq(schema.replaceDubs.episodeId, eid)))
+  const cues: ReplaceDubCue[] = []
+  for (const d of epDubs) {
+    const parsed = parseJsonSafe<ReplaceDubCue[]>(d.cuesJson, [])
+    if (parsed.length > cues.length) {
+      cues.splice(0, cues.length, ...parsed)
+    }
+  }
+
+  try {
+    const result = await detectEpisodeHardSubtitles({
+      projectId: id,
+      episodeId: eid,
+      cues,
+    })
+    return success(c, {
+      subtitle_erase: result.config,
+      recommended_margin_v_pct: result.recommendedMarginVPct,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '原片硬字幕视觉检测失败')
+  }
+})
+
+app.patch('/:id/episodes/:eid/subtitle-erase', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+  if (!ep || ep.projectId !== id) return notFound(c, '剧集不存在')
+
+  const body = await c.req.json().catch(() => ({}))
+  const isPortrait = Number(ep.height || 0) > Number(ep.width || 0)
+  const cur = parseSubtitleEraseConfig(ep.subtitleEraseJson, isPortrait)
+
+  const nextMode: ReplaceSubtitleEraseMode =
+    body.mode === 'delogo' || body.mode === 'frosted_bar' || body.mode === 'off'
+      ? body.mode
+      : cur.mode
+  const nextBox = body.box && typeof body.box === 'object'
+    ? normalizeSubtitleEraseBox({ ...cur.box, ...body.box }, isPortrait)
+    : cur.box
+  const nextOnlyDuringCues = typeof body.only_during_cues === 'boolean'
+    ? body.only_during_cues
+    : cur.onlyDuringCues
+
+  const nextConfig = {
+    ...cur,
+    detectStatus: 'manual' as const,
+    mode: nextMode,
+    onlyDuringCues: nextOnlyDuringCues,
+    box: nextBox,
+  }
+
+  await db.update(schema.replaceEpisodes)
+    .set({ subtitleEraseJson: JSON.stringify(nextConfig), updatedAt: now() })
+    .where(eq(schema.replaceEpisodes.id, eid))
+
+  return success(c, {
+    subtitle_erase: nextConfig,
+    recommended_margin_v_pct: computeRecommendedMarginVPct(nextBox),
+  })
 })
 
 export default app
