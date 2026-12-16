@@ -33,3 +33,11 @@ test('electron-builder config excludes curated-media and includes custom Windows
   assert.doesNotMatch(nsh, /^\s*Var\s+/m, 'NSIS macros shared between installer and uninstaller must not declare Var')
   assert.doesNotMatch(nsh, /\$installationDir\b/, 'must not reference $installationDir before its declaration in installUtil.nsh')
 })
+
+test('desktop/build/backend.mjs contains zero async __esm top-level await wrappers', () => {
+  const bundlePath = new URL('../build/backend.mjs', import.meta.url)
+  if (!fs.existsSync(bundlePath)) return
+  const code = fs.readFileSync(bundlePath, 'utf8')
+  const matches = [...code.matchAll(/__esm\(\{async\s*"([^"]+)"/g)].map(m => m[1])
+  assert.deepEqual(matches, [], `async __esm wrappers can deadlock on circular imports: ${matches.join(', ')}`)
+})

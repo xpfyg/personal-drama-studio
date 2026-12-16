@@ -19,6 +19,7 @@ const DESKTOP = path.resolve(__dirname, '..')
 const REPO_ROOT = path.resolve(DESKTOP, '..')
 const SKILLS_SRC = path.join(REPO_ROOT, '.agents', 'skills')
 const README_TEMPLATE = path.join(DESKTOP, 'assets', 'release-repo-README.md')
+const README_MEDIA_SRC = path.join(DESKTOP, 'assets', 'release-media')
 
 function cleanToken(raw) {
   return String(raw || '')
@@ -162,14 +163,26 @@ export function syncReleaseSkills(options = {}) {
       filter: (src) => !isIgnoredEntry(path.basename(src)),
     })
 
-    // 2. 按需同步 README.md
+    // 2. 按需同步 README.md 及其配图资源（assets/）
     const destReadme = path.join(tmpDir, 'README.md')
-    if ((syncReadme || !fs.existsSync(destReadme)) && fs.existsSync(README_TEMPLATE)) {
+    const shouldSyncReadme = syncReadme || !fs.existsSync(destReadme)
+    if (shouldSyncReadme && fs.existsSync(README_TEMPLATE)) {
       fs.copyFileSync(README_TEMPLATE, destReadme)
+    }
+    const destMedia = path.join(tmpDir, 'assets')
+    const shouldSyncMedia = shouldSyncReadme && fs.existsSync(README_MEDIA_SRC)
+    if (shouldSyncMedia) {
+      fs.rmSync(destMedia, { recursive: true, force: true })
+      fs.cpSync(README_MEDIA_SRC, destMedia, {
+        recursive: true,
+        force: true,
+        filter: (src) => !isIgnoredEntry(path.basename(src)),
+      })
     }
 
     const addPaths = ['.agents/skills']
-    if (syncReadme || !fs.existsSync(destReadme)) addPaths.push('README.md')
+    if (shouldSyncReadme) addPaths.push('README.md')
+    if (shouldSyncMedia) addPaths.push('assets')
     execFileSync('git', ['add', '-A', ...addPaths], { cwd: tmpDir, stdio: 'pipe' })
 
     const status = execFileSync('git', ['status', '--porcelain'], { cwd: tmpDir, encoding: 'utf8' }).trim()

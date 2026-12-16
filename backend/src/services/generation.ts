@@ -20,7 +20,6 @@ import { calculateFiremuxImageCost, calculateFiremuxVideoCost, isFiremuxBaseUrl,
 import { signPublicStaticUrl } from '../middleware/auth.js'
 import { buildChannelKey, defaultConcurrencyLimit, isChannelTaskActive, scheduleChannelTask } from './task-queue.js'
 import { logTaskError, logTaskPayload, logTaskProgress, logTaskStart, logTaskSuccess, logTaskWarn, redactUrl } from '../utils/task-logger.js'
-import { generateStoryboardSheet, triggerAutoStoryboardPromptRewrite } from './storyboard-pipeline.js'
 
 type TaskType = 'image' | 'video'
 
@@ -666,27 +665,37 @@ export async function writeBackImageAssets(record: SysTaskRecord, localPath: str
       else if (frameType === 'blocking') sbUpdate.blockingImage = localPath
       else sbUpdate.composedImage = localPath
       await db.update(schema.storyboards).set(sbUpdate).where(eq(schema.storyboards.id, record.storyboardId))
+      const sbId = record.storyboardId
       // 站位骨架图（图2）落盘后，若开启了联动绘制分镜故事板，自动接力生成图1 叙事多格分镜故事板
       if (frameType === 'blocking' && params.autoGenerateStoryboard === true) {
-        void generateStoryboardSheet(record.storyboardId, {
-          model: record.model || undefined,
-          configId: record.configId ?? undefined,
-          autoRewritePrompt: params.autoRewritePrompt !== false,
-          visionModel: params.visionModel,
-          visionConfigId: params.visionConfigId,
-        }).catch((err: any) => {
-          logTaskError('ImageTask', 'blocking-chain-storyboard-failed', {
-            storyboardId: record.storyboardId,
-            error: err?.message,
+        void import('./storyboard-pipeline.js')
+          .then(({ generateStoryboardSheet }) => generateStoryboardSheet(sbId, {
+            model: record.model || undefined,
+            configId: record.configId ?? undefined,
+            autoRewritePrompt: params.autoRewritePrompt !== false,
+            visionModel: params.visionModel,
+            visionConfigId: params.visionConfigId,
+          }))
+          .catch((err: any) => {
+            logTaskError('ImageTask', 'blocking-chain-storyboard-failed', {
+              storyboardId: sbId,
+              error: err?.message,
+            })
           })
-        })
       }
       // 故事板成图落盘后，若开启了自动重写提示词，立即异步接力调用 VLM 看图精写高密度 video_prompt
       if (frameType === 'composed' && params.autoRewritePrompt === true) {
-        void triggerAutoStoryboardPromptRewrite(record.storyboardId, {
-          model: params.visionModel,
-          configId: params.visionConfigId,
-        })
+        void import('./storyboard-pipeline.js')
+          .then(({ triggerAutoStoryboardPromptRewrite }) => triggerAutoStoryboardPromptRewrite(sbId, {
+            model: params.visionModel,
+            configId: params.visionConfigId,
+          }))
+          .catch((err: any) => {
+            logTaskError('ImageTask', 'auto-rewrite-prompt-failed', {
+              storyboardId: sbId,
+              error: err?.message,
+            })
+          })
       }
     }
   }

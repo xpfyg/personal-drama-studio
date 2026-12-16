@@ -83,6 +83,38 @@ jobs:
         working-directory: desktop
         run: npm run dist:win
 
+      - name: Smoke-test packaged Windows backend /api/v1/health
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "desktop/release/win-unpacked/TuotuDrama.exe"
+          $entry = Resolve-Path "desktop/release/win-unpacked/resources/app.asar"
+          $backendEntry = Join-Path $entry.Path "build\backend.mjs"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "tuotu-smoke-win"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $env:ELECTRON_RUN_AS_NODE = "1"
+          $env:PORT = "45689"
+          $env:HUOBAO_DESKTOP = "1"
+          $env:HUOBAO_DATA_DIR = Join-Path $tmpDir "data"
+          $env:SQLITE_PATH = Join-Path $tmpDir "data\huobao.sqlite3"
+          $env:WORKSPACE_PATH = Join-Path $tmpDir "workspace"
+          $env:FRONTEND_DIST = (Resolve-Path "desktop/release/win-unpacked/resources/frontend").Path
+          $proc = Start-Process -FilePath $exe.Path -ArgumentList "`"$backendEntry`"" -PassThru -NoNewWindow
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($proc.HasExited) { throw "Packaged Windows backend exited prematurely with code $($proc.ExitCode)" }
+              try {
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:45689/api/v1/health" -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) { $ok = $true; break }
+              } catch {}
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $ok) { throw "Packaged Windows backend failed to respond on /api/v1/health within 15s" }
+            Write-Host "Packaged Windows backend /api/v1/health 200 OK ✓"
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
       - name: Stage Windows installer & stable download alias
         shell: pwsh
         run: |
@@ -213,6 +245,37 @@ jobs:
           else
             npx electron-builder --mac
           fi
+
+      - name: Smoke-test packaged macOS backend /api/v1/health
+        run: |
+          set -euo pipefail
+          APP_BIN="desktop/release/mac-arm64/TuotuDrama.app/Contents/MacOS/TuotuDrama"
+          RES_DIR="desktop/release/mac-arm64/TuotuDrama.app/Contents/Resources"
+          TMP_DIR="${RUNNER_TEMP}/tuotu-smoke-mac"
+          mkdir -p "${TMP_DIR}"
+          ELECTRON_RUN_AS_NODE=1 \
+            PORT=45689 \
+            HUOBAO_DESKTOP=1 \
+            HUOBAO_DATA_DIR="${TMP_DIR}/data" \
+            SQLITE_PATH="${TMP_DIR}/data/huobao.sqlite3" \
+            WORKSPACE_PATH="${TMP_DIR}/workspace" \
+            FRONTEND_DIST="$(cd "${RES_DIR}/frontend" && pwd)" \
+            "${APP_BIN}" "$(cd "${RES_DIR}" && pwd)/app.asar/build/backend.mjs" &
+          PID=$!
+          trap 'kill "${PID}" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if ! kill -0 "${PID}" 2>/dev/null; then
+              echo "Packaged macOS backend exited prematurely"
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:45689/api/v1/health >/dev/null 2>&1; then
+              echo "Packaged macOS backend /api/v1/health 200 OK ✓"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "Packaged macOS backend failed to respond on /api/v1/health within 15s"
+          exit 1
 
       - name: Stage macOS installers, updater ZIPs & stable download aliases
         run: |

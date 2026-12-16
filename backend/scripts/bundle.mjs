@@ -37,6 +37,15 @@ await build({
   logLevel: 'info',
 })
 
+const bundledServer = fs.readFileSync(outfile, 'utf8')
+const asyncServerModules = [...bundledServer.matchAll(/__esm\(\{async\s*"([^"]+)"/g)].map(m => m[1])
+if (asyncServerModules.length > 0) {
+  throw new Error(
+    `server.mjs 检测到顶层 await 导致的异步 __esm 模块包装 (${asyncServerModules.join(', ')})，`
+    + '存在循环依赖静默死锁风险，请移除相关模块顶层 await 改为显式启动函数调用',
+  )
+}
+
 // 同步构建单文件独立 CLI（pds.mjs）
 await build({
   entryPoints: [path.resolve(__dirname, '../src/cli/pds.ts')],

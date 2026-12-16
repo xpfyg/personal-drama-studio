@@ -51,6 +51,16 @@ if (!enableSourcemap) {
   fs.rmSync(`${backendOutfile}.map`, { force: true })
 }
 
+// 打包期硬门禁：禁止出现 esbuild async __esm 顶层 await 包装，防止循环依赖触发启动静默死锁
+const bundledBackend = fs.readFileSync(backendOutfile, 'utf8')
+const asyncEsmModules = [...bundledBackend.matchAll(/__esm\(\{async\s*"([^"]+)"/g)].map(m => m[1])
+if (asyncEsmModules.length > 0) {
+  throw new Error(
+    `backend.mjs 检测到顶层 await 导致的异步 __esm 模块包装 (${asyncEsmModules.join(', ')})，`
+    + '存在循环依赖静默死锁风险，请移除相关模块顶层 await 改为显式启动函数调用',
+  )
+}
+
 // 单文件独立 CLI（零原生依赖），供安装包用户外部 Agent 免源码调用
 await build({
   entryPoints: [path.resolve(__dirname, '../../backend/src/cli/pds.ts')],

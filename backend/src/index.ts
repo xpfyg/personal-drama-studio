@@ -39,6 +39,7 @@ import { registerInternalAppFetch } from './services/pds-client.js'
 import { recoverStaleAssistantSessions } from './services/assistant-runner.js'
 import { DATA_ROOT } from './utils/paths.js'
 import { writeRuntimeManifest } from './utils/runtime-manifest.js'
+import { ensureStartupMysqlImport } from './db/index.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // 兼容 tsx src/index.ts（上两级）与 node dist/entry/server.mjs（上三级）两种运行深度
@@ -113,22 +114,55 @@ app.use('*', serveStatic({ root: distPath }))
 app.get('*', serveStatic({ root: distPath, path: 'index.html' }))
 
 const port = Number(process.env.PORT || 5679)
-console.log(`🚀 Tuotu Drama Studio server on http://localhost:${port}`)
+const isDesktop = process.env.HUOBAO_DESKTOP === '1'
+let serverListening = false
 
-serve({ fetch: app.fetch, port }, (info) => {
-  writeRuntimeManifest({
-    port: info?.port || port,
-    dataDir: DATA_ROOT,
-    version: process.env.HUOBAO_VERSION || undefined,
-    mode: process.env.HUOBAO_DESKTOP === '1' ? 'desktop' : 'server',
+process.on('uncaughtException', (err) => {
+  console.error('[backend uncaughtException]', err)
+  if (!serverListening) process.exit(1)
+})
+process.on('unhandledRejection', (reason) => {
+  console.error('[backend unhandledRejection]', reason)
+  if (!serverListening) process.exit(1)
+})
+
+async function bootstrapServer() {
+  await ensureStartupMysqlImport()
+  console.log(`🚀 Tuotu Drama Studio server on http://localhost:${port}`)
+
+  const server = serve(
+    {
+      fetch: app.fetch,
+      port,
+      ...(isDesktop ? { hostname: '127.0.0.1' } : {}),
+    },
+    (info) => {
+      serverListening = true
+      writeRuntimeManifest({
+        port: info?.port || port,
+        dataDir: DATA_ROOT,
+        version: process.env.HUOBAO_VERSION || undefined,
+        mode: isDesktop ? 'desktop' : 'server',
+      })
+      // 端口就绪后在后台恢复中断任务，避免上游网络探测阻塞桌面端 /api/v1/health 首屏加载
+      void (async () => {
+        await recoverStaleAssistantSessions()
+        await resumeInterruptedTasks()
+        await resumeInterruptedVideoChains()
+        await resumeInterruptedReplaceTasks()
+      })().catch((err) => {
+        console.error('⚠️ 启动后恢复中断任务异常:', err?.message || err)
+      })
+    },
+  )
+
+  server.on('error', (err) => {
+    console.error('[backend server error]', err)
+    if (!serverListening) process.exit(1)
   })
-  // 端口就绪后在后台恢复中断任务，避免上游网络探测阻塞桌面端 /api/v1/health 首屏加载
-  void (async () => {
-    await recoverStaleAssistantSessions()
-    await resumeInterruptedTasks()
-    await resumeInterruptedVideoChains()
-    await resumeInterruptedReplaceTasks()
-  })().catch((err) => {
-    console.error('⚠️ 启动后恢复中断任务异常:', err?.message || err)
-  })
+}
+
+bootstrapServer().catch((err) => {
+  console.error('[backend fatal startup error]', err)
+  process.exit(1)
 })

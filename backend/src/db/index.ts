@@ -31,8 +31,13 @@ export function initDb() {
 
 initDb()
 
-// MySQL 老用户一次性自动迁移：仅在显式配置 MySQL + 空库 + 无标记时触发（详见 mysql-import.ts 头注释）
-await maybeAutoImportMysql(sqlite, dbPath)
+/**
+ * MySQL 老用户一次性自动迁移入口：由服务端启动函数显式调用，避免模块顶层 await 导致 esbuild
+ * 将所有引用 db 的懒加载模块包装为 async __esm 并在循环依赖时引发 Promise 静默死锁。
+ */
+export async function ensureStartupMysqlImport(): Promise<void> {
+  await maybeAutoImportMysql(sqlite, dbPath)
+}
 
 /** better-sqlite3 的 lastInsertRowid 可能是 bigint，统一转 number */
 export function getInsertId(result: unknown) {
