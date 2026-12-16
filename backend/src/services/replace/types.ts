@@ -300,12 +300,12 @@ export function parseReplaceSettings(raw?: string | null): ReplaceProjectSetting
       rawRes === '480P' || rawRes === '1080P' ? rawRes : '720P'
     const translationGlossary: ReplaceGlossaryItem[] = Array.isArray(p.translationGlossary)
       ? p.translationGlossary
-        .filter((g: any) => g && typeof g.source === 'string' && g.source.trim())
-        .slice(0, 100)
         .map((g: any) => ({
-          source: String(g.source).trim().slice(0, 80),
-          target: String(g.target || '').trim().slice(0, 120),
+          source: String(g?.source ?? g?.src ?? '').trim().slice(0, 80),
+          target: String(g?.target ?? g?.dst ?? '').trim().slice(0, 120),
         }))
+        .filter((g: ReplaceGlossaryItem) => Boolean(g.source))
+        .slice(0, 100)
       : []
     return {
       maxSegmentSec,

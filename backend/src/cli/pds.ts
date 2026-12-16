@@ -1322,25 +1322,59 @@ function enrichDubPaths(dub: any) {
   }
 }
 
-function parseTranslateGlossary(flags: Record<string, string | boolean>): Array<{ src: string; dst: string }> | undefined {
-  const glossaryFile = flagStr(flags, 'glossary-file')
-  let raw: any
-  if (glossaryFile) {
-    raw = JSON.parse(fs.readFileSync(path.resolve(glossaryFile), 'utf8'))
-  } else if (flagStr(flags, 'glossary')) {
-    raw = flagJson(flags, 'glossary')
-  } else {
-    return undefined
+function parseGlossaryEntriesRaw(rawInput: string | unknown): Array<{ source: string; target: string }> {
+  let raw: unknown = rawInput
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim()
+    if (!trimmed) return []
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        raw = JSON.parse(trimmed)
+      } catch (err: any) {
+        throw new Error(`术语表 JSON 解析失败：${err?.message || err}`)
+      }
+    } else {
+      // 支持简写格式："林风=Ethan,苏晚=Elena" 或 "林风:Lin Feng;苏晚:Su Wan"
+      const pairs = trimmed
+        .split(/[,，;\n]+/)
+        .map(s => s.trim())
+        .filter(Boolean)
+      const list: Array<{ source: string; target: string }> = []
+      for (const pair of pairs) {
+        const m = pair.match(/^([^=:：=>]+?)\s*(?:=>|=|:|：)\s*(.*)$/)
+        if (!m) {
+          throw new Error(`无法解析术语条目「${pair}」，请使用 "原名=译名" 或 JSON 数组 [{"source":"林风","target":"Ethan"}]`)
+        }
+        const source = m[1].trim().slice(0, 80)
+        const target = m[2].trim().slice(0, 120)
+        if (source) list.push({ source, target })
+      }
+      return list.slice(0, 100)
+    }
   }
-  if (!Array.isArray(raw)) {
-    throw new Error('术语表必须是 JSON 数组，格式如 [{"src":"林风","dst":"Lin Feng"}]')
+  const arr = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : null)
+  if (!arr) {
+    throw new Error('术语表必须是 JSON 数组（如 [{"source":"林风","target":"Ethan"}]）或 "原名=译名,原名2=译名2" 简写')
   }
-  return raw
+  return arr
     .map((item: any) => ({
-      src: String(item?.src || '').trim(),
-      dst: String(item?.dst || '').trim(),
+      source: String(item?.source ?? item?.src ?? '').trim().slice(0, 80),
+      target: String(item?.target ?? item?.dst ?? '').trim().slice(0, 120),
     }))
-    .filter(item => item.src && item.dst)
+    .filter(item => Boolean(item.source))
+    .slice(0, 100)
+}
+
+function parseTranslateGlossary(flags: Record<string, string | boolean>): Array<{ source: string; target: string }> | undefined {
+  const glossaryFile = flagStr(flags, 'glossary-file')
+  if (glossaryFile) {
+    return parseGlossaryEntriesRaw(fs.readFileSync(path.resolve(glossaryFile), 'utf8'))
+  }
+  const rawStr = flagStr(flags, 'glossary')
+  if (rawStr) {
+    return parseGlossaryEntriesRaw(rawStr)
+  }
+  return undefined
 }
 
 async function resolveTranslateAudioConfigId(
@@ -1553,6 +1587,61 @@ async function handleTranslateCommand(
     return await client.request<any>('POST', `/replace/${projectId}/episodes`, {
       ...(title ? { title } : {}),
     })
+  }
+
+  if (sub === 'glossary') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const detail = await client.request<any>('GET', `/replace/${projectId}`)
+    const existingRaw = Array.isArray(detail?.project?.settings?.translationGlossary)
+      ? detail.project.settings.translationGlossary
+      : []
+    const existing = parseGlossaryEntriesRaw(existingRaw)
+
+    const shouldClear = flagBool(flags, 'clear')
+    const setFile = flagStr(flags, 'set-file')
+    const setRaw = flagStr(flags, 'set')
+    const addRaw = flagStr(flags, 'add')
+    const glossaryFromFlag = parseTranslateGlossary(flags)
+
+    if (!shouldClear && !setFile && !setRaw && !addRaw && !glossaryFromFlag) {
+      return {
+        project_id: projectId,
+        total: existing.length,
+        glossary: existing,
+      }
+    }
+
+    let nextGlossary: Array<{ source: string; target: string }>
+    if (shouldClear) {
+      nextGlossary = []
+    } else if (setFile || setRaw) {
+      const content = setFile ? fs.readFileSync(path.resolve(setFile), 'utf8') : setRaw!
+      nextGlossary = parseGlossaryEntriesRaw(content)
+    } else {
+      const incoming = addRaw ? parseGlossaryEntriesRaw(addRaw) : (glossaryFromFlag || [])
+      const merged = new Map<string, string>()
+      for (const item of existing) merged.set(item.source, item.target)
+      for (const item of incoming) merged.set(item.source, item.target)
+      nextGlossary = Array.from(merged.entries())
+        .slice(0, 100)
+        .map(([source, target]) => ({ source, target }))
+    }
+
+    const updated = await client.request<any>('PATCH', `/replace/${projectId}`, {
+      settings: { translationGlossary: nextGlossary },
+    })
+    const saved = Array.isArray(updated?.settings?.translationGlossary)
+      ? updated.settings.translationGlossary
+      : nextGlossary
+    return {
+      project_id: projectId,
+      updated: true,
+      total: saved.length,
+      glossary: saved,
+    }
   }
 
   if (sub === 'upload') {
@@ -2064,6 +2153,8 @@ function printHelp() {
   translate eraser-status                      查看路线 A（默认免安装）与路线 B（PP-OCRv4 + STTN AI 小模型）安装状态
   translate install-eraser [--wait]            一键安装下载路线 B（PP-OCRv4_det 4.5MB + STTN 63.2MB）独立环境与权重
   translate list | create --title <t> | get --project <id> | delete --project <id> | add-episode --project <id>
+  translate glossary --project <id> [--add '[{"source":"林风","target":"Ethan"}]' | --add "林风=Ethan,苏晚=Elena" | --set '<json>' | --clear]
+                                               查看或录入人名/专有名词到「全剧术语表」，跨集自动复用
   translate upload --project <id> [--episode <eid>] --file <mp4Path>
   translate detect-subtitles --project <id> [--episode <eid>]
                                                按 260-3400Hz 人声波段抽说话帧 + 视觉模型检测原片是否有硬字幕（有则默认开路线 A）

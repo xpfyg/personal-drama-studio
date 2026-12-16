@@ -31,4 +31,5 @@ test('electron-builder config excludes curated-media and includes custom Windows
   assert.match(nsh, /SetOutPath \$TEMP/)
   assert.match(nsh, /taskkill\.exe"\s+\/F\s+\/T\s+\/IM/)
   assert.doesNotMatch(nsh, /^\s*Var\s+/m, 'NSIS macros shared between installer and uninstaller must not declare Var')
+  assert.doesNotMatch(nsh, /\$installationDir\b/, 'must not reference $installationDir before its declaration in installUtil.nsh')
 })

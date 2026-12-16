@@ -8,7 +8,7 @@ description: >-
   若检测到火山 SeedAudio 1.5 可用则首推 Pre-lay 原声先行模式，并提前确认语速倍率与是否需要原生 BGM）。
   必须优先使用本地 `./pds ... --json` CLI，绝不使用浏览器点击替代后台流水线操作。
 metadata:
-  skill_version: "1.6.0"
+  skill_version: "1.6.1"
 ---
 
 # 拓途短剧工作台 Agent 接管手册（`./pds` CLI）
@@ -377,11 +377,12 @@ metadata:
 
 # 6. 独立视频翻译与多语种出海字幕（详见专属技能 `video-translate`）
 ./pds translate models --json
-./pds translate run --file /abs/path/to/ep1.mp4 --lang en,es --channel direct --erase auto --subtitle-mode target_only --out-dir ./translated_out --json
+./pds translate glossary --project <id> --add "林风=Ethan,苏晚=Elena" --json
+./pds translate run --file /abs/path/to/ep1.mp4 --lang en,es --channel direct --erase off --subtitle-mode target_only --out-dir ./translated_out --json
 ```
 
 ---
 
 ## 独立视频翻译与多语种出海字幕工作流（`./pds translate`）
 
-当用户的目标不是从零制作新短剧，而是将**已有短剧/电商/口播视频翻译配音为英/西/日/韩等 13 语种并配单语/双语字幕**时，请直接按 `video-translate` 技能规范通过 `./pds translate ... --json` 执行（支持 SeedAudio 1.5 官方直连/中转站双线路完整原片直传不切断、260–3400Hz 人声波段抽帧 + 视觉模型智能检测原片硬字幕并按需擦除，以及 MP4 + SRT/ASS 一键导出）。
+当用户的目标不是从零制作新短剧，而是将**已有短剧/电商/口播视频翻译配音为英/西/日/韩等 13 语种并配单语/双语字幕**时，请直接按 `video-translate` 技能规范通过 `./pds translate ... --json` 执行（支持 SeedAudio 1.5 官方直连/中转站双线路完整原片直传不切断、翻配前向用户确认当前剧集人名替换并录入「全剧术语表」、按需检测并擦除原片硬字幕，以及 MP4 + SRT/ASS 一键导出）。

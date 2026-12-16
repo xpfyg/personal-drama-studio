@@ -722,10 +722,37 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
     assert.ok(previewOut.data.after_frame_abs_path && fs.existsSync(previewOut.data.after_frame_abs_path))
     assert.ok(fs.existsSync(previewCopiedMp4))
 
+    // 校验 pds translate glossary 录入/合并/读取「全剧术语表」（支持简写与 src/dst 兼容）
+    const glossAdd1 = await runPds([
+      'translate', 'glossary',
+      '--project', String(projectId),
+      '--add', '林渊=Lin Yuan,苏晚=Elena',
+    ])
+    assert.equal(glossAdd1.ok, true)
+    assert.equal(glossAdd1.data.updated, true)
+    assert.equal(glossAdd1.data.total, 2)
+
+    const glossAdd2 = await runPds([
+      'translate', 'glossary',
+      '--project', String(projectId),
+      '--add', '[{"src":"顾总","dst":"Mr. Grant"}]',
+    ])
+    assert.equal(glossAdd2.ok, true)
+    assert.equal(glossAdd2.data.total, 3)
+
+    const glossRead = await runPds(['translate', 'glossary', '--project', String(projectId)])
+    assert.equal(glossRead.ok, true)
+    assert.deepEqual(glossRead.data.glossary, [
+      { source: '林渊', target: 'Lin Yuan' },
+      { source: '苏晚', target: 'Elena' },
+      { source: '顾总', target: 'Mr. Grant' },
+    ])
+
     const getOut = await runPds(['translate', 'get', '--project', String(projectId)])
     assert.equal(getOut.ok, true)
     assert.equal(getOut.data.project.id, projectId)
     assert.equal(getOut.data.active_episode.subtitle_erase.mode, 'smart_stroke')
+    assert.equal(getOut.data.project.settings.translationGlossary.length, 3)
 
     const listOut = await runPds(['translate', 'list'])
     assert.equal(listOut.ok, true)

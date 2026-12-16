@@ -2493,12 +2493,32 @@ app.post('/:id/export', async (c) => {
 function sanitizeGlossaries(raw: unknown): ReplaceGlossaryItem[] {
   if (!Array.isArray(raw)) return []
   return raw
-    .filter((g: any) => g && typeof g.source === 'string' && g.source.trim())
-    .slice(0, 100)
     .map((g: any) => ({
-      source: String(g.source).trim().slice(0, 80),
-      target: String(g.target || '').trim().slice(0, 120),
+      source: String(g?.source ?? g?.src ?? '').trim().slice(0, 80),
+      target: String(g?.target ?? g?.dst ?? '').trim().slice(0, 120),
     }))
+    .filter((g: ReplaceGlossaryItem) => Boolean(g.source))
+    .slice(0, 100)
+}
+
+function mergeProjectGlossaries(
+  existing: ReplaceGlossaryItem[],
+  incoming: ReplaceGlossaryItem[],
+): ReplaceGlossaryItem[] {
+  const map = new Map<string, string>()
+  for (const item of existing) {
+    const src = String(item?.source || '').trim().slice(0, 80)
+    if (!src) continue
+    map.set(src, String(item?.target || '').trim().slice(0, 120))
+  }
+  for (const item of incoming) {
+    const src = String(item?.source || '').trim().slice(0, 80)
+    if (!src) continue
+    map.set(src, String(item?.target || '').trim().slice(0, 120))
+  }
+  return Array.from(map.entries())
+    .slice(0, 100)
+    .map(([source, target]) => ({ source, target }))
 }
 
 function sanitizeDubCues(raw: unknown): ReplaceDubCue[] {
@@ -2554,12 +2574,17 @@ app.post('/:id/dubs', async (c) => {
     : undefined
   const ts = now()
 
-  // 若传入了术语表或指定了音频模型线路，同步沉淀到项目设置中供后续集数共享
+  // 若传入了术语表或指定了音频模型线路，同步合并沉淀到项目「全剧术语表」供后续集数共享
   if (Array.isArray(body.glossaries) || requestedAudioConfigId) {
     const curSettings = parseReplaceSettings(project.settingsJson)
+    const nextGlossary = Array.isArray(body.glossaries)
+      ? (body.replace_glossary === true
+        ? glossaries
+        : mergeProjectGlossaries(curSettings.translationGlossary || [], glossaries))
+      : undefined
     const nextSettings = {
       ...curSettings,
-      ...(Array.isArray(body.glossaries) ? { translationGlossary: glossaries } : {}),
+      ...(nextGlossary !== undefined ? { translationGlossary: nextGlossary } : {}),
       ...(requestedAudioConfigId ? { audioConfigId: requestedAudioConfigId } : {}),
     }
     await db.update(schema.replaceProjects)

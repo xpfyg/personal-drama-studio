@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "pack_version": "1.6.0",
+  "pack_version": "1.7.0",
   "skills": {
     "blender-clay-render": {
       "name": "blender-clay-render",
@@ -12,7 +12,7 @@
     },
     "personal-drama-studio": {
       "name": "personal-drama-studio",
-      "version": "1.6.0"
+      "version": "1.6.1"
     },
     "seed-audio-1-5-pe": {
       "name": "seed-audio-1-5-pe",
@@ -20,7 +20,7 @@
     },
     "video-translate": {
       "name": "video-translate",
-      "version": "1.6.0"
+      "version": "1.7.0"
     }
   }
 }

@@ -146,8 +146,8 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   assert.equal(fs.existsSync(path.join(fakeTuotuHome, 'bin', 'pds.cmd')), true)
 
   const vtSkill = installed.status.skills.find((s: any) => s.slug === 'video-translate')
-  assert.equal(vtSkill?.bundled_version, '1.6.0')
-  assert.equal(vtSkill?.installed_version, '1.6.0')
+  assert.equal(vtSkill?.bundled_version, '1.7.0')
+  assert.equal(vtSkill?.installed_version, '1.7.0')
   assert.equal(installed.status.skills.every((s: any) => s.status === 'up_to_date'), true)
   assert.equal(installed.status.cli.installed, true)
 

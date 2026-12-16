@@ -59,18 +59,34 @@
 
 !macro customUnInstallCheck
   ${If} $R0 != 0
-    DetailPrint "Recovering from old uninstaller exit code $R0 by cleaning $installationDir directly..."
+    Push $1
     SetOutPath $TEMP
-    ${If} $installationDir != ""
-      ${If} ${FileExists} "$installationDir\${APP_EXECUTABLE_FILENAME}"
-      ${OrIf} ${FileExists} "$installationDir\${UNINSTALL_FILENAME}"
-        RMDir /r "$installationDir"
+    ReadRegStr $1 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
+    DetailPrint "Recovering from old uninstaller exit code $R0 by cleaning $1 directly..."
+    ${If} $1 != ""
+      ${If} ${FileExists} "$1\${APP_EXECUTABLE_FILENAME}"
+      ${OrIf} ${FileExists} "$1\${UNINSTALL_FILENAME}"
+        RMDir /r "$1"
       ${EndIf}
     ${EndIf}
     ClearErrors
+    Pop $1
   ${EndIf}
 !macroend
 
 !macro customUnInstallCheckCurrentUser
-  !insertmacro customUnInstallCheck
+  ${If} $R0 != 0
+    Push $1
+    SetOutPath $TEMP
+    ReadRegStr $1 HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
+    DetailPrint "Recovering from old uninstaller exit code $R0 by cleaning $1 directly..."
+    ${If} $1 != ""
+      ${If} ${FileExists} "$1\${APP_EXECUTABLE_FILENAME}"
+      ${OrIf} ${FileExists} "$1\${UNINSTALL_FILENAME}"
+        RMDir /r "$1"
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+    Pop $1
+  ${EndIf}
 !macroend
