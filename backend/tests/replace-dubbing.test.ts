@@ -10,6 +10,7 @@ const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'huobao-replace-dub-tes
 process.env.SQLITE_PATH = path.join(tmpRoot, 'test.sqlite3')
 process.env.HUOBAO_DATA_DIR = tmpRoot
 process.env.STORAGE_PATH = path.join(tmpRoot, 'static')
+process.env.TUOTU_SUBTITLE_ERASER_DIR = path.join(tmpRoot, 'subtitle-eraser')
 process.env.MYSQL_AUTO_IMPORT = 'false'
 
 // 先起一个本地 Mock 火山方舟 + 静态资源下载服务器
@@ -97,6 +98,7 @@ const { db, schema } = await import('../src/db/index.js')
 const { parseSrt, formatAss } = await import('../src/services/subtitle.js')
 const { alignSourceAndTargetSubtitles, listAvailableSeedAudioConfigs, resolveSeedAudioDubbingConfig } = await import('../src/services/replace/dubbing.js')
 const { detectEpisodeHardSubtitles, pickSubtitleSampleTimestamps } = await import('../src/services/replace/subtitle-erase.js')
+const { detectSubtitleStrokeMask } = await import('../src/services/replace/stroke-inpaint.js')
 const { analyzeVocalSpeechBurstsFromPcm, buildCueTimelineEnableExpr, muxDubAudioAndBurnSubtitles, probeSourceVideo, runFfmpegArgs } = await import('../src/services/replace/ffmpeg-ops.js')
 const { default: replaceRoutes } = await import('../src/routes/replace.js')
 const { eq } = await import('drizzle-orm')
@@ -420,7 +422,7 @@ test('vision hard-subtitle precheck skips erase on clean video, auto-enables on 
   assert.equal(cleanRes.config.hasHardSubtitles, false)
   assert.equal(cleanRes.config.mode, 'off')
 
-  // 3. 场景 B：原片检测到硬字幕 → 自动定位坐标框并开启 delogo
+  // 3. 场景 B：原片检测到硬字幕 → 自动定位坐标框并默认开启路线 A（smart_stroke 笔画级无痕擦除）
   const detRes = await detectEpisodeHardSubtitles({
     projectId,
     episodeId,
@@ -438,7 +440,7 @@ test('vision hard-subtitle precheck skips erase on clean video, auto-enables on 
   })
   assert.equal(detRes.config.detectStatus, 'detected')
   assert.equal(detRes.config.hasHardSubtitles, true)
-  assert.equal(detRes.config.mode, 'delogo')
+  assert.equal(detRes.config.mode, 'smart_stroke')
   assert.equal(detRes.config.onlyDuringCues, true)
   assert.ok(detRes.config.box.yPct < 78 && detRes.config.box.hPct > 9, 'Expected bbox padded outward')
   assert.ok(detRes.recommendedMarginVPct >= 4 && detRes.recommendedMarginVPct <= 32)
@@ -450,19 +452,76 @@ test('vision hard-subtitle precheck skips erase on clean video, auto-enables on 
   ])
   assert.ok(enableExpr && enableExpr.includes('between(t,'))
 
-  // 5. 分别端到端验证 delogo（时间门控）与 frosted_bar（毛玻璃柔化底条）真实 FFmpeg 烧录导出 MP4
+  // 5. 校验路线 A（smart_stroke）笔画级细掩码仅覆盖文字笔画（绝不整框糊死），并端到端导出 MP4
+  const sw = 240
+  const sh = 60
+  const synthStrip = new Uint8Array(sw * sh * 3)
+  // 平滑蓝灰背景
+  for (let i = 0; i < sw * sh; i++) {
+    synthStrip[i * 3] = 55
+    synthStrip[i * 3 + 1] = 80
+    synthStrip[i * 3 + 2] = 110
+  }
+  // 模拟居中白字黑边字幕条（宽 80px × 高 12px 内含笔画）
+  for (let y = 24; y <= 36; y++) {
+    for (let x = 80; x <= 160; x++) {
+      const idx = (y * sw + x) * 3
+      const isBorder = y === 24 || y === 36 || x === 80 || x === 160 || (x % 8 === 0)
+      const val = isBorder ? 12 : 248
+      synthStrip[idx] = val
+      synthStrip[idx + 1] = val
+      synthStrip[idx + 2] = val
+    }
+  }
+  const strokeMask = detectSubtitleStrokeMask(synthStrip, sw, sh)
+  let maskedPixels = 0
+  for (let i = 0; i < strokeMask.length; i++) if (strokeMask[i] > 0) maskedPixels++
+  assert.ok(maskedPixels > 100 && maskedPixels < sw * sh * 0.45, `Expected fine stroke mask ratio, got ${maskedPixels}/${sw * sh}`)
+
   const cues = [
     { index: 1, startSec: 0.1, endSec: 0.9, text: 'Lin Yuan, you came back!', secondaryText: '林渊，你回来了！' },
   ]
   const assAbs = path.join(sampleDir, 'erase_test.ass')
   await fsp.writeFile(assAbs, formatAss(cues, { width: 640, height: 360, preset: 'comic_cinema' }), 'utf8')
 
+  const routeAOut = path.join(sampleDir, 'out_route_a.mp4')
+  await muxDubAudioAndBurnSubtitles({
+    absSourceVideo: sampleVideoAbs,
+    absDubAudio: sampleDubAudioAbs,
+    absAssPath: assAbs,
+    eraseConfig: detRes.config, // mode = 'smart_stroke'
+    cues: [{ startSec: 0.1, endSec: 0.9 }],
+    totalDurationSec: 2,
+    absOutputMp4: routeAOut,
+  })
+  const routeAProbe = await probeSourceVideo(routeAOut)
+  assert.equal(routeAProbe.width, 640)
+  assert.equal(routeAProbe.height, 360)
+  assert.equal(routeAProbe.hasAudio, true)
+
+  // 校验路线 B（sttn_ai）未安装时的状态接口与拦截提示
+  const eraserStatusRes = await replaceRoutes.request('/subtitle-eraser/status')
+  assert.equal(eraserStatusRes.status, 200)
+  const eraserStatus = (await eraserStatusRes.json() as any).data
+  assert.equal(eraserStatus.route_a.available, true)
+  assert.equal(eraserStatus.route_b.installed, false)
+
+  const blockRouteBRes = await replaceRoutes.request(`/${projectId}/episodes/${episodeId}/subtitle-erase`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'sttn_ai' }),
+  })
+  assert.equal(blockRouteBRes.status, 400)
+  const blockRouteBJson = await blockRouteBRes.json() as any
+  assert.match(String(blockRouteBJson.error || blockRouteBJson.message || ''), /尚未安装下载/)
+
+  // 校验传统 delogo（时间门控）与 frosted_bar（毛玻璃柔化底条）同样可正常导出
   const delogoOut = path.join(sampleDir, 'out_delogo.mp4')
   await muxDubAudioAndBurnSubtitles({
     absSourceVideo: sampleVideoAbs,
     absDubAudio: sampleDubAudioAbs,
     absAssPath: assAbs,
-    eraseConfig: detRes.config,
+    eraseConfig: { ...detRes.config, mode: 'delogo' },
     cues: [{ startSec: 0.1, endSec: 0.9 }],
     totalDurationSec: 2,
     absOutputMp4: delogoOut,
@@ -567,6 +626,11 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
     assert.equal(modelsOut.ok, true)
     assert.equal(modelsOut.data.direct_available, true)
     assert.equal(modelsOut.data.supported_languages.length, 13)
+
+    const eraserOut = await runPds(['translate', 'eraser-status'])
+    assert.equal(eraserOut.ok, true)
+    assert.equal(eraserOut.data.route_a.available, true)
+    assert.equal(eraserOut.data.route_b.installed, false)
 
     const createOut = await runPds(['translate', 'create', '--title', 'CLI测试视频翻译', '--channel', 'direct'])
     assert.equal(createOut.ok, true)

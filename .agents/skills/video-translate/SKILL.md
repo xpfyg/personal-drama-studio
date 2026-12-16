@@ -6,7 +6,7 @@ description: >-
   短剧出海多语种克隆译制（保留原片 BGM 与环境音效、免传字幕）、智能检测并擦除原片硬字幕、生成单语/双语烧录成片 MP4 或导出外挂 SRT/ASS 字幕时触发。
   必须优先使用本地 `./pds translate ... --json` CLI，开干前先探测 SeedAudio 1.5 线路（官方直连 / 中转站）并与用户确认目标语种、线路与字幕样式。
 metadata:
-  skill_version: "1.4.0"
+  skill_version: "1.5.0"
 ---
 
 # 拓途短剧工作台 · 视频翻译与多语种字幕手册（`./pds translate` CLI）
@@ -30,7 +30,7 @@ metadata:
 3. **原片硬字幕绝不无脑遮罩（260–3400Hz 人声波段抽帧 + 视觉模型前置预检）**：
    - 遇到可能自带中/英硬字幕的原片时，必须通过 `pds translate detect-subtitles`（或在 `run` 中保持默认 `--erase auto`）先提取 **260Hz–3400Hz 人声频段波形峰值**定位真实说话帧，再交由视觉模型判断是否存在硬字幕：
      - **无硬字幕**：保持 `mode = off`，100% 保留原片原始画质，绝不加任何遮罩；
-     - **有硬字幕**：自动锁定字幕区百分比边界框，默认启用 `delogo`（可切换 `frosted_bar` 毛玻璃底条）并开启 `only_during_cues = true`（仅在有对白时间段启用擦除，无对白镜头 100% 无损），同时将新烧录的 ASS 字幕 `margin_v_pct` 精准覆盖到原字幕带上方。
+     - **有硬字幕**：自动锁定字幕区百分比边界框并**默认开启路线 A（`smart_stroke` · 免 Python 开箱即用笔画级时空无痕擦除）**；若用户希望升级为 **路线 B（`sttn_ai` · 本地 `PP-OCRv4_det 4.5MB + STTN 63.2MB` 时空 Transformer 高清小模型）**，必须先检查 `./pds translate eraser-status --json`，未安装时提示用户确认并执行 `./pds translate install-eraser --wait --json` 安装下载。同样默认开启 `only_during_cues = true`（仅在有对白时间段擦除，无对白镜头 100% 无损），并将新 ASS 字幕 `margin_v_pct` 精准对齐到擦除带上方。
 4. **独立翻译项目，零切镜零换脸**：
    - 所有命令自动操作 `project_type: "video_translate"` 独立项目，不触发 HappyWan 切镜、人物检测或演员换脸。
 
@@ -60,9 +60,9 @@ metadata:
    - 模式：`target_only`（仅译文字幕，默认推荐）/ `bilingual`（译文+原文双语对照）/ `off`（仅换配音不烧录硬字幕，仍可导出外挂 `.srt`）。
    - 预设：`comic_cinema`（短剧漫影厚描边，默认推荐）/ `drama_karaoke`（醒目金黄黑框）/ `clean_minimal`（清新极简白字）。
 4. **原片硬字幕擦除策略（`--erase`）**：
-   - `auto`（默认推荐：人声波段抽帧 + 视觉模型检测，有硬字幕才开 `delogo`，无硬字幕保持 `off`）
-   - `frosted_bar`（毛玻璃底条遮盖原字幕带）
-   - `off`（完全关闭，不擦除原画面）
+   - `auto`（默认推荐：人声波段抽帧 + 视觉模型检测，有硬字幕默认启用**路线 A `smart_stroke` 笔画级时空无痕擦除**，无硬字幕保持 `off`）
+   - `sttn_ai` / `route_b`（**路线 B · AI 高清小模型**：`PP-OCRv4_det 4.5MB + STTN 63.2MB`，若未安装需提示用户确认并先跑 `./pds translate install-eraser --wait --json`）
+   - `frosted_bar`（毛玻璃底条遮盖） / `delogo`（极速整框） / `off`（完全关闭，不擦除原画面）
 5. **可选专有名词术语表（`--glossary`）**：如人名、品牌名、技能名固定译法 `[{"src":"林风","dst":"Lin Feng"}]`。
 
 ---

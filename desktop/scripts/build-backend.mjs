@@ -9,10 +9,13 @@
  *   desktop/node_modules（与主应用同 ABI 的副本）
  */
 import { build } from 'esbuild'
+import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const enableSourcemap = process.env.HUOBAO_SOURCEMAP === '1'
+const backendOutfile = path.resolve(__dirname, '../build/backend.mjs')
 
 const sharedBanner = {
   // esbuild 打 CJS→ESM 不垫片 __dirname/__filename/require（fluent-ffmpeg 等依赖），
@@ -30,16 +33,23 @@ const sharedBanner = {
 
 await build({
   entryPoints: [path.resolve(__dirname, '../../backend/src/index.ts')],
-  outfile: path.resolve(__dirname, '../build/backend.mjs'),
+  outfile: backendOutfile,
   bundle: true,
   format: 'esm',
   platform: 'node',
   target: 'node20',
-  sourcemap: true,
+  minifyWhitespace: true,
+  minifySyntax: true,
+  keepNames: true,
+  sourcemap: enableSourcemap,
   external: ['sharp', 'better-sqlite3', 'ffmpeg-static', 'ffprobe-static'],
   banner: sharedBanner,
   logLevel: 'info',
 })
+
+if (!enableSourcemap) {
+  fs.rmSync(`${backendOutfile}.map`, { force: true })
+}
 
 // 单文件独立 CLI（零原生依赖），供安装包用户外部 Agent 免源码调用
 await build({
@@ -49,6 +59,9 @@ await build({
   format: 'esm',
   platform: 'node',
   target: 'node20',
+  minifyWhitespace: true,
+  minifySyntax: true,
+  keepNames: true,
   sourcemap: false,
   banner: sharedBanner,
   logLevel: 'info',

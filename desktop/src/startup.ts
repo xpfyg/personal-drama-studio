@@ -30,6 +30,7 @@ function probeHealth(port: number, timeoutMs: number): Promise<void> {
 export async function waitForBackend(port: number, timeoutMs = 60_000, shouldStop = () => false): Promise<void> {
   const deadline = Date.now() + timeoutMs
   let lastError = ''
+  let attempt = 0
   while (Date.now() < deadline) {
     if (shouldStop()) throw new Error('启动已取消')
     try {
@@ -37,7 +38,8 @@ export async function waitForBackend(port: number, timeoutMs = 60_000, shouldSto
       return
     } catch (error) { lastError = (error as Error).message }
     const remaining = deadline - Date.now()
-    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(300, remaining)))
+    const retryDelayMs = Math.min(300, 40 * (1 << Math.min(attempt++, 3)))
+    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(retryDelayMs, remaining)))
   }
   throw new Error(`后台服务在 ${Math.round(timeoutMs / 1000)} 秒内未就绪：${lastError}`)
 }

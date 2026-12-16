@@ -56,6 +56,7 @@ import {
   normalizeOrientation8,
   normalizeProjectType,
   normalizeSubtitleEraseBox,
+  normalizeSubtitleEraseMode,
   parseReplaceSettings,
   parseSubtitleEraseConfig,
   resolveDubLanguageOption,
@@ -69,6 +70,11 @@ import {
   type ReplaceSubtitleEraseMode,
 } from '../services/replace/types.js'
 import { computeRecommendedMarginVPct, detectEpisodeHardSubtitles } from '../services/replace/subtitle-erase.js'
+import {
+  getSubtitleEraserStatus,
+  isSubtitleEraserRouteBInstalled,
+  startSubtitleEraserInstall,
+} from '../services/replace/subtitle-eraser-env.js'
 import { redetectSegmentWithCast, runProjectDetection, runVideoTakeVisionQa } from '../services/replace/vision.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { badRequest, created, notFound, now, success } from '../utils/response.js'
@@ -432,6 +438,7 @@ app.get('/library/assets', async (c) => {
     })
 
   const seedAudioConfigs = await listAvailableSeedAudioConfigs()
+  const subtitleEraser = await getSubtitleEraserStatus()
   return success(c, {
     characters: chars,
     scenes,
@@ -441,7 +448,24 @@ app.get('/library/assets', async (c) => {
     image_configs: imageConfigs,
     seed_audio_configs: seedAudioConfigs,
     media_relay_ready: isDubbingMediaInputReachable(),
+    subtitle_eraser: subtitleEraser,
   })
+})
+
+// ─── 原片硬字幕擦除引擎（路线 A 默认 / 路线 B AI 小模型按需安装）───
+
+app.get('/subtitle-eraser/status', async (c) => {
+  return success(c, await getSubtitleEraserStatus())
+})
+
+app.post('/subtitle-eraser/install', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const status = await startSubtitleEraserInstall({ sync: body?.sync === true })
+    return success(c, status)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '安装路线 B AI 去字幕小模型失败')
+  }
 })
 
 // ─── 项目 CRUD ───
@@ -2690,14 +2714,28 @@ async function executeExportDubVideo(projectId: number, dubId: number) {
   const subtitleScale = Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : 1.0
   const cues = parseJsonSafe<ReplaceDubCue[]>(dub.cuesJson, [])
 
+  const eraseConfig = parseSubtitleEraseConfig(
+    ep.subtitleEraseJson,
+    Number(ep.height || project.height || 720) > Number(ep.width || project.width || 1280),
+  )
+  const eraseModeLabel = eraseConfig.mode === 'smart_stroke'
+    ? '（路线 A 笔画无痕去字幕）'
+    : eraseConfig.mode === 'sttn_ai'
+      ? '（路线 B STTN AI 高清去字幕）'
+      : eraseConfig.mode === 'frosted_bar'
+        ? '（毛玻璃底条去字幕）'
+        : eraseConfig.mode === 'delogo'
+          ? '（delogo 去字幕）'
+          : ''
+
   await setProjectJobIfActive(projectId, ctl.token, {
     type: 'dub_export',
     status: 'running',
     progress: 25,
     episodeId: ep.id,
     message: subtitleMode === 'off'
-      ? `正在混流 ${ep.title} · ${langOpt.label} 译制音轨…`
-      : `正在烧录 ${ep.title} · ${langOpt.label} 字幕并混流译制音轨…`,
+      ? `正在混流 ${ep.title} · ${langOpt.label} 译制音轨${eraseModeLabel}…`
+      : `正在处理 ${ep.title} · ${langOpt.label} 字幕与译制音轨${eraseModeLabel}…`,
     updatedAt: now(),
   })
 
@@ -2721,11 +2759,6 @@ async function executeExportDubVideo(projectId: number, dubId: number) {
     await fsp.mkdir(exportDir, { recursive: true })
     const safeLang = dub.targetLanguage.replace(/[^a-z0-9_-]/gi, '') || 'dub'
     const outAbs = path.join(exportDir, `dub_${safeLang}_ep${ep.episodeNo}_${Date.now()}.mp4`)
-
-    const eraseConfig = parseSubtitleEraseConfig(
-      ep.subtitleEraseJson,
-      Number(ep.height || project.height || 720) > Number(ep.width || project.width || 1280),
-    )
 
     await muxDubAudioAndBurnSubtitles({
       absSourceVideo: toAbsPath(ep.sourcePath),
@@ -2914,9 +2947,13 @@ app.patch('/:id/episodes/:eid/subtitle-erase', async (c) => {
   const cur = parseSubtitleEraseConfig(ep.subtitleEraseJson, isPortrait)
 
   const nextMode: ReplaceSubtitleEraseMode =
-    body.mode === 'delogo' || body.mode === 'frosted_bar' || body.mode === 'off'
-      ? body.mode
-      : cur.mode
+    body.mode !== undefined ? normalizeSubtitleEraseMode(body.mode, cur.mode) : cur.mode
+  if (nextMode === 'sttn_ai' && body.allow_uninstalled !== true && !isSubtitleEraserRouteBInstalled()) {
+    return badRequest(
+      c,
+      '路线 B（PP-OCRv4 + STTN AI 高清去字幕小模型）尚未安装下载，请先在界面点击一键安装或执行 ./pds translate install-eraser --wait',
+    )
+  }
   const nextBox = body.box && typeof body.box === 'object'
     ? normalizeSubtitleEraseBox({ ...cur.box, ...body.box }, isPortrait)
     : cur.box

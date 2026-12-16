@@ -73,3 +73,6 @@ __pycache__/
 /shuohao-output/
 /personal-drama-studio.zip
 /skills-lock.json
+
+# Local curated audio assets (not bundled or tracked in git)
+backend/assets/curated/

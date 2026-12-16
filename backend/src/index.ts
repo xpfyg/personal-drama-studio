@@ -37,9 +37,6 @@ import { resumeInterruptedVideoChains } from './services/video-chain.js'
 import { resumeInterruptedReplaceTasks } from './services/replace/runner.js'
 import { registerInternalAppFetch } from './services/pds-client.js'
 import { recoverStaleAssistantSessions } from './services/assistant-runner.js'
-import { ensureBundledBgmTracks } from './services/bgm-library.js'
-import { ensureBundledCharacterVoices } from './services/voice-library.js'
-import { ensureBundledSfxTracks } from './services/sfx-library.js'
 import { DATA_ROOT } from './utils/paths.js'
 import { writeRuntimeManifest } from './utils/runtime-manifest.js'
 
@@ -118,23 +115,20 @@ app.get('*', serveStatic({ root: distPath, path: 'index.html' }))
 const port = Number(process.env.PORT || 5679)
 console.log(`🚀 Tuotu Drama Studio server on http://localhost:${port}`)
 
-await resumeInterruptedTasks()
-await resumeInterruptedVideoChains()
-await resumeInterruptedReplaceTasks()
-await recoverStaleAssistantSessions()
-await Promise.all([
-  ensureBundledBgmTracks(),
-  ensureBundledCharacterVoices(),
-  ensureBundledSfxTracks(),
-]).catch((err) => {
-  console.warn('⚠️ 内置离线音频装载失败（不影响服务启动）:', err?.message || err)
-})
-
 serve({ fetch: app.fetch, port }, (info) => {
   writeRuntimeManifest({
     port: info?.port || port,
     dataDir: DATA_ROOT,
     version: process.env.HUOBAO_VERSION || undefined,
     mode: process.env.HUOBAO_DESKTOP === '1' ? 'desktop' : 'server',
+  })
+  // 端口就绪后在后台恢复中断任务，避免上游网络探测阻塞桌面端 /api/v1/health 首屏加载
+  void (async () => {
+    await recoverStaleAssistantSessions()
+    await resumeInterruptedTasks()
+    await resumeInterruptedVideoChains()
+    await resumeInterruptedReplaceTasks()
+  })().catch((err) => {
+    console.error('⚠️ 启动后恢复中断任务异常:', err?.message || err)
   })
 })

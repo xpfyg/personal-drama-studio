@@ -8,7 +8,7 @@ description: >-
   若检测到火山 SeedAudio 1.5 可用则首推 Pre-lay 原声先行模式，并提前确认语速倍率与是否需要原生 BGM）。
   必须优先使用本地 `./pds ... --json` CLI，绝不使用浏览器点击替代后台流水线操作。
 metadata:
-  skill_version: "1.4.0"
+  skill_version: "1.5.0"
 ---
 
 # 拓途短剧工作台 Agent 接管手册（`./pds` CLI）

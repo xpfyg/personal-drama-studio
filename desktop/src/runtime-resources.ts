@@ -57,16 +57,26 @@ function ready(rawFs: typeof fs, directory: string, signature: string, version: 
   }
 }
 
-function copyTreeSync(rawFs: typeof fs, source: string, destination: string): void {
+const HARDLINK_THRESHOLD_BYTES = 1024 * 1024
+
+function copyTreeSync(rawFs: typeof fs, source: string, destination: string, parentCreated = false): void {
   const stat = rawFs.statSync(source)
   if (stat.isDirectory()) {
     rawFs.mkdirSync(destination, { recursive: true })
     for (const entry of rawFs.readdirSync(source)) {
-      copyTreeSync(rawFs, path.join(source, entry), path.join(destination, entry))
+      copyTreeSync(rawFs, path.join(source, entry), path.join(destination, entry), true)
     }
     return
   }
-  rawFs.mkdirSync(path.dirname(destination), { recursive: true })
+  if (!parentCreated) rawFs.mkdirSync(path.dirname(destination), { recursive: true })
+  // 大体量只读二进制（app.asar / ffmpeg.exe / ffprobe.exe / libvips*.dll 等 >= 1MB）同盘优先硬链接，
+  // 避免中文用户名默认 C 盘安装时重复拷盘 200MB+ 及触发杀毒软件二次扫描；跨盘失败自动回退 copyFileSync
+  if (stat.size >= HARDLINK_THRESHOLD_BYTES && typeof rawFs.linkSync === 'function') {
+    try {
+      rawFs.linkSync(source, destination)
+      return
+    } catch { /* 跨卷 EXDEV 或文件系统不支持硬链接时回退拷贝 */ }
+  }
   rawFs.copyFileSync(source, destination)
 }
 

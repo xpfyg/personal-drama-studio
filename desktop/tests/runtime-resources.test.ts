@@ -84,3 +84,20 @@ test('a Chinese user profile falls back to PUBLIC or per-identity ProgramData AS
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('same-volume runtime staging hardlinks large binaries (>= 1MB) while copying small files independently', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'huobao-runtime-hardlink-'))
+  try {
+    const resources = makeResources(root)
+    const largeBin = path.join(resources, 'bin', 'ffmpeg.exe')
+    fs.writeFileSync(largeBin, Buffer.alloc(1024 * 1024 + 16, 0x41))
+    const staged = stageRuntimeResources(resources, { version: '1.0.0', userDataDir: path.join(root, 'userData') })
+    const stagedBin = path.join(staged, 'bin', 'ffmpeg.exe')
+    assert.equal(fs.statSync(largeBin).ino, fs.statSync(stagedBin).ino, 'large binary should be zero-copy hardlinked')
+    const smallSrc = path.join(resources, 'frontend', 'index.html')
+    const smallDst = path.join(staged, 'frontend', 'index.html')
+    assert.notEqual(fs.statSync(smallSrc).ino, fs.statSync(smallDst).ino, 'small file should remain an independent copy')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

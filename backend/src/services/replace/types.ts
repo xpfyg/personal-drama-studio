@@ -101,8 +101,21 @@ export function resolveDubLanguageOption(codeRaw?: string | null): ReplaceDubLan
   return { code: safe, shortLabel: safe.toUpperCase(), label: safe }
 }
 
-export type ReplaceSubtitleEraseMode = 'off' | 'delogo' | 'frosted_bar'
+export type ReplaceSubtitleEraseMode = 'off' | 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar'
 export type ReplaceSubtitleDetectStatus = 'unchecked' | 'detected' | 'clean' | 'manual'
+
+export function normalizeSubtitleEraseMode(
+  raw?: string | null,
+  fallback: ReplaceSubtitleEraseMode = 'off',
+): ReplaceSubtitleEraseMode {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'off') return 'off'
+  if (s === 'smart_stroke' || s === 'route_a') return 'smart_stroke'
+  if (s === 'sttn_ai' || s === 'route_b') return 'sttn_ai'
+  if (s === 'delogo') return 'delogo'
+  if (s === 'frosted_bar') return 'frosted_bar'
+  return fallback
+}
 
 export interface ReplaceSubtitleEraseBox {
   xPct: number
@@ -168,8 +181,7 @@ export function parseSubtitleEraseConfig(
       p.detectStatus === 'detected' || p.detectStatus === 'clean' || p.detectStatus === 'manual'
         ? p.detectStatus
         : 'unchecked'
-    const mode: ReplaceSubtitleEraseMode =
-      p.mode === 'delogo' || p.mode === 'frosted_bar' ? p.mode : 'off'
+    const mode: ReplaceSubtitleEraseMode = normalizeSubtitleEraseMode(p.mode, 'off')
     return {
       detectStatus,
       hasHardSubtitles: Boolean(p.hasHardSubtitles),

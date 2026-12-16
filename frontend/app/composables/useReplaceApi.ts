@@ -283,6 +283,12 @@ export const replaceAPI = {
     track: 'target' | 'source' | 'bilingual' = 'target',
   ) => `/api/v1/replace/${id}/dubs/${dubId}/subtitle-file?format=${format}&track=${track}`,
 
+  getSubtitleEraserStatus: () =>
+    api.get<any>('/replace/subtitle-eraser/status'),
+
+  installSubtitleEraser: (sync = false) =>
+    api.post<any>('/replace/subtitle-eraser/install', { sync }),
+
   detectEpisodeSubtitles: (id: number, eid: number) =>
     api.post<{ subtitle_erase: any; recommended_margin_v_pct: number }>(`/replace/${id}/episodes/${eid}/detect-subtitles`, {}),
 
@@ -290,7 +296,7 @@ export const replaceAPI = {
     id: number,
     eid: number,
     payload: {
-      mode?: 'off' | 'delogo' | 'frosted_bar'
+      mode?: 'off' | 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar'
       only_during_cues?: boolean
       box?: { xPct: number; yPct: number; wPct: number; hPct: number }
     },

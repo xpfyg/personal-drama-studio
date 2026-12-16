@@ -3,7 +3,7 @@
  *
  * 原则：先抽帧让多模态视觉模型判断原片是否存在烧录进画面的对白硬字幕，绝不无脑开启遮罩：
  * - 无硬字幕：自动保持 mode = 'off'（detectStatus = 'clean'），导出 100% 原画无损
- * - 有硬字幕：自动定位硬字幕外接百分比矩形框并开启 mode = 'delogo'（可切换为毛玻璃底条或手动关闭），
+ * - 有硬字幕：自动定位硬字幕外接百分比矩形框并默认开启路线 A `mode = 'smart_stroke'`（笔画级时空无痕擦除，可按需切换路线 B AI 小模型或极速 delogo / 毛玻璃底条），
  *             同时计算新译文字幕的推荐底部边距以精准覆盖擦除区域
  */
 import fs from 'node:fs'
@@ -273,7 +273,7 @@ export async function detectEpisodeHardSubtitles(opts: {
   const config: ReplaceSubtitleEraseConfig = {
     detectStatus: hasHard ? 'detected' : 'clean',
     hasHardSubtitles: hasHard,
-    mode: hasHard ? 'delogo' : 'off',
+    mode: hasHard ? 'smart_stroke' : 'off',
     onlyDuringCues: true,
     box,
     sampleTexts,

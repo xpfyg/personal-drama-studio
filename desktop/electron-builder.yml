@@ -18,7 +18,6 @@ asarUnpack:
 extraResources:
   - { from: resources/frontend, to: frontend }
   - { from: resources/workspace-template, to: workspace-template }
-  - { from: resources/curated-media, to: curated-media }
   - { from: resources/agent-skills, to: agent-skills }
   - { from: resources/pds-cli, to: pds-cli }
   # 按系统与 CPU 架构选择 ffmpeg/ffprobe，避免 Intel Mac 包带入 ARM 二进制。
@@ -61,3 +60,5 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: always
   shortcutName: 拓途短剧工作台
+  include: assets/installer.nsh
+  differentialPackage: false

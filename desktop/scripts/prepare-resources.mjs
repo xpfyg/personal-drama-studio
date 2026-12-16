@@ -52,16 +52,7 @@ const workspaceSrc = path.join(REPO, 'backend', 'workspace')
 fs.cpSync(workspaceSrc, path.join(RES, 'workspace-template'), { recursive: true })
 console.log('resources/workspace-template ✓')
 
-// 2b. 内置离线精选媒体（配乐 / 音色 / 音效）
-const curatedMediaSrc = path.join(REPO, 'backend', 'assets', 'curated')
-if (fs.existsSync(curatedMediaSrc)) {
-  fs.cpSync(curatedMediaSrc, path.join(RES, 'curated-media'), { recursive: true })
-  console.log('resources/curated-media ✓')
-} else {
-  console.warn('提示: 未找到 backend/assets/curated，跳过内置媒体拷贝')
-}
-
-// 2c. 外部 Agent 技能包（.agents/skills）与独立 pds CLI bundle
+// 2b. 外部 Agent 技能包（.agents/skills）与独立 pds CLI bundle
 const agentSkillsSrc = path.join(REPO, '.agents', 'skills')
 if (fs.existsSync(agentSkillsSrc)) {
   fs.cpSync(agentSkillsSrc, path.join(RES, 'agent-skills'), {

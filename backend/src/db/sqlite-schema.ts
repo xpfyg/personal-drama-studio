@@ -725,9 +725,10 @@ const SYNC_ORDER_SQL = 'UPDATE style_presets SET "sort_order" = ?, "updated_at" 
 const REMOVE_SQL = 'DELETE FROM style_presets WHERE "value" = ? AND "prompt" = ?'
 
 export function initSqliteSchema(sqlite: Database.Database) {
-  for (const statement of sqliteSchemaStatements) {
-    sqlite.exec(statement)
-  }
+  const runInit = sqlite.transaction(() => {
+    for (const statement of sqliteSchemaStatements) {
+      sqlite.exec(statement)
+    }
   // 兼容已安装的桌面版；仅增加任务恢复元数据与造型卡关联字段，不改写历史生成结果。
   const taskColumns = new Set((sqlite.prepare('PRAGMA table_info(sys_task)').all() as { name: string }[]).map(c => c.name))
   for (const [name, type] of Object.entries({ config_id: 'INTEGER', config_base_url: 'TEXT', stage: 'TEXT', error_code: 'TEXT', styling_id: 'INTEGER', cost_info: 'TEXT' })) {
@@ -895,4 +896,6 @@ export function initSqliteSchema(sqlite: Database.Database) {
     }
     sqlite.prepare('INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run(happywanMigKey, '1', ts)
   }
+  })
+  runInit()
 }

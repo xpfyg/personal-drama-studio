@@ -18,3 +18,17 @@ test('Windows packaging rejects host Mach-O, truncated PE and x86 binaries', () 
     assert.deepEqual(assertWindowsX64(file),bytes)
   } finally { fs.rmSync(dir,{recursive:true,force:true}) }
 })
+
+test('electron-builder config excludes curated-media and includes custom Windows NSIS installer.nsh', () => {
+  const builderYml = fs.readFileSync(new URL('../electron-builder.yml', import.meta.url), 'utf8')
+  assert.doesNotMatch(builderYml, /curated-media/)
+  assert.match(builderYml, /include:\s*assets\/installer\.nsh/)
+
+  const nsh = fs.readFileSync(new URL('../assets/installer.nsh', import.meta.url), 'utf8')
+  for (const macro of ['customCheckAppRunning', 'customRemoveFiles', 'customUnInstallCheck', 'customUnInstallCheckCurrentUser']) {
+    assert.match(nsh, new RegExp(`!macro\\s+${macro}\\b`), `missing NSIS macro ${macro}`)
+  }
+  assert.match(nsh, /SetOutPath \$TEMP/)
+  assert.match(nsh, /taskkill\.exe"\s+\/F\s+\/T\s+\/IM/)
+  assert.doesNotMatch(nsh, /^\s*Var\s+/m, 'NSIS macros shared between installer and uninstaller must not declare Var')
+})

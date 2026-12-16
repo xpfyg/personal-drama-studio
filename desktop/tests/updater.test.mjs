@@ -18,3 +18,9 @@ test('macOS updater guards finally cleanup and handles EXDEV cross-volume apply'
   assert.match(updaterSrc, /code !== 'EXDEV'/)
   assert.match(updaterSrc, /execFile\('ditto'/)
 })
+
+test('Windows updater stops backend before launching delayed silent installer with --force-run', () => {
+  assert.match(updaterSrc, /await beforeQuitAndInstall\?\.\(\)/)
+  assert.match(updaterSrc, /\/S --force-run/)
+  assert.match(updaterSrc, /windowsVerbatimArguments:\s*true/)
+})

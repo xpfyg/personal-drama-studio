@@ -1462,8 +1462,32 @@ async function handleTranslateCommand(
       direct_available: configs.some(c => c?.supports_video_dubbing && c?.channel_type === 'direct'),
       relay_available: configs.some(c => c?.supports_video_dubbing && c?.channel_type === 'relay'),
       media_relay_ready: Boolean(assets?.media_relay_ready),
+      subtitle_eraser: assets?.subtitle_eraser || null,
       supported_languages: TRANSLATE_SUPPORTED_LANGUAGES,
     }
+  }
+
+  if (sub === 'eraser-status') {
+    return await client.request<any>('GET', '/replace/subtitle-eraser/status')
+  }
+
+  if (sub === 'install-eraser') {
+    const wait = flagBool(flags, 'wait')
+    const timeoutSec = flagNum(flags, 'timeout-sec') || 900
+    const started = await client.request<any>('POST', '/replace/subtitle-eraser/install', { sync: false }, 60_000)
+    if (!wait || started?.route_b?.installed) return started
+    const deadline = Date.now() + Math.max(60, timeoutSec) * 1000
+    while (Date.now() < deadline) {
+      await sleep(2500)
+      const st = await client.request<any>('GET', '/replace/subtitle-eraser/status')
+      if (st?.route_b?.installed && st?.route_b?.install_status !== 'installing') {
+        return st
+      }
+      if (st?.route_b?.install_status === 'failed') {
+        throw new Error(st?.route_b?.error || '安装路线 B AI 去字幕小模型失败')
+      }
+    }
+    throw new Error(`等待路线 B AI 去字幕模型安装超时（超过 ${timeoutSec} 秒）`)
   }
 
   if (sub === 'list') {
@@ -1561,12 +1585,13 @@ async function handleTranslateCommand(
     }
     const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
     const body: Record<string, any> = {}
-    const mode = flagStr(flags, 'mode')
-    if (mode) {
-      if (!['off', 'delogo', 'frosted_bar'].includes(mode)) {
-        throw new Error(`--mode 仅支持 off | delogo | frosted_bar，当前收到: ${mode}`)
+    const modeRaw = flagStr(flags, 'mode')?.trim().toLowerCase()
+    if (modeRaw) {
+      const normalizedMode = modeRaw === 'route_a' ? 'smart_stroke' : (modeRaw === 'route_b' ? 'sttn_ai' : modeRaw)
+      if (!['off', 'smart_stroke', 'sttn_ai', 'delogo', 'frosted_bar'].includes(normalizedMode)) {
+        throw new Error(`--mode 仅支持 off | smart_stroke(route_a) | sttn_ai(route_b) | delogo | frosted_bar，当前收到: ${modeRaw}`)
       }
-      body.mode = mode
+      body.mode = normalizedMode
     }
     if (flags['only-during-cues'] !== undefined) {
       body.only_during_cues = flagBool(flags, 'only-during-cues')
@@ -1734,9 +1759,22 @@ async function handleTranslateCommand(
     const audioConfigId = await resolveTranslateAudioConfigId(client, flags)
     const glossaries = parseTranslateGlossary(flags)
     const enhancement = flagStr(flags, 'enhancement') || 'medium'
-    const erasePolicy = (flagStr(flags, 'erase') || 'auto').trim().toLowerCase()
-    if (!['auto', 'off', 'delogo', 'frosted_bar'].includes(erasePolicy)) {
-      throw new Error(`--erase 仅支持 auto | off | delogo | frosted_bar，当前收到: ${erasePolicy}`)
+    const erasePolicyRaw = (flagStr(flags, 'erase') || 'auto').trim().toLowerCase()
+    const erasePolicy = erasePolicyRaw === 'route_a'
+      ? 'smart_stroke'
+      : (erasePolicyRaw === 'route_b' ? 'sttn_ai' : erasePolicyRaw)
+    if (!['auto', 'off', 'smart_stroke', 'sttn_ai', 'delogo', 'frosted_bar'].includes(erasePolicy)) {
+      throw new Error(`--erase 仅支持 auto | off | smart_stroke(route_a) | sttn_ai(route_b) | delogo | frosted_bar，当前收到: ${erasePolicyRaw}`)
+    }
+    if (erasePolicy === 'sttn_ai') {
+      const st = await client.request<any>('GET', '/replace/subtitle-eraser/status')
+      if (!st?.route_b?.installed) {
+        if (flagBool(flags, 'auto-install-eraser')) {
+          await handleTranslateCommand(client, 'install-eraser', undefined, { wait: true, 'timeout-sec': String(flagNum(flags, 'timeout-sec') || 900) })
+        } else {
+          throw new Error('路线 B（PP-OCRv4 + STTN AI 高清去字幕小模型）尚未安装下载，请先运行 ./pds translate install-eraser --wait --json 安装，或改用默认路线 A（--erase smart_stroke）')
+        }
+      }
     }
     const subtitleMode = flagStr(flags, 'subtitle-mode') || 'target_only'
     const subtitlePreset = flagStr(flags, 'preset') || 'comic_cinema'
@@ -1797,7 +1835,7 @@ async function handleTranslateCommand(
       } catch {
         // 视觉模型未配置时静默回退，不阻断翻译主流程
       }
-      if (erasePolicy === 'delogo' || erasePolicy === 'frosted_bar') {
+      if (['smart_stroke', 'sttn_ai', 'delogo', 'frosted_bar'].includes(erasePolicy)) {
         const res = await handleTranslateCommand(client, 'set-erase', undefined, {
           project: String(projectId),
           episode: String(episodeId),
@@ -1882,7 +1920,7 @@ async function handleTranslateCommand(
   }
 
   throw new Error(
-    `未知 translate 子命令: ${sub}（支持 models | list | create | get | delete | add-episode | upload | detect-subtitles | set-erase | dub | set-subtitles | export | run）`,
+    `未知 translate 子命令: ${sub}（支持 models | eraser-status | install-eraser | list | create | get | delete | add-episode | upload | detect-subtitles | set-erase | dub | set-subtitles | export | run）`,
   )
 }
 
@@ -1964,16 +2002,18 @@ function printHelp() {
   skills install-external [--source bundled|github] [--agents a,b]
                                                一键安装或更新工作台 .agents/skills 与全局 pds CLI 到外部 Agent
   translate models                             查看可用 SeedAudio 1.5 线路（官方直连 / 中转站）与支持的 13 个语种
+  translate eraser-status                      查看路线 A（默认免安装）与路线 B（PP-OCRv4 + STTN AI 小模型）安装状态
+  translate install-eraser [--wait]            一键安装下载路线 B（PP-OCRv4_det 4.5MB + STTN 63.2MB）独立环境与权重
   translate list | create --title <t> | get --project <id> | delete --project <id> | add-episode --project <id>
   translate upload --project <id> [--episode <eid>] --file <mp4Path>
   translate detect-subtitles --project <id> [--episode <eid>]
-                                               按 260-3400Hz 人声波段抽说话帧 + 视觉模型检测原片是否有硬字幕
-  translate set-erase --project <id> [--episode <eid>] --mode off|delogo|frosted_bar [--only-during-cues true|false] [--x --y --w --h]
+                                               按 260-3400Hz 人声波段抽说话帧 + 视觉模型检测原片是否有硬字幕（有则默认开路线 A）
+  translate set-erase --project <id> [--episode <eid>] --mode off|smart_stroke|sttn_ai|delogo|frosted_bar [--only-during-cues true|false] [--x --y --w --h]
   translate dub --project <id> [--episode <eid>] --lang en[,es,ja] [--channel direct|relay | --audio-config <id>] [--enhancement medium] [--glossary '<json>'] [--wait]
   translate set-subtitles --project <id> --dub <dubId> [--mode target_only|bilingual|off] [--preset comic_cinema|drama_karaoke|clean_minimal] [--scale 1.0] [--margin-v 10]
   translate export --project <id> --dub <dubId> [--out <mp4>] [--srt-out <srt>] [--source-srt-out <srt>] [--ass-out <ass>] [--track target|source|bilingual] [--wait]
-  translate run --file <mp4Path> --lang en[,es,ja] [--channel direct|relay] [--erase auto|off|delogo|frosted_bar] [--subtitle-mode target_only|bilingual|off] [--preset comic_cinema] [--out-dir <dir>]
-                                               一步全自动视频翻译配音 + 智能原片硬字幕擦除 + 烧录成片 MP4 & SRT/ASS 字幕导出
+  translate run --file <mp4Path> --lang en[,es,ja] [--channel direct|relay] [--erase auto|off|smart_stroke|sttn_ai|delogo|frosted_bar] [--subtitle-mode target_only|bilingual|off] [--preset comic_cinema] [--out-dir <dir>]
+                                               一步全自动视频翻译配音 + 智能原片硬字幕擦除（默认路线 A） + 烧录成片 MP4 & SRT/ASS 字幕导出
   pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]
 `)
 }

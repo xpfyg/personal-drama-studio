@@ -56,6 +56,7 @@ export interface UpdateState {
 
 let state: UpdateState = { status: 'idle', currentVersion: '', releaseUrl: RELEASE_LATEST_PAGE }
 let mainWindow: () => BrowserWindow | null
+let beforeQuitAndInstall: (() => Promise<void>) | undefined
 
 function sendProgress(percent: number) {
   state.downloadProgress = percent
@@ -266,8 +267,17 @@ async function doApply(): Promise<void> {
   }
 
   if (process.platform === 'win32') {
-    // NSIS 静默安装：detached 拉起安装器后退出当前实例
-    spawn(downloaded, ['/S'], { detached: true, stdio: 'ignore' }).unref()
+    try {
+      await beforeQuitAndInstall?.()
+    } catch { /* best effort before quit */ }
+    // 延迟约 1s 待当前主进程彻底退出并释放 .exe/.dll/.node 句柄后静默覆盖安装，并通过 --force-run 自动重启新版
+    const comspec = process.env.ComSpec || 'cmd.exe'
+    const quoted = `"${downloaded.replace(/"/g, '""')}"`
+    spawn(
+      comspec,
+      ['/d', '/s', '/c', `"ping 127.0.0.1 -n 2 > nul & ${quoted} /S --force-run"`],
+      { detached: true, stdio: 'ignore', windowsVerbatimArguments: true },
+    ).unref()
     app.quit()
     return
   }
@@ -277,8 +287,12 @@ async function doApply(): Promise<void> {
 
 // ---- 注册 ----
 
-export function registerUpdater(getWindow: () => BrowserWindow | null): void {
+export function registerUpdater(
+  getWindow: () => BrowserWindow | null,
+  onBeforeQuitAndInstall?: () => Promise<void>,
+): void {
   mainWindow = getWindow
+  beforeQuitAndInstall = onBeforeQuitAndInstall
   state.currentVersion = app.getVersion()
 
   ipcMain.handle('huobao:update-state', () => state)

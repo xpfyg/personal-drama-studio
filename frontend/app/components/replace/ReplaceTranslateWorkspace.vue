@@ -169,7 +169,7 @@
                   @mousedown="onEraseBoxMouseDown"
                 >
                   <span v-if="showEraseGuide" class="erase-guide-label">
-                    {{ localEraseMode === 'frosted_bar' ? '毛玻璃擦除区' : 'delogo 擦除区' }} · 按住上下拖动
+                    {{ eraseGuideLabel }} · 按住上下拖动
                   </span>
                 </div>
 
@@ -438,27 +438,57 @@
           </div>
 
           <div class="field-group">
-            <label>原片硬字幕擦除方式（0 成本极速）</label>
-            <div class="radio-row">
+            <label>原片硬字幕擦除方式（默认路线 A，选路线 B 按需安装）</label>
+            <div class="erase-route-grid">
               <button
                 type="button"
-                class="chip-btn"
+                class="route-btn"
                 :class="{ active: localEraseMode === 'off' }"
                 @click="onChangeEraseMode('off')"
-              >不擦除</button>
+              >
+                <span class="route-name">不擦除</span>
+                <span class="route-sub">原画无损</span>
+              </button>
               <button
                 type="button"
-                class="chip-btn"
+                class="route-btn"
+                :class="{ active: localEraseMode === 'smart_stroke' }"
+                @click="onChangeEraseMode('smart_stroke')"
+              >
+                <span class="route-name">路线 A · 笔画无痕</span>
+                <span class="route-tag tag-default">默认 · 免安装</span>
+              </button>
+              <button
+                type="button"
+                class="route-btn"
+                :class="{ active: localEraseMode === 'sttn_ai' }"
+                @click="onChangeEraseMode('sttn_ai')"
+              >
+                <span class="route-name">路线 B · AI 高清</span>
+                <span
+                  class="route-tag"
+                  :class="routeBInstalled ? 'tag-ready' : 'tag-install'"
+                >
+                  {{ routeBInstalled ? '已就绪' : '需下载 ~68MB' }}
+                </span>
+              </button>
+            </div>
+            <div class="erase-legacy-row">
+              <span class="legacy-label">极速传统遮罩：</span>
+              <button
+                type="button"
+                class="mini-chip"
                 :class="{ active: localEraseMode === 'delogo' }"
                 @click="onChangeEraseMode('delogo')"
-              >delogo 擦除</button>
+              >delogo 整框</button>
               <button
                 type="button"
-                class="chip-btn"
+                class="mini-chip"
                 :class="{ active: localEraseMode === 'frosted_bar' }"
                 @click="onChangeEraseMode('frosted_bar')"
               >毛玻璃底条</button>
             </div>
+            <p class="erase-mode-hint">{{ eraseModeHint }}</p>
           </div>
 
           <template v-if="localEraseMode !== 'off'">
@@ -671,6 +701,77 @@
         </div>
       </div>
     </div>
+
+    <!-- 路线 B：AI 时序去字幕小模型安装下载提示弹窗 -->
+    <div v-if="showEraserInstallModal" class="modal-mask" @click.self="closeEraserInstallModal">
+      <div class="modal-card eraser-modal-card">
+        <div class="modal-head">
+          <h3>安装路线 B · AI 高清去字幕小模型</h3>
+          <button type="button" class="close-x" @click="closeEraserInstallModal">×</button>
+        </div>
+        <p class="modal-desc">
+          路线 B 使用本地 <strong>PP-OCRv4_det (4.5MB)</strong> 神经网络文字检测 + <strong>STTN (63.2MB)</strong> 时空 Transformer 视频修复小模型，仅对字幕裁剪条带执行跨帧注意力无痕补背景，适合复杂背景与大幅度运镜短剧。
+        </p>
+
+        <div class="eraser-env-box">
+          <div class="env-row">
+            <span class="env-k">硬件加速</span>
+            <span class="env-v">{{ eraserStatus?.route_b?.device_label || '自动检测 MPS / CUDA / CPU' }}</span>
+          </div>
+          <div class="env-row">
+            <span class="env-k">Python 环境</span>
+            <span v-if="eraserStatus?.route_b?.python_found" class="env-v ok">
+              ✓ 已就绪（Python {{ eraserStatus.route_b.python_version }}）
+            </span>
+            <span v-else class="env-v warn">
+              ⚠ 未检测到兼容的 Python 3.10–3.13
+            </span>
+          </div>
+          <div class="env-row">
+            <span class="env-k">下载内容</span>
+            <span class="env-v">PP-OCRv4_det (4.5MB) + STTN (63.2MB) + 独立虚拟环境（隔离在 ~/.tuotu-drama/subtitle-eraser）</span>
+          </div>
+        </div>
+
+        <div v-if="eraserStatus && !eraserStatus.route_b?.python_found" class="py-hint-box">
+          <div class="py-hint-title">请先安装 Python 3.12（支持国内高速下载依赖）</div>
+          <code class="py-hint-cmd">{{ eraserStatus.route_b?.python_install_hint || 'brew install python@3.12' }}</code>
+          <button type="button" class="mini-btn" @click="refreshEraserStatus">安装完点此重新检测</button>
+        </div>
+
+        <div v-if="eraserInstalling || eraserInstallError || routeBInstalled" class="install-progress-box">
+          <div class="prog-top">
+            <span class="prog-stage">{{ eraserStatus?.route_b?.stage || (eraserInstalling ? '正在安装下载…' : '') }}</span>
+            <span class="prog-pct">{{ eraserStatus?.route_b?.progress ?? 0 }}%</span>
+          </div>
+          <div class="prog-bar-track">
+            <div
+              class="prog-bar-fill"
+              :class="{ err: Boolean(eraserInstallError), done: routeBInstalled }"
+              :style="{ width: `${eraserStatus?.route_b?.progress ?? 0}%` }"
+            />
+          </div>
+          <p v-if="eraserInstallError" class="install-err-msg">{{ eraserInstallError }}</p>
+          <pre v-if="eraserStatus?.route_b?.logs?.length" class="install-log-box">{{ eraserStatus.route_b.logs.slice(-8).join('\n') }}</pre>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" @click="closeEraserInstallModal">
+            {{ eraserInstalling ? '后台继续下载' : '暂不安装（用默认路线 A）' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="eraserInstalling || !eraserStatus?.route_b?.python_found"
+            @click="handleInstallRouteB"
+          >
+            <Loader2 v-if="eraserInstalling" :size="14" class="spin" />
+            <Download v-else :size="14" />
+            {{ eraserInstalling ? '正在安装并下载模型…' : '一键安装并下载模型（~68MB）' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -737,9 +838,41 @@ const eraseDetectStatus = ref<'unchecked' | 'detected' | 'clean' | 'manual'>('un
 const eraseReason = ref('')
 const eraseSampleTexts = ref<string[]>([])
 const eraseSampledAtSecs = ref<number[]>([])
-const localEraseMode = ref<'off' | 'delogo' | 'frosted_bar'>('off')
+const localEraseMode = ref<'off' | 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar'>('off')
 const localEraseOnlyDuringCues = ref(true)
 const localEraseBox = reactive({ xPct: 6, yPct: 76, wPct: 88, hPct: 10 })
+
+// 路线 B（AI 小模型）安装状态与弹窗
+const eraserStatus = ref<any>(props.libraryAssets?.subtitle_eraser || null)
+const showEraserInstallModal = ref(false)
+let eraserPollTimer: ReturnType<typeof setInterval> | null = null
+
+const routeBInstalled = computed(() => Boolean(eraserStatus.value?.route_b?.installed))
+const eraserInstalling = computed(() => eraserStatus.value?.route_b?.install_status === 'installing')
+const eraserInstallError = computed(() =>
+  eraserStatus.value?.route_b?.install_status === 'failed' ? (eraserStatus.value?.route_b?.error || '安装失败') : '',
+)
+const eraseGuideLabel = computed(() => {
+  if (localEraseMode.value === 'smart_stroke') return '路线 A · 笔画无痕擦除区'
+  if (localEraseMode.value === 'sttn_ai') return '路线 B · AI 高清擦除区'
+  if (localEraseMode.value === 'frosted_bar') return '毛玻璃底条擦除区'
+  return 'delogo 擦除区'
+})
+const eraseModeHint = computed(() => {
+  if (localEraseMode.value === 'smart_stroke') {
+    return '路线 A（默认免安装）：仅扣出文字笔画与黑边轮廓，跨帧借用同镜头真实背景像素 + 方向感知修复，保留局部背景纹理。'
+  }
+  if (localEraseMode.value === 'sttn_ai') {
+    return '路线 B（高清 AI 小模型）：PP-OCRv4_det 神经网络定位 + STTN 时空 Transformer 跨帧修复，适合复杂动态背景。'
+  }
+  if (localEraseMode.value === 'delogo') {
+    return '极速整框 delogo：FFmpeg 内置矩形周边插值，速度快但整块区域较糊。'
+  }
+  if (localEraseMode.value === 'frosted_bar') {
+    return '毛玻璃柔化底条：用半透明柔化暗底遮盖原字幕，适合新译文字幕直接叠在上方。'
+  }
+  return '当前不擦除原画面；如原片有硬字幕，推荐点击「AI 抽帧检测」或直接开启默认「路线 A · 笔画无痕」。'
+})
 
 const editingCues = ref<Array<{ index: number; startSec: number; endSec: number; sourceText: string; targetText: string }>>([])
 const cuesDirty = ref(false)
@@ -905,7 +1038,91 @@ function onEraseWidthInput() {
   localEraseBox.xPct = Math.max(1, Math.round(((100 - localEraseBox.wPct) / 2) * 10) / 10)
 }
 
-async function onChangeEraseMode(mode: 'off' | 'delogo' | 'frosted_bar') {
+async function refreshEraserStatus() {
+  try {
+    const st = await replaceAPI.getSubtitleEraserStatus()
+    eraserStatus.value = st
+    return st
+  } catch {
+    return eraserStatus.value
+  }
+}
+
+function stopEraserPolling() {
+  if (eraserPollTimer) {
+    clearInterval(eraserPollTimer)
+    eraserPollTimer = null
+  }
+}
+
+function startEraserPolling() {
+  stopEraserPolling()
+  eraserPollTimer = setInterval(async () => {
+    const st = await refreshEraserStatus()
+    if (!st?.route_b) return
+    if (st.route_b.installed && st.route_b.install_status !== 'installing') {
+      stopEraserPolling()
+      localEraseMode.value = 'sttn_ai'
+      showEraseGuide.value = true
+      await saveEraseConfig()
+      toast.success('路线 B AI 去字幕小模型安装完成，已自动切换为路线 B！')
+      showEraserInstallModal.value = false
+    } else if (st.route_b.install_status === 'failed') {
+      stopEraserPolling()
+    }
+  }, 1500)
+}
+
+function closeEraserInstallModal() {
+  showEraserInstallModal.value = false
+  if (!eraserInstalling.value) stopEraserPolling()
+}
+
+async function handleInstallRouteB() {
+  try {
+    const st = await replaceAPI.installSubtitleEraser(false)
+    eraserStatus.value = st
+    if (st?.route_b?.installed) {
+      localEraseMode.value = 'sttn_ai'
+      showEraseGuide.value = true
+      await saveEraseConfig()
+      toast.success('路线 B 已就绪并切换生效')
+      showEraserInstallModal.value = false
+      return
+    }
+    startEraserPolling()
+  } catch (err: any) {
+    toast.error(err?.message || '启动安装失败')
+  }
+}
+
+watch(
+  () => props.libraryAssets?.subtitle_eraser,
+  (val) => {
+    if (val) eraserStatus.value = val
+  },
+  { immediate: true },
+)
+
+onMounted(() => {
+  void refreshEraserStatus()
+})
+
+onBeforeUnmount(() => {
+  stopEraserPolling()
+})
+
+async function onChangeEraseMode(mode: 'off' | 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar') {
+  if (mode === 'sttn_ai') {
+    const st = await refreshEraserStatus()
+    if (!st?.route_b?.installed) {
+      showEraserInstallModal.value = true
+      if (st?.route_b?.install_status === 'installing') {
+        startEraserPolling()
+      }
+      return
+    }
+  }
   localEraseMode.value = mode
   if (mode !== 'off') showEraseGuide.value = true
   else showEraseGuide.value = false
@@ -1625,10 +1842,200 @@ async function saveProjectGlossary() {
   -webkit-backdrop-filter: blur(7px);
   background: rgba(15, 23, 42, 0.12);
 }
+.erase-overlay.erase-smart_stroke,
+.erase-overlay.erase-sttn_ai {
+  background: rgba(14, 165, 233, 0.08);
+}
 .erase-overlay.erase-frosted_bar {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   background: rgba(15, 23, 42, 0.34);
+}
+.erase-route-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.route-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.15s ease;
+}
+.route-btn:hover {
+  border-color: var(--accent);
+}
+.route-btn.active {
+  border-color: var(--accent);
+  background: rgba(79, 70, 229, 0.1);
+}
+.route-name {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+.route-sub,
+.route-tag {
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--text-3);
+}
+.route-tag {
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.route-tag.tag-default {
+  background: rgba(79, 70, 229, 0.12);
+  color: var(--accent);
+}
+.route-tag.tag-ready {
+  background: rgba(22, 163, 74, 0.14);
+  color: #15803d;
+}
+.route-tag.tag-install {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+.erase-legacy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+.legacy-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.mini-chip {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+.mini-chip.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(79, 70, 229, 0.08);
+}
+.erase-mode-hint {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-3);
+}
+.eraser-modal-card {
+  max-width: 520px;
+}
+.eraser-env-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.env-row {
+  display: flex;
+  gap: 10px;
+  line-height: 1.45;
+}
+.env-k {
+  flex: 0 0 74px;
+  color: var(--text-3);
+  font-weight: 500;
+}
+.env-v {
+  color: var(--text-1);
+  word-break: break-word;
+}
+.env-v.ok {
+  color: #15803d;
+  font-weight: 500;
+}
+.env-v.warn {
+  color: #b45309;
+  font-weight: 500;
+}
+.py-hint-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.08);
+}
+.py-hint-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #92400e;
+}
+.py-hint-cmd {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.07);
+  font-size: 12px;
+  user-select: all;
+}
+.install-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.prog-top {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.prog-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-2, #e5e7eb);
+  overflow: hidden;
+}
+.prog-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.prog-bar-fill.done {
+  background: #16a34a;
+}
+.prog-bar-fill.err {
+  background: #dc2626;
+}
+.install-err-msg {
+  margin: 0;
+  font-size: 12px;
+  color: #dc2626;
+}
+.install-log-box {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #cbd5e1;
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 .erase-overlay.with-guide {
   pointer-events: auto;

@@ -192,24 +192,27 @@ const BUILTIN_LIBRARY_MODEL_SKILL_DIRS = [
 function syncWorkspaceTemplate(templateDir: string, destDir: string) {
   const marker = path.join(destDir, '.template-version')
   if (fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === TEMPLATE_VERSION) return
+  const destExisted = fs.existsSync(destDir)
   fs.cpSync(templateDir, destDir, { recursive: true, force: false, errorOnExist: false })
-  fs.cpSync(path.join(templateDir, 'prompts'), path.join(destDir, 'prompts'), { recursive: true, force: true })
-  // 同步内置核心 Agent 技能目录（含 studio-director），避免旧版冲突规范残留；保留用户自建技能不被覆盖
-  for (const dir of BUILTIN_CORE_SKILL_DIRS) {
-    const src = path.join(templateDir, 'skills', dir)
-    if (fs.existsSync(src)) {
-      fs.cpSync(src, path.join(destDir, 'skills', dir), { recursive: true, force: true })
+  if (destExisted) {
+    fs.cpSync(path.join(templateDir, 'prompts'), path.join(destDir, 'prompts'), { recursive: true, force: true })
+    // 同步内置核心 Agent 技能目录（含 studio-director），避免旧版冲突规范残留；保留用户自建技能不被覆盖
+    for (const dir of BUILTIN_CORE_SKILL_DIRS) {
+      const src = path.join(templateDir, 'skills', dir)
+      if (fs.existsSync(src)) {
+        fs.cpSync(src, path.join(destDir, 'skills', dir), { recursive: true, force: true })
+      }
     }
-  }
-  // 同步 5 套内置视频模型专属提示词指南 Skill（不覆盖用户自建的其他 library 技能）
-  for (const dir of BUILTIN_LIBRARY_MODEL_SKILL_DIRS) {
-    const src = path.join(templateDir, 'skills', 'library', dir)
-    if (fs.existsSync(src)) {
-      fs.cpSync(src, path.join(destDir, 'skills', 'library', dir), { recursive: true, force: true })
+    // 同步 5 套内置视频模型专属提示词指南 Skill（不覆盖用户自建的其他 library 技能）
+    for (const dir of BUILTIN_LIBRARY_MODEL_SKILL_DIRS) {
+      const src = path.join(templateDir, 'skills', 'library', dir)
+      if (fs.existsSync(src)) {
+        fs.cpSync(src, path.join(destDir, 'skills', 'library', dir), { recursive: true, force: true })
+      }
     }
+    // 清理旧版内置白模技能（白模预演已统一迁至外部 Agent 技能包 .agents/skills）
+    fs.rmSync(path.join(destDir, 'skills', 'library', 'happywan-clay-render'), { recursive: true, force: true })
   }
-  // 清理旧版内置白模技能（白模预演已统一迁至外部 Agent 技能包 .agents/skills）
-  fs.rmSync(path.join(destDir, 'skills', 'library', 'happywan-clay-render'), { recursive: true, force: true })
   fs.writeFileSync(marker, TEMPLATE_VERSION)
 }
 
@@ -248,9 +251,6 @@ function startBackend(): void {
     SQLITE_PATH: path.join(currentDataDir, 'huobao.sqlite3'),
     WORKSPACE_PATH: currentWorkspaceDir,
     FRONTEND_DIST: currentFrontendDist,
-    CURATED_MEDIA_DIR: app.isPackaged
-      ? path.join(resources, 'curated-media')
-      : path.join(REPO_ROOT, 'backend', 'assets', 'curated'),
     HUOBAO_VERSION: app.getVersion(),
     HUOBAO_DESKTOP_EXEC: process.execPath,
     AGENT_SKILLS_DIR: app.isPackaged
@@ -453,7 +453,7 @@ const migrationDeps = {
   normCase,
 }
 registerMigrationIpc(migrationDeps)
-registerUpdater(() => mainWindow)
+registerUpdater(() => mainWindow, stopBackend)
 
 app.on('before-quit', () => {
   quitting = true

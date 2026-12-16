@@ -18,6 +18,8 @@ import { checkFfmpegSuite, ffmpeg, ffmpegPath } from '../../utils/ffmpeg.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../../utils/paths.js'
 import { generateImageThumb } from '../../utils/storage.js'
 import { decideDurationFix } from './segment-planner.js'
+import { eraseSubtitleStripRouteA } from './stroke-inpaint.js'
+import { eraseSubtitleStripRouteB } from './subtitle-eraser-env.js'
 import type { DurationFixDecision, ReplaceSubShot, ReplaceSubtitleEraseConfig } from './types.js'
 
 /** 切段与归一化共享编码参数，保证最终 concat demuxer 可直接流复制 */
@@ -1301,16 +1303,91 @@ export async function muxDubAudioAndBurnSubtitles(opts: {
     return
   }
 
-  // 计算安全像素边界（delogo 需要距画面四边留出至少 2px 余量防止越界报错）
+  // 计算安全像素边界（delogo 需要距画面四边留出至少 2px 余量防止越界报错；条带编码宽高需为偶数）
   const probe = await probeSourceVideo(opts.absSourceVideo)
   const W = Math.max(32, probe.width)
   const H = Math.max(32, probe.height)
   const box = opts.eraseConfig!.box
-  const x = Math.max(2, Math.min(W - 14, Math.round((box.xPct / 100) * W)))
-  const y = Math.max(2, Math.min(H - 14, Math.round((box.yPct / 100) * H)))
-  const w = Math.max(10, Math.min(W - 2 - x, Math.round((box.wPct / 100) * W)))
-  const h = Math.max(10, Math.min(H - 2 - y, Math.round((box.hPct / 100) * H)))
+  const x = Math.max(2, Math.min(W - 18, Math.round((box.xPct / 100) * W)))
+  const y = Math.max(2, Math.min(H - 18, Math.round((box.yPct / 100) * H)))
+  const rawW = Math.max(16, Math.min(W - 2 - x, Math.round((box.wPct / 100) * W)))
+  const rawH = Math.max(16, Math.min(H - 2 - y, Math.round((box.hPct / 100) * H)))
+  const w = Math.max(16, rawW - (rawW % 2))
+  const h = Math.max(16, rawH - (rawH % 2))
   const enableExpr = opts.eraseConfig!.onlyDuringCues ? buildCueTimelineEnableExpr(opts.cues) : null
+
+  if (eraseMode === 'smart_stroke' || eraseMode === 'sttn_ai') {
+    let activeIntervals: Array<[number, number]> | null = null
+    if (opts.eraseConfig!.onlyDuringCues) {
+      const cueIntervals = (opts.cues || [])
+        .filter(c => Number.isFinite(c.startSec) && Number.isFinite(c.endSec) && c.endSec > c.startSec)
+        .map(c => [Math.max(0, c.startSec - 0.15), c.endSec + 0.15] as [number, number])
+      if (cueIntervals.length) {
+        activeIntervals = cueIntervals
+      } else {
+        const bursts = await detectVocalSpeechBursts(opts.absSourceVideo).catch(() => [])
+        if (bursts.length) {
+          activeIntervals = bursts.map(b => [Math.max(0, b.startSec - 0.2), b.endSec + 0.2] as [number, number])
+        }
+      }
+    }
+
+    const tempDir = path.join(STORAGE_ROOT, 'temp')
+    await fsp.mkdir(tempDir, { recursive: true })
+    const tmpStripMp4 = path.join(tempDir, `substrip_${eraseMode}_${uuid()}.mp4`)
+    try {
+      const stripOpts = {
+        absSourceVideo: opts.absSourceVideo,
+        absOutStripVideo: tmpStripMp4,
+        x,
+        y,
+        w,
+        h,
+        fps: probe.fps || 24,
+        activeIntervals,
+      }
+      if (eraseMode === 'sttn_ai') {
+        await eraseSubtitleStripRouteB(stripOpts)
+      } else {
+        await eraseSubtitleStripRouteA(stripOpts)
+      }
+
+      const ovFilter = enableExpr
+        ? `overlay=${x}:${y}:eof_action=pass:enable='${enableExpr}'`
+        : `overlay=${x}:${y}:eof_action=pass`
+      const parts = [
+        `[0:v][1:v]${ovFilter}[verased]`,
+      ]
+      let finalVLabel = '[verased]'
+      if (hasAss && opts.absAssPath) {
+        parts.push(`[verased]ass='${escapeAssFilterPath(opts.absAssPath)}'[vout]`)
+        finalVLabel = '[vout]'
+      }
+
+      await runFfmpegArgs([
+        '-y', '-hide_banner',
+        '-i', opts.absSourceVideo,
+        '-i', tmpStripMp4,
+        '-i', opts.absDubAudio,
+        '-filter_complex', parts.join(';'),
+        '-map', finalVLabel,
+        '-map', '2:a:0',
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-crf', '18',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-ar', '48000',
+        '-b:a', '192k',
+        ...durArgs,
+        '-movflags', '+faststart',
+        opts.absOutputMp4,
+      ])
+    } finally {
+      await fsp.rm(tmpStripMp4, { force: true }).catch(() => {})
+    }
+    return
+  }
 
   if (eraseMode === 'delogo') {
     const delogoFilter = enableExpr
