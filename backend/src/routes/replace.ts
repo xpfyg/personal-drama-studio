@@ -161,6 +161,7 @@ function formatDub(row: typeof schema.replaceDubs.$inferSelect) {
     subtitle_scale: Number.isFinite(Number(row.subtitleScale)) ? Number(row.subtitleScale) : DEFAULT_DUB_SUBTITLE_SCALE,
     margin_v_pct: row.marginVPct ?? DEFAULT_DUB_MARGIN_V_PCT,
     dubbed_audio_path: row.dubbedAudioPath,
+    seed_video_path: row.seedVideoPath ?? null,
     dubbed_video_path: row.dubbedVideoPath,
     source_srt_path: row.sourceSrtPath,
     target_srt_path: row.targetSrtPath,
@@ -3011,6 +3012,7 @@ app.delete('/:id/dubs/:dubId', async (c) => {
 
   const rels = [
     dub.dubbedAudioPath,
+    dub.seedVideoPath,
     dub.dubbedVideoPath,
     dub.sourceSrtPath,
     dub.targetSrtPath,

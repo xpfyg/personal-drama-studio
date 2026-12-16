@@ -110,6 +110,17 @@
                   译制成片{{ activeDub ? `（${activeDub.short_label}）` : '' }}
                 </button>
                 <button
+                  v-if="activeDub?.seed_video_path"
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: previewAudioSource === 'seed_video' }"
+                  title="查看 SeedAudio 1.5 通过 include: [video_url] 原生直出的配音成品视频"
+                  @click="setAudioSource('seed_video')"
+                >
+                  <Film :size="14" />
+                  SeedAudio 直出{{ activeDub ? `（${activeDub.short_label}）` : '' }}
+                </button>
+                <button
                   type="button"
                   class="seg-btn"
                   :class="{ active: previewAudioSource === 'dub' && Boolean(activeDub?.dubbed_audio_path) }"
@@ -122,7 +133,7 @@
                 <button
                   type="button"
                   class="seg-btn"
-                  :class="{ active: previewAudioSource === 'original' || (!activeDub?.dubbed_audio_path && !activeDub?.dubbed_video_path) }"
+                  :class="{ active: previewAudioSource === 'original' || (!activeDub?.dubbed_audio_path && !activeDub?.dubbed_video_path && !activeDub?.seed_video_path) }"
                   @click="setAudioSource('original')"
                 >
                   <Volume1 :size="14" />
@@ -164,6 +175,7 @@
                   @seeking="onVideoSeek"
                   @ratechange="onVideoRateChange"
                   @timeupdate="onVideoTimeUpdate"
+                  @loadedmetadata="onVideoLoadedMetadata"
                   @ended="onVideoPause"
                 />
                 <audio
@@ -189,9 +201,9 @@
                   </span>
                 </div>
 
-                <!-- 所见即所得实时字幕预览叠层（查看已烧录的译制成片时隐藏，避免字幕重叠） -->
+                <!-- 所见即所得实时字幕预览叠层（查看已烧录的译制成片或 SeedAudio 原生直出视频时隐藏） -->
                 <div
-                  v-if="previewAudioSource !== 'exported' && activeSubtitleCue && localSubtitleMode !== 'off'"
+                  v-if="previewAudioSource !== 'exported' && previewAudioSource !== 'seed_video' && activeSubtitleCue && localSubtitleMode !== 'off'"
                   class="subtitle-overlay"
                   :style="subtitleOverlayStyle"
                 >
@@ -758,6 +770,12 @@
               class="dl-link"
             >下载 .ASS</a>
             <a
+              v-if="activeDub.seed_video_path"
+              :href="mediaUrl(activeDub.seed_video_path)"
+              download
+              class="dl-link"
+            >下载直出视频</a>
+            <a
               v-if="activeDub.dubbed_audio_path"
               :href="mediaUrl(activeDub.dubbed_audio_path)"
               download
@@ -1047,7 +1065,8 @@ const selectedAudioConfigId = ref<number | null>(null)
 const selectedTargetLang = ref('en')
 const selectedEnhancement = ref<'off' | 'low' | 'medium' | 'high'>('medium')
 
-const previewAudioSource = ref<'exported' | 'dub' | 'original'>('dub')
+const previewAudioSource = ref<'exported' | 'seed_video' | 'dub' | 'original'>('dub')
+let pendingRestoreTimeSec: number | null = null
 const exportDirty = ref(false)
 const videoFrameRef = ref<HTMLElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
@@ -1209,6 +1228,9 @@ const stageVideoSrc = computed(() => {
   if (previewAudioSource.value === 'exported' && activeDub.value?.dubbed_video_path) {
     return mediaUrl(activeDub.value.dubbed_video_path)
   }
+  if (previewAudioSource.value === 'seed_video' && activeDub.value?.seed_video_path) {
+    return mediaUrl(activeDub.value.seed_video_path)
+  }
   return activeEpisodeSourceUrl.value
 })
 
@@ -1238,7 +1260,7 @@ const activeEpisodeSourceUrl = computed(() =>
 )
 
 const shouldRenderEraseOverlay = computed(() => {
-  if (previewAudioSource.value === 'exported') return false
+  if (previewAudioSource.value === 'exported' || previewAudioSource.value === 'seed_video') return false
   if (localEraseMode.value === 'off') return false
   if (showEraseGuide.value || draggingEraseBox.value) return true
   if (!localEraseOnlyDuringCues.value) return true
@@ -1403,7 +1425,7 @@ function enterLivePreviewForEdit() {
   if (activeDub.value?.dubbed_video_path) {
     exportDirty.value = true
   }
-  if (previewAudioSource.value === 'exported') {
+  if (previewAudioSource.value === 'exported' || previewAudioSource.value === 'seed_video') {
     previewAudioSource.value = activeDub.value?.dubbed_audio_path ? 'dub' : 'original'
     nextTick(() => {
       applyMuteState()
@@ -1649,11 +1671,27 @@ watch(
       showEraseGuide.value = false
       nextTick(() => applyMuteState())
     } else if (!nextPath && previewAudioSource.value === 'exported') {
-      previewAudioSource.value = activeDub.value?.dubbed_audio_path ? 'dub' : 'original'
+      previewAudioSource.value = activeDub.value?.seed_video_path
+        ? 'seed_video'
+        : (activeDub.value?.dubbed_audio_path ? 'dub' : 'original')
       nextTick(() => applyMuteState())
     }
   },
   { immediate: true },
+)
+
+watch(
+  () => activeDub.value?.seed_video_path,
+  (nextSeedPath, prevSeedPath) => {
+    if (nextSeedPath && nextSeedPath !== prevSeedPath && !activeDub.value?.dubbed_video_path) {
+      previewAudioSource.value = 'seed_video'
+      showEraseGuide.value = false
+      nextTick(() => applyMuteState())
+    } else if (!nextSeedPath && previewAudioSource.value === 'seed_video') {
+      previewAudioSource.value = activeDub.value?.dubbed_audio_path ? 'dub' : 'original'
+      nextTick(() => applyMuteState())
+    }
+  },
 )
 
 watch(
@@ -1707,12 +1745,30 @@ function applyMuteState() {
   }
 }
 
-function setAudioSource(mode: 'exported' | 'dub' | 'original') {
+function setAudioSource(mode: 'exported' | 'seed_video' | 'dub' | 'original') {
+  const curT = videoRef.value?.currentTime ?? currentTimeSec.value
+  if (Number.isFinite(curT) && curT > 0.1) {
+    pendingRestoreTimeSec = curT
+  }
   previewAudioSource.value = mode
-  if (mode === 'exported') {
+  if (mode === 'exported' || mode === 'seed_video') {
     showEraseGuide.value = false
   }
   nextTick(() => applyMuteState())
+}
+
+function onVideoLoadedMetadata() {
+  const v = videoRef.value
+  if (!v) return
+  if (pendingRestoreTimeSec !== null && Number.isFinite(pendingRestoreTimeSec)) {
+    const target = Math.min(pendingRestoreTimeSec, Math.max(0, (v.duration || pendingRestoreTimeSec) - 0.05))
+    pendingRestoreTimeSec = null
+    if (target > 0.1) {
+      v.currentTime = target
+      currentTimeSec.value = target
+    }
+  }
+  applyMuteState()
 }
 
 function onVideoPlay() {

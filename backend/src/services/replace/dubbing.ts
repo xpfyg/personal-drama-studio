@@ -488,7 +488,7 @@ export async function runEpisodeVideoDubbing(opts: {
     const stamp = Date.now()
     const totalDurSec = Number(ep.durationSec || 0)
 
-    // 原始视频完整单次直传（不切片、不转码、不传字幕）
+    // 原始视频完整单次直传（不切片、不转码、不传字幕；同步通过 include.video_url 输出 SeedAudio 原生配音成品视频，且严禁传入 speech_rate）
     const res = await runVolcengineArkAudioTask(audioCfg, {
       dubbingVideoUrl: opts.sourceVideoOverrideUrl || ep.sourcePath!,
       dubbingConfig: {
@@ -498,7 +498,7 @@ export async function runEpisodeVideoDubbing(opts: {
       },
       outputFormat: 'mp3',
       audioConfig: { sample_rate: 44100 },
-      include: ['subtitles.srt', 'subtitles_source.srt'],
+      include: ['video_url', 'subtitles.srt', 'subtitles_source.srt'],
       watermark: false,
       timeoutMs: DUBBING_REQUEST_TIMEOUT_MS,
     })
@@ -512,7 +512,9 @@ export async function runEpisodeVideoDubbing(opts: {
       status: 'running',
       progress: 82,
       episodeId: ep.id,
-      message: `正在保存译制音轨与自动生成的双语字幕（${langOpt.label}）…`,
+      message: res.videoUrl
+        ? `正在下载 SeedAudio 成品视频、译制音轨与双语字幕（${langOpt.label}）…`
+        : `正在保存译制音轨与自动生成的双语字幕（${langOpt.label}）…`,
       updatedAt: now(),
     })
 
@@ -521,6 +523,29 @@ export async function runEpisodeVideoDubbing(opts: {
     const finalAudioRel = toRelPath(outAudioAbs)
     const upstreamTaskId = res.upstreamTaskId || null
     const totalDurationMs = Number(res.usage?.final_duration_ms || res.usage?.duration_ms || Math.round(totalDurSec * 1000))
+
+    // 若 SeedAudio 1.5 通过 include: ['video_url'] 同步返回了配音成品视频，下载落盘供界面直接对比播放与下载
+    let finalSeedVideoRel: string | null = null
+    if (res.videoUrl) {
+      try {
+        const srcExt = path.extname(ep.sourcePath || '').toLowerCase()
+        const urlExtMatch = /\.(mp4|mov|m4v|webm)(?:\?|$)/i.exec(res.videoUrl)
+        const videoExt = ['.mp4', '.mov', '.m4v', '.webm'].includes(srcExt)
+          ? srcExt
+          : (urlExtMatch ? `.${urlExtMatch[1].toLowerCase()}` : '.mp4')
+        const dlVid = await fetch(res.videoUrl, { signal: AbortSignal.timeout(180_000) })
+        if (dlVid.ok) {
+          const vidBuf = Buffer.from(await dlVid.arrayBuffer())
+          if (vidBuf.length > 4096) {
+            const outSeedVideoAbs = path.join(dubDir, `dub_seed_${safeLang}_${opts.dubId}_${stamp}${videoExt}`)
+            await fsp.writeFile(outSeedVideoAbs, vidBuf)
+            finalSeedVideoRel = toRelPath(outSeedVideoAbs)
+          }
+        }
+      } catch (vidErr: any) {
+        console.warn(`[ReplaceDubbing] 下载 SeedAudio 直出成品视频失败（已保留音轨与字幕）:`, vidErr?.message || vidErr)
+      }
+    }
 
     const [mergedSourceCues, mergedTargetCues] = await Promise.all([
       fetchSubtitleListCues(res.sourceSubtitles),
@@ -558,6 +583,7 @@ export async function runEpisodeVideoDubbing(opts: {
         cuesJson: JSON.stringify(alignedCues),
         marginVPct: effectiveMarginVPct,
         dubbedAudioPath: finalAudioRel,
+        seedVideoPath: finalSeedVideoRel,
         dubbedVideoPath: null,
         sourceSrtPath: subArtifacts.sourceSrtPath,
         targetSrtPath: subArtifacts.targetSrtPath,

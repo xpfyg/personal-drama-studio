@@ -137,7 +137,8 @@ test('runVolcengineArkAudioTask posts synchronously to /api/v3/contents/generati
   assert.equal('duration' in req.body, false, 'Request body must NOT contain unsupported duration field')
   assert.equal(req.body.model, 'doubao-seed-audio-1-5-261128')
   assert.equal(req.body.output_format, 'mp3')
-  assert.deepEqual(req.body.audio_config, { sample_rate: 44100, speech_rate: 10, loudness_rate: 0, pitch_rate: -2 })
+  // 官方文档要求：include 含 video_url 输出成品视频时，严禁传入 speech_rate（避免仅音频变速导致音画不同步）
+  assert.deepEqual(req.body.audio_config, { sample_rate: 44100, loudness_rate: 0, pitch_rate: -2 })
   assert.deepEqual(req.body.include, ['video_url', 'subtitles.srt', 'subtitles.jsonl'])
   assert.equal(req.body.watermark, false)
   assert.equal(req.body.content[1].role, 'reference_video')

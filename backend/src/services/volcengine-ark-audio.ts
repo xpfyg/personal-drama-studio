@@ -497,10 +497,26 @@ function clampInt(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(n)))
 }
 
+function extractVideoUrlFromPayload(payload: any): string | undefined {
+  const candidates = [
+    payload?.content?.video_url,
+    payload?.video_url,
+    payload?.data?.video_url,
+  ]
+  for (const c of candidates) {
+    const raw = typeof c === 'string' ? c : (c && typeof c === 'object' ? c.url : '')
+    if (typeof raw === 'string' && /^https?:\/\//i.test(raw.trim())) {
+      return raw.trim()
+    }
+  }
+  return undefined
+}
+
 function buildAudioConfigBody(
   audioConfig: ArkAudioConfig | undefined,
   outputFormat: ArkAudioOutputFormat,
   taskMode: ArkAudioTaskMode,
+  includesVideoOutput = false,
 ): Record<string, number> | undefined {
   if (!audioConfig) return undefined
   const out: Record<string, number> = {}
@@ -512,9 +528,10 @@ function buildAudioConfigBody(
       out.sample_rate = sr
     }
   }
-  // 官方文档：视频翻配与音频分轨不支持 loudness_rate / pitch_rate / speech_rate，传入会报错
+  // 官方文档：视频翻配与音频分轨不支持 loudness_rate / pitch_rate / speech_rate；
+  // 输出成品视频（include 含 video_url）时亦严禁传入 speech_rate，否则仅音频变速会导致音画不同步。
   if (taskMode !== 'audio_separation' && taskMode !== 'video_dubbing') {
-    if (audioConfig.speech_rate !== undefined && Number.isFinite(audioConfig.speech_rate)) {
+    if (!includesVideoOutput && audioConfig.speech_rate !== undefined && Number.isFinite(audioConfig.speech_rate)) {
       out.speech_rate = clampInt(audioConfig.speech_rate, -50, 100)
     }
     if (audioConfig.loudness_rate !== undefined && Number.isFinite(audioConfig.loudness_rate)) {
@@ -616,7 +633,9 @@ export async function runVolcengineArkAudioTask(
     output_format: outputFormat,
   }
 
-  const audioConfigBody = buildAudioConfigBody(params.audioConfig, outputFormat, taskMode)
+  const filteredInclude = filterIncludeItems(params.include, taskMode, resolvedVideoUrls.length > 0)
+  const includesVideoOutput = Boolean(filteredInclude?.includes('video_url'))
+  const audioConfigBody = buildAudioConfigBody(params.audioConfig, outputFormat, taskMode, includesVideoOutput)
   if (audioConfigBody) {
     body.audio_config = audioConfigBody
   }
@@ -641,7 +660,6 @@ export async function runVolcengineArkAudioTask(
     body.dubbing_config = dubbingBody
   }
 
-  const filteredInclude = filterIncludeItems(params.include, taskMode, resolvedVideoUrls.length > 0)
   if (filteredInclude) {
     body.include = filteredInclude
   }
@@ -736,9 +754,7 @@ export async function runVolcengineArkAudioTask(
   }
 
   const stems = extractStemsFromArkPayload(respJson)
-  const videoUrl = typeof respJson?.content?.video_url === 'string' && /^https?:\/\//i.test(respJson.content.video_url.trim())
-    ? respJson.content.video_url.trim()
-    : undefined
+  const videoUrl = extractVideoUrlFromPayload(respJson)
   const subtitles = extractSubtitlesList(respJson?.content?.subtitles)
   const sourceSubtitles = extractSubtitlesList(respJson?.content?.subtitles_source)
   const usage = respJson?.usage && typeof respJson.usage === 'object'

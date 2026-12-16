@@ -1316,6 +1316,7 @@ function enrichDubPaths(dub: any) {
     ...dub,
     dubbed_video_abs_path: resolveLocalDataAbsPath(dub.dubbed_video_path),
     dubbed_audio_abs_path: resolveLocalDataAbsPath(dub.dubbed_audio_path),
+    seed_video_abs_path: resolveLocalDataAbsPath(dub.seed_video_path),
     target_srt_abs_path: resolveLocalDataAbsPath(dub.target_srt_path),
     source_srt_abs_path: resolveLocalDataAbsPath(dub.source_srt_path),
     ass_abs_path: resolveLocalDataAbsPath(dub.ass_path),

@@ -50,6 +50,11 @@ const server = http.createServer(async (req, res) => {
     res.end(mockAudioBuffer)
     return
   }
+  if (req.method === 'GET' && url === '/download/dub_video.mp4') {
+    res.writeHead(200, { 'Content-Type': 'video/mp4' })
+    res.end(fs.readFileSync(sampleVideoAbs))
+    return
+  }
   if (req.method === 'GET' && url === '/download/sub.srt') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
     res.end(mockTargetSrt)
@@ -75,12 +80,17 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  const reqInclude = Array.isArray(body?.include)
+    ? body.include
+    : (Array.isArray(body?.metadata?.include) ? body.metadata.include : [])
+
   res.writeHead(200, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify({
     id: 'cg-dub-auto-001',
     model: 'doubao-seed-audio-1-5-261128',
     content: {
       audios: [{ url: `${mockOrigin}/download/dub.mp3` }],
+      ...(reqInclude.includes('video_url') ? { video_url: `${mockOrigin}/download/dub_video.mp4` } : {}),
       subtitles: [{ format: 'srt', url: `${mockOrigin}/download/sub.srt` }],
       subtitles_source: [{ format: 'srt', url: `${mockOrigin}/download/src.srt` }],
     },
@@ -231,11 +241,12 @@ test('standalone video_translate project: auto SeedAudio dubbing (no custom_subt
   assert.equal(dub.cues[0].sourceText, '林渊，你回来了！')
   assert.equal(dub.cues[0].targetText, 'Lin Yuan, you came back!')
   assert.ok(dub.dubbed_audio_path && fs.existsSync(path.join(tmpRoot, dub.dubbed_audio_path)))
+  assert.ok(dub.seed_video_path && fs.existsSync(path.join(tmpRoot, dub.seed_video_path)))
   assert.ok(dub.target_srt_path && fs.existsSync(path.join(tmpRoot, dub.target_srt_path)))
   assert.ok(dub.source_srt_path && fs.existsSync(path.join(tmpRoot, dub.source_srt_path)))
   assert.ok(dub.ass_path && fs.existsSync(path.join(tmpRoot, dub.ass_path)))
 
-  // 校验发往方舟的请求严格为全自动翻配：只有 1 条 dubbing_video，无 text，无 custom_subtitle
+  // 校验发往方舟的请求严格为全自动翻配：只有 1 条 dubbing_video，无 text，无 custom_subtitle，且通过 include.video_url 输出成品视频且不含 speech_rate
   const arkReq = capturedArkRequests.at(-1)!
   assert.equal(arkReq.url, '/api/v3/contents/generations')
   assert.equal(arkReq.body.content.length, 1)
@@ -243,8 +254,9 @@ test('standalone video_translate project: auto SeedAudio dubbing (no custom_subt
   assert.equal(arkReq.body.content[0].role, 'dubbing_video')
   assert.equal(arkReq.body.dubbing_config.target_language, 'en')
   assert.equal('custom_subtitle' in arkReq.body.dubbing_config, false)
+  assert.equal('speech_rate' in (arkReq.body.audio_config || {}), false)
   assert.deepEqual(arkReq.body.dubbing_config.glossaries, [{ source: '林渊', target: 'Lin Yuan' }])
-  assert.deepEqual(arkReq.body.include, ['subtitles.srt', 'subtitles_source.srt'])
+  assert.deepEqual(arkReq.body.include, ['video_url', 'subtitles.srt', 'subtitles_source.srt'])
 
   // 4. 修改字幕样式为双语对照并微调第 1 句译文（零大模型调用）
   const patchRes = await replaceRoutes.request(`/${projectId}/dubs/${dub.id}`, {

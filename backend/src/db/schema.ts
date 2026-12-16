@@ -567,6 +567,7 @@ export const replaceDubs = sqliteTable('replace_dubs', {
   subtitleScale: real('subtitle_scale').notNull().default(0.85),
   marginVPct: real('margin_v_pct').default(15.5),
   dubbedAudioPath: text('dubbed_audio_path'),
+  seedVideoPath: text('seed_video_path'),
   dubbedVideoPath: text('dubbed_video_path'),
   sourceSrtPath: text('source_srt_path'),
   targetSrtPath: text('target_srt_path'),

@@ -591,6 +591,7 @@ export const sqliteSchemaStatements = [
     subtitle_scale REAL NOT NULL DEFAULT 0.85,
     margin_v_pct REAL DEFAULT 15.5,
     dubbed_audio_path TEXT,
+    seed_video_path TEXT,
     dubbed_video_path TEXT,
     source_srt_path TEXT,
     target_srt_path TEXT,
@@ -799,6 +800,11 @@ export function initSqliteSchema(sqlite: Database.Database) {
   const replaceEpColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_episodes)').all() as { name: string }[]).map(c => c.name))
   if (!replaceEpColumns.has('subtitle_erase_json')) {
     sqlite.exec('ALTER TABLE replace_episodes ADD COLUMN subtitle_erase_json TEXT')
+  }
+
+  const replaceDubColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_dubs)').all() as { name: string }[]).map(c => c.name))
+  if (!replaceDubColumns.has('seed_video_path')) {
+    sqlite.exec('ALTER TABLE replace_dubs ADD COLUMN seed_video_path TEXT')
   }
 
   // 存量单集替换项目自动无损迁移为「第 1 集」，保留已有原片、分段与角色/场景定妆数据
