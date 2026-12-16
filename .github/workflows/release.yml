@@ -352,17 +352,22 @@ jobs:
           > 已安装桌面客户端的用户可直接点击右上角「更新」按钮一键升级，无需手动下载。
           EOF
 
+          # 先同步最新 .agents/skills 与 README 到公开分发仓库 main 分支，再打 Release tag，确保 tag 与 main 技能版本完全一致
+          node desktop/scripts/sync-release-skills.mjs --repo "${RELEASE_REPO}" --tag "${TAG}" --sync-readme
+
           if gh release view "${TAG}" --repo "${RELEASE_REPO}" >/dev/null 2>&1; then
             echo "Release ${RELEASE_REPO}@${TAG} 已存在，更新说明与资产…"
             gh release edit "${TAG}" --repo "${RELEASE_REPO}" \
               --title "拓途短剧工作台 ${TAG}" \
-              --notes-file release-notes.md
+              --notes-file release-notes.md \
+              --latest
           else
             echo "创建 Release ${RELEASE_REPO}@${TAG} (target=${TARGET_REF})…"
             gh release create "${TAG}" --repo "${RELEASE_REPO}" \
               --target "${TARGET_REF}" \
               --title "拓途短剧工作台 ${TAG}" \
-              --notes-file release-notes.md
+              --notes-file release-notes.md \
+              --latest
           fi
 
           # 先上传所有安装包与固定别名，最后上传 latest.json，确保客户端拉到清单时资产已全部就绪
@@ -377,6 +382,3 @@ jobs:
           fi
           gh release upload "${TAG}" release-assets/latest.json --repo "${RELEASE_REPO}" --clobber
           echo "✓ 已成功发布至 https://github.com/${RELEASE_REPO}/releases/tag/${TAG}"
-
-          # 同步最新 .agents/skills 到公开分发仓库 main 分支（供外部 Agent 一键更新与 npx skills 使用）
-          node desktop/scripts/sync-release-skills.mjs --repo "${RELEASE_REPO}" --tag "${TAG}"

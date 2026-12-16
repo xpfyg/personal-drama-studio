@@ -60,7 +60,7 @@ npx skills update -y
 | 技能 ID | 用途说明 |
 | --- | --- |
 | `personal-drama-studio` | 全程接管「拓途短剧工作台」短剧生产、资产定妆、角色音色绑定、分镜/视频生成、Contact Sheet 质检、BGM 配乐与 FFmpeg 精剪成片 CLI 工作流 |
-| `video-translate` | 接管「拓途短剧工作台」独立视频翻译与多语种字幕 CLI 工作流（`./pds translate`）：SeedAudio 1.5 官方直连/中转站双线路原片直传克隆配音、13 语种出海译制、260–3400Hz 人声波段硬字幕智能检测与擦除、单/双语 MP4 及 SRT/ASS 导出 |
+| `video-translate` | 接管「拓途短剧工作台」独立视频翻译与多语种字幕 CLI 工作流（`./pds translate`）：SeedAudio 1.5 官方直连/中转站双线路原片直传克隆配音、13 语种出海译制、全剧术语表人名确认、双路线可选硬字幕无痕擦除（路线 A 笔画无痕 / 路线 B 免 Python 独立 ONNX 引擎）与单/双语 MP4 及 SRT/ASS 导出 |
 | `blender-clay-render` | 外部 Agent 专属：先调 SeedAudio 1.5 原声先行（`./pds storyboards prelay-audio`），再直连本地 Blender 5.x 无头构建可编辑 `.blend` 3D 白模预演、一步合流有声 MP4 与复查接触表并上传工作台 |
 | `happywan-clay-render` | 面向视频生成的白模预演（Clay Render）色彩编码、空间布局、运动事件与镜头设计规范 |
 | `seed-audio-1-5-pe` | SeedAudio 1.5 音频/配音/音效/分轨提示词优化规范 |

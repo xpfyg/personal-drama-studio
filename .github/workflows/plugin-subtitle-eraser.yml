@@ -198,12 +198,14 @@ jobs:
           if gh release view "${TAG}" --repo "${RELEASE_REPO}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --repo "${RELEASE_REPO}" \
               --title "AI 去字幕独立绿色引擎包 ${PLUGIN_VERSION}" \
-              --notes-file plugin-notes.md
+              --notes-file plugin-notes.md \
+              --latest=false
           else
             gh release create "${TAG}" --repo "${RELEASE_REPO}" \
               --target "${TARGET_REF}" \
               --title "AI 去字幕独立绿色引擎包 ${PLUGIN_VERSION}" \
-              --notes-file plugin-notes.md
+              --notes-file plugin-notes.md \
+              --latest=false
           fi
 
           shopt -s nullglob
