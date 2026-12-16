@@ -2,7 +2,7 @@
 name: happywan-clay-render
 description: Use when a user asks for a clay render or whitebox previsualization (白模预演) for video generation from a creative brief, storyboard, reference material, or existing project. Use color-coded geometric characters to plan layout, motion, key events, and camera, then deliver a clay render video and an editable scene.
 metadata:
-  skill_version: 0.7.1
+  skill_version: 0.8.0
   owner: Scene2Screen
   tags:
     - video generation
@@ -29,9 +29,11 @@ metadata:
 
 ## 技能定位
 
-本 Skill 根据用户的创意描述、分镜或参考素材，制作适用于视频生成的白模预演。
-交付内容包括完整白模视频与可编辑工程，通过彩色粗粒度几何主体、物体与环境，呈现空间布局、
-运动过程、关键事件与镜头设计。适用于人物活动、产品展示、车辆运动、空间探索及创意效果。
+本 Skill 专为 **HappyWan 视频生成参考** 制作极简低模白模预演，明确区分两种交付形态：
+- **动态白模视频（MP4 + 可编辑工程）**：提供 **动作、运动轨迹、运镜、切镜、空间关系、声音** 等完整时序参考；
+- **静态白模站位图（单帧 PNG + 可编辑工程）**：在**不使用白模视频**的情况下，仅渲染单帧白模站位图，精准控制画面中的 **人物左右/纵深站位、朝向、坐站关系与空间遮挡**。
+
+真实美术细节（五官、服装褶皱、建筑装修、纹理光影）全部由下游参考图提供，白模**严禁做高精度建模**。
 
 将本文件提供给 AI 助手，或在助手的 Skill 功能中加载 `happywan-clay-render`，再附上创意、分镜或参考素材，说明希望呈现的事件和镜头。
 
@@ -67,6 +69,7 @@ metadata:
 - 默认采用纯色材质。不同人物以红、蓝、黄等颜色区分身份，同一人物头身同色，跨镜头和进出画保持配色一致。
 - 背景、地面与道具采用少量协调的辅助色，与人物形成清楚的颜色或明度区分。道具交接后保持原色，已有配色或用户指定的颜色予以沿用。
 - 动物采用简化体块；产品、车辆与环境保留可辨认的轮廓和功能结构。主体比例遵循创意要求。
+- **极简低模精度红线（防浪费 Token 与防干扰生成）**：单场网格物体总数控制在 **`≤ 25 个`**（常规 `8 ~ 15 个`）；仅建模与人物发生物理遮挡、坐靠、通行或手持交接的核心体块（每件家具/道具仅用 `1 ~ 3` 个基础几何体）。**严禁**刻画人物五官、手指、头发、衣褶、建筑雕花、窗格、挂画、花瓣或用循环堆砌密集栏杆/台阶/砖瓦/树叶（楼梯用单块斜坡、围栏用单块薄板）；**严禁**使用细分曲面、布尔挖洞或图片纹理贴图。
 - 开门、交接等事件通过主体位置、物体运动和归属变化表达，保留完整的发生过程与结果。
 - 画面保持清晰，渲染内容仅包含场景与主体，隐藏轨迹线、坐标轴、相机框和编辑控件。
 

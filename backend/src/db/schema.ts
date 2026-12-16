@@ -564,8 +564,8 @@ export const replaceDubs = sqliteTable('replace_dubs', {
   cuesJson: text('cues_json'),
   subtitleMode: text('subtitle_mode').notNull().default('target_only'), // 'target_only' | 'bilingual' | 'off'
   subtitlePreset: text('subtitle_preset').notNull().default('comic_cinema'), // 'comic_cinema' | 'drama_karaoke' | 'clean_minimal'
-  subtitleScale: real('subtitle_scale').notNull().default(1.0),
-  marginVPct: real('margin_v_pct'),
+  subtitleScale: real('subtitle_scale').notNull().default(0.85),
+  marginVPct: real('margin_v_pct').default(15.5),
   dubbedAudioPath: text('dubbed_audio_path'),
   dubbedVideoPath: text('dubbed_video_path'),
   sourceSrtPath: text('source_srt_path'),

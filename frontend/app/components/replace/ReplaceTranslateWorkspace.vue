@@ -100,6 +100,16 @@
             <div class="player-toolbar">
               <div class="audio-switch">
                 <button
+                  v-if="activeDub?.dubbed_video_path"
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: previewAudioSource === 'exported' }"
+                  @click="setAudioSource('exported')"
+                >
+                  <Film :size="14" />
+                  译制成片{{ activeDub ? `（${activeDub.short_label}）` : '' }}
+                </button>
+                <button
                   type="button"
                   class="seg-btn"
                   :class="{ active: previewAudioSource === 'dub' && Boolean(activeDub?.dubbed_audio_path) }"
@@ -107,16 +117,16 @@
                   @click="setAudioSource('dub')"
                 >
                   <Volume2 :size="14" />
-                  试听译制配音{{ activeDub ? `（${activeDub.short_label}）` : '' }}
+                  实时字幕预览{{ activeDub ? `（${activeDub.short_label}）` : '' }}
                 </button>
                 <button
                   type="button"
                   class="seg-btn"
-                  :class="{ active: previewAudioSource === 'original' || !activeDub?.dubbed_audio_path }"
+                  :class="{ active: previewAudioSource === 'original' || (!activeDub?.dubbed_audio_path && !activeDub?.dubbed_video_path) }"
                   @click="setAudioSource('original')"
                 >
                   <Volume1 :size="14" />
-                  试听原片原声
+                  原片原声
                 </button>
               </div>
               <div class="toolbar-right">
@@ -136,10 +146,16 @@
             </div>
 
             <div class="video-stage">
-              <div ref="videoFrameRef" class="video-frame" :class="{ portrait: isPortraitVideo }">
+              <div
+                ref="videoFrameRef"
+                class="video-frame"
+                :class="{ portrait: isPortraitVideo }"
+                :style="videoFrameAspectStyle"
+              >
                 <video
                   ref="videoRef"
-                  :src="mediaUrl(activeEpisode.source_path)"
+                  :key="stageVideoSrc"
+                  :src="stageVideoSrc"
                   controls
                   playsinline
                   class="stage-video"
@@ -173,9 +189,9 @@
                   </span>
                 </div>
 
-                <!-- 所见即所得实时字幕预览叠层 -->
+                <!-- 所见即所得实时字幕预览叠层（查看已烧录的译制成片时隐藏，避免字幕重叠） -->
                 <div
-                  v-if="activeSubtitleCue && localSubtitleMode !== 'off'"
+                  v-if="previewAudioSource !== 'exported' && activeSubtitleCue && localSubtitleMode !== 'off'"
                   class="subtitle-overlay"
                   :style="subtitleOverlayStyle"
                 >
@@ -390,10 +406,10 @@
           </div>
         </div>
 
-        <!-- 卡片 ②：原片硬字幕 AI 抽帧检测与快速遮罩擦除 -->
+        <!-- 卡片 ②：原片硬字幕擦除（可选工作流） -->
         <div v-if="activeEpisode?.source_path" class="insp-card">
           <div class="insp-head-row">
-            <h4 class="insp-title">② 原片硬字幕检测与擦除</h4>
+            <h4 class="insp-title">② 原片硬字幕擦除（可选）</h4>
             <button
               type="button"
               class="mini-btn"
@@ -406,24 +422,15 @@
             </button>
           </div>
 
-          <div class="detect-status-box" :class="`st-${eraseDetectStatus}`">
+          <div
+            v-if="eraseDetectStatus === 'detected' || eraseDetectStatus === 'clean'"
+            class="detect-status-box"
+            :class="`st-${eraseDetectStatus}`"
+          >
             <span class="detect-badge">
-              {{
-                eraseDetectStatus === 'detected'
-                  ? '🎯 AI 检测到原片硬字幕'
-                  : eraseDetectStatus === 'clean'
-                    ? '✓ AI 检测无原字幕（免擦除）'
-                    : eraseDetectStatus === 'manual'
-                      ? '手动擦除设置'
-                      : '待 AI 抽帧检测（自动翻配时也会自动检测）'
-              }}
+              {{ eraseDetectStatus === 'detected' ? '检测到原片硬字幕' : '未检测到原片硬字幕' }}
             </span>
-            <p v-if="eraseReason" class="detect-reason">{{ eraseReason }}</p>
-            <div v-if="eraseSampleTexts.length" class="detect-samples">
-              原字幕示例：{{ eraseSampleTexts.join(' / ') }}
-            </div>
             <div v-if="eraseSampledAtSecs.length" class="sampled-times">
-              <span class="sampled-label">人声波段抽帧点：</span>
               <button
                 v-for="(sec, i) in eraseSampledAtSecs"
                 :key="i"
@@ -438,7 +445,7 @@
           </div>
 
           <div class="field-group">
-            <label>原片硬字幕擦除方式（默认路线 A，选路线 B 按需安装）</label>
+            <label>擦除方案</label>
             <div class="erase-route-grid">
               <button
                 type="button"
@@ -447,7 +454,6 @@
                 @click="onChangeEraseMode('off')"
               >
                 <span class="route-name">不擦除</span>
-                <span class="route-sub">原画无损</span>
               </button>
               <button
                 type="button"
@@ -456,7 +462,7 @@
                 @click="onChangeEraseMode('smart_stroke')"
               >
                 <span class="route-name">路线 A · 笔画无痕</span>
-                <span class="route-tag tag-default">默认 · 免安装</span>
+                <span class="route-tag tag-default">免安装</span>
               </button>
               <button
                 type="button"
@@ -469,26 +475,23 @@
                   class="route-tag"
                   :class="routeBInstalled ? 'tag-ready' : 'tag-install'"
                 >
-                  {{ routeBInstalled ? '已就绪' : '需下载 ~68MB' }}
+                  {{ routeBInstalled ? '已就绪' : '按需下载' }}
                 </span>
               </button>
             </div>
-            <div class="erase-legacy-row">
-              <span class="legacy-label">极速传统遮罩：</span>
-              <button
-                type="button"
-                class="mini-chip"
-                :class="{ active: localEraseMode === 'delogo' }"
-                @click="onChangeEraseMode('delogo')"
-              >delogo 整框</button>
-              <button
-                type="button"
-                class="mini-chip"
-                :class="{ active: localEraseMode === 'frosted_bar' }"
-                @click="onChangeEraseMode('frosted_bar')"
-              >毛玻璃底条</button>
-            </div>
-            <p class="erase-mode-hint">{{ eraseModeHint }}</p>
+            <button
+              type="button"
+              class="preview-erase-btn"
+              :disabled="previewingErase || !activeEpisode?.source_path"
+              @click="handlePreviewErase()"
+            >
+              <Loader2 v-if="previewingErase" :size="14" class="spin" />
+              <Eye v-else :size="14" />
+              <span v-if="previewingErase">正在生成 3 秒擦除对比预览…</span>
+              <span v-else>
+                一键擦除预览（{{ currentTimeSec > 0.15 ? `当前 ${formatSec(currentTimeSec)}` : '自动定位说话帧' }}）
+              </span>
+            </button>
           </div>
 
           <template v-if="localEraseMode !== 'off'">
@@ -496,7 +499,7 @@
               <input
                 v-model="localEraseOnlyDuringCues"
                 type="checkbox"
-                @change="saveEraseConfig"
+                @change="saveEraseConfig(false)"
               />
               <span>仅在有对白时间段擦除（无台词空镜保持原画）</span>
             </label>
@@ -510,14 +513,6 @@
               >
                 {{ showEraseGuide ? '隐藏擦除框辅助线' : '显示并拖动擦除框' }}
               </button>
-              <button
-                v-if="activeDub"
-                type="button"
-                class="mini-btn"
-                @click="alignNewSubtitleToEraseBox"
-              >
-                新字幕对齐到擦除区
-              </button>
             </div>
 
             <div class="field-group">
@@ -530,7 +525,7 @@
                 step="0.5"
                 class="range-input"
                 @input="showEraseGuide = true"
-                @change="saveEraseConfig"
+                @change="saveEraseConfig(true)"
               />
             </div>
             <div class="field-group">
@@ -543,7 +538,7 @@
                 step="0.5"
                 class="range-input"
                 @input="showEraseGuide = true"
-                @change="saveEraseConfig"
+                @change="saveEraseConfig(true)"
               />
             </div>
             <div class="field-group">
@@ -556,7 +551,7 @@
                 step="1"
                 class="range-input"
                 @input="onEraseWidthInput"
-                @change="saveEraseConfig"
+                @change="saveEraseConfig(true)"
               />
             </div>
           </template>
@@ -618,7 +613,27 @@
             </div>
 
             <div class="field-group">
-              <label>底部安全边距：<strong>{{ effectiveMarginPct.toFixed(1) }}%</strong></label>
+              <label>字幕位置（二选一）</label>
+              <div class="radio-row pos-radio-row">
+                <button
+                  type="button"
+                  class="chip-btn"
+                  :class="{ active: !isUsingEraseBoxAlignment }"
+                  @click="setAlignToEraseBox(false)"
+                >自定义底部边距</button>
+                <button
+                  type="button"
+                  class="chip-btn"
+                  :class="{ active: isUsingEraseBoxAlignment }"
+                  :disabled="localEraseMode === 'off'"
+                  :title="localEraseMode === 'off' ? '请先在上方或导出选项中勾选「擦除原片硬字幕」' : '新字幕自动对齐擦除框位置'"
+                  @click="setAlignToEraseBox(true)"
+                >对齐擦除区域</button>
+              </div>
+            </div>
+
+            <div v-if="!isUsingEraseBoxAlignment" class="field-group">
+              <label>底部安全边距：<strong>{{ localMarginPct.toFixed(1) }}%</strong></label>
               <input
                 v-model.number="localMarginPct"
                 type="range"
@@ -629,27 +644,104 @@
                 @change="onChangeStyle({})"
               />
             </div>
+            <div v-else class="aligned-pos-pill">
+              已锁定对齐擦除区域（距底 <strong>{{ eraseAlignedMarginPct.toFixed(1) }}%</strong>，随擦除框联动）
+            </div>
           </template>
         </div>
 
         <!-- 卡片 ④：成片合成与导出 -->
         <div v-if="activeDub && activeDub.status === 'completed'" class="insp-card">
           <h4 class="insp-title">④ 合成导出（{{ activeDub.short_label }}）</h4>
-          <button
-            type="button"
-            class="btn btn-primary full-btn"
-            :disabled="exportingDub || isJobRunning"
-            @click="handleExportDub"
-          >
-            <Download :size="15" />
-            {{ exportingDub ? '正在合成导出…' : (localSubtitleMode === 'off' ? '导出译制配音版 MP4' : '烧录字幕并导出 MP4') }}
-          </button>
 
-          <div v-if="activeDub.dubbed_video_path" class="export-preview">
-            <div class="sub-head">最新译制成片</div>
-            <video :src="mediaUrl(activeDub.dubbed_video_path)" controls class="export-video" />
-            <a :href="mediaUrl(activeDub.dubbed_video_path)" download class="btn btn-primary btn-sm full-btn">
-              <Download :size="13" />
+          <div class="export-options-box">
+            <div class="export-opt-row">
+              <label class="export-opt-check">
+                <input
+                  type="checkbox"
+                  :checked="localSubtitleMode !== 'off'"
+                  @change="onToggleExportBurnSubtitles(($event.target as HTMLInputElement).checked)"
+                />
+                <span>烧录译制字幕</span>
+              </label>
+              <div v-if="localSubtitleMode !== 'off'" class="export-opt-pills">
+                <button
+                  type="button"
+                  class="mini-chip"
+                  :class="{ active: localSubtitleMode === 'target_only' }"
+                  @click="onChangeStyle({ subtitleMode: 'target_only' })"
+                >仅译文</button>
+                <button
+                  type="button"
+                  class="mini-chip"
+                  :class="{ active: localSubtitleMode === 'bilingual' }"
+                  @click="onChangeStyle({ subtitleMode: 'bilingual' })"
+                >双语</button>
+              </div>
+            </div>
+
+            <div class="export-opt-row">
+              <label class="export-opt-check">
+                <input
+                  type="checkbox"
+                  :checked="localEraseMode !== 'off'"
+                  @change="onToggleExportEraseSubtitles(($event.target as HTMLInputElement).checked)"
+                />
+                <span>擦除原片硬字幕</span>
+              </label>
+              <div v-if="localEraseMode !== 'off'" class="export-opt-pills">
+                <button
+                  type="button"
+                  class="mini-chip"
+                  :class="{ active: localEraseMode === 'smart_stroke' }"
+                  @click="onChangeEraseMode('smart_stroke')"
+                >路线 A</button>
+                <button
+                  type="button"
+                  class="mini-chip"
+                  :class="{ active: localEraseMode === 'sttn_ai' }"
+                  @click="onChangeEraseMode('sttn_ai')"
+                >路线 B</button>
+              </div>
+            </div>
+
+            <div class="export-opt-row" :class="{ disabled: localSubtitleMode === 'off' || localEraseMode === 'off' }">
+              <label class="export-opt-check">
+                <input
+                  type="checkbox"
+                  :checked="isUsingEraseBoxAlignment"
+                  :disabled="localSubtitleMode === 'off' || localEraseMode === 'off'"
+                  @change="setAlignToEraseBox(($event.target as HTMLInputElement).checked)"
+                />
+                <span>新字幕对齐擦除区域</span>
+              </label>
+              <span v-if="localSubtitleMode !== 'off'" class="export-opt-meta">
+                {{ isUsingEraseBoxAlignment ? `对齐 ${eraseAlignedMarginPct.toFixed(1)}%` : `自定义边距 ${localMarginPct.toFixed(1)}%` }}
+              </span>
+            </div>
+          </div>
+
+          <div class="export-action-stack">
+            <div v-if="exportDirty && activeDub.dubbed_video_path" class="export-dirty-hint">
+              配置已变更，点击下方重新合成以更新译制成片
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary full-btn"
+              :disabled="exportingDub || isJobRunning"
+              @click="handleExportDub"
+            >
+              <Download :size="15" />
+              {{ exportingDub ? '正在合成导出…' : exportButtonLabel }}
+            </button>
+
+            <a
+              v-if="activeDub.dubbed_video_path"
+              :href="mediaUrl(activeDub.dubbed_video_path)"
+              download
+              class="btn btn-outline-primary full-btn"
+            >
+              <Download :size="14" />
               下载译制成片 MP4
             </a>
           </div>
@@ -702,46 +794,39 @@
       </div>
     </div>
 
-    <!-- 路线 B：AI 时序去字幕小模型安装下载提示弹窗 -->
+    <!-- 路线 B：AI 时序去字幕独立绿色插件包下载弹窗（免装 Python，国内高速源） -->
     <div v-if="showEraserInstallModal" class="modal-mask" @click.self="closeEraserInstallModal">
       <div class="modal-card eraser-modal-card">
         <div class="modal-head">
-          <h3>安装路线 B · AI 高清去字幕小模型</h3>
+          <h3>下载路线 B · AI 高清去字幕独立引擎</h3>
           <button type="button" class="close-x" @click="closeEraserInstallModal">×</button>
         </div>
         <p class="modal-desc">
-          路线 B 使用本地 <strong>PP-OCRv4_det (4.5MB)</strong> 神经网络文字检测 + <strong>STTN (63.2MB)</strong> 时空 Transformer 视频修复小模型，仅对字幕裁剪条带执行跨帧注意力无痕补背景，适合复杂背景与大幅度运镜短剧。
+          路线 B 为<strong>免装 Python / 免装 PyTorch 的独立绿色插件包</strong>，内置 <strong>PP-OCRv4_det</strong> 神经网络文字定位 + <strong>1080p 稠密光流干净帧还原</strong> + <strong>STTN 静态 ONNX</strong> 时空修复引擎，专攻复杂条纹、布料纹理与大幅运镜短剧去字幕。
         </p>
 
         <div class="eraser-env-box">
           <div class="env-row">
+            <span class="env-k">引擎形态</span>
+            <span class="env-v ok">✓ 独立绿色二进制包（无需安装 Python / PyTorch，开箱即用）</span>
+          </div>
+          <div class="env-row">
             <span class="env-k">硬件加速</span>
-            <span class="env-v">{{ eraserStatus?.route_b?.device_label || '自动检测 MPS / CUDA / CPU' }}</span>
+            <span class="env-v">{{ eraserStatus?.route_b?.device_label || '自动启用 Apple CoreML / Windows DirectML GPU 加速' }}</span>
           </div>
           <div class="env-row">
-            <span class="env-k">Python 环境</span>
-            <span v-if="eraserStatus?.route_b?.python_found" class="env-v ok">
-              ✓ 已就绪（Python {{ eraserStatus.route_b.python_version }}）
-            </span>
-            <span v-else class="env-v warn">
-              ⚠ 未检测到兼容的 Python 3.10–3.13
-            </span>
+            <span class="env-k">下载源</span>
+            <span class="env-v">{{ eraserStatus?.route_b?.download_source_label || '国内高速 CDN 加速源（多节点自动切换 + SHA256 校验）' }}</span>
           </div>
           <div class="env-row">
-            <span class="env-k">下载内容</span>
-            <span class="env-v">PP-OCRv4_det (4.5MB) + STTN (63.2MB) + 独立虚拟环境（隔离在 ~/.tuotu-drama/subtitle-eraser）</span>
+            <span class="env-k">包体大小</span>
+            <span class="env-v">约 {{ eraserStatus?.route_b?.download_size_mb || 95 }} MB（隔离保存在 ~/.tuotu-drama/subtitle-eraser）</span>
           </div>
-        </div>
-
-        <div v-if="eraserStatus && !eraserStatus.route_b?.python_found" class="py-hint-box">
-          <div class="py-hint-title">请先安装 Python 3.12（支持国内高速下载依赖）</div>
-          <code class="py-hint-cmd">{{ eraserStatus.route_b?.python_install_hint || 'brew install python@3.12' }}</code>
-          <button type="button" class="mini-btn" @click="refreshEraserStatus">安装完点此重新检测</button>
         </div>
 
         <div v-if="eraserInstalling || eraserInstallError || routeBInstalled" class="install-progress-box">
           <div class="prog-top">
-            <span class="prog-stage">{{ eraserStatus?.route_b?.stage || (eraserInstalling ? '正在安装下载…' : '') }}</span>
+            <span class="prog-stage">{{ eraserStatus?.route_b?.stage || (eraserInstalling ? '正在从国内加速源高速下载…' : '') }}</span>
             <span class="prog-pct">{{ eraserStatus?.route_b?.progress ?? 0 }}%</span>
           </div>
           <div class="prog-bar-track">
@@ -757,18 +842,154 @@
 
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" @click="closeEraserInstallModal">
-            {{ eraserInstalling ? '后台继续下载' : '暂不安装（用默认路线 A）' }}
+            {{ eraserInstalling ? '后台继续下载' : '暂不下载（用默认路线 A）' }}
           </button>
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="eraserInstalling || !eraserStatus?.route_b?.python_found"
+            :disabled="eraserInstalling"
             @click="handleInstallRouteB"
           >
             <Loader2 v-if="eraserInstalling" :size="14" class="spin" />
             <Download v-else :size="14" />
-            {{ eraserInstalling ? '正在安装并下载模型…' : '一键安装并下载模型（~68MB）' }}
+            {{ eraserInstalling ? '正在高速下载并初始化…' : '一键高速下载并启用（免装 Python）' }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 一键硬字幕擦除对比预览弹窗（3 秒动态视频同步对比 + 高清关键帧对比） -->
+    <div v-if="showErasePreviewModal && erasePreviewResult" class="modal-mask" @click.self="showErasePreviewModal = false">
+      <div class="modal-card preview-modal-card">
+        <div class="modal-head">
+          <div class="prev-head-left">
+            <h3>原片硬字幕擦除效果预览</h3>
+            <span class="prev-meta-pill">
+              {{ formatSec(erasePreviewResult.start_sec) }} – {{ formatSec(erasePreviewResult.end_sec) }} · 耗时 {{ (erasePreviewResult.elapsed_ms / 1000).toFixed(1) }}s
+            </span>
+          </div>
+          <button type="button" class="close-x" @click="showErasePreviewModal = false">×</button>
+        </div>
+
+        <div class="prev-toolbar">
+          <div class="prev-mode-switch">
+            <span class="prev-label">对比方案：</span>
+            <button
+              v-for="m in previewModeOptions"
+              :key="m.id"
+              type="button"
+              class="mini-chip"
+              :class="{ active: erasePreviewResult.mode === m.id }"
+              :disabled="previewingErase"
+              @click="handlePreviewErase(m.id, erasePreviewResult.focus_sec)"
+            >
+              {{ m.label }}
+            </button>
+          </div>
+          <div class="prev-view-tabs">
+            <button
+              type="button"
+              class="mini-chip"
+              :class="{ active: erasePreviewTab === 'video' }"
+              @click="erasePreviewTab = 'video'"
+            >
+              动态视频对比
+            </button>
+            <button
+              type="button"
+              class="mini-chip"
+              :class="{ active: erasePreviewTab === 'frame' }"
+              @click="erasePreviewTab = 'frame'"
+            >
+              高清定格帧对比
+            </button>
+          </div>
+        </div>
+
+        <div v-if="eraseSampledAtSecs.length > 1" class="prev-samples-row">
+          <span class="prev-label">切换说话时刻重测：</span>
+          <button
+            v-for="(sec, i) in eraseSampledAtSecs"
+            :key="i"
+            type="button"
+            class="time-pill"
+            :class="{ active: Math.abs(sec - erasePreviewResult.focus_sec) < 0.3 }"
+            :disabled="previewingErase"
+            @click="handlePreviewErase(erasePreviewResult.mode, sec)"
+          >
+            {{ formatSec(sec) }}
+          </button>
+        </div>
+
+        <div v-if="previewingErase" class="prev-loading-banner">
+          <Loader2 :size="14" class="spin" />
+          <span>正在重新渲染擦除对比片段…</span>
+        </div>
+
+        <!-- Tab 1：3 秒动态视频同步对比 -->
+        <div v-if="erasePreviewTab === 'video'" class="prev-compare-grid" :class="{ portrait: isPortraitVideo }">
+          <div class="prev-pane">
+            <div class="prev-pane-badge before">擦除前 · 原片片段</div>
+            <video
+              ref="prevBeforeVideoRef"
+              :key="erasePreviewResult.before_video_path"
+              :src="mediaUrl(erasePreviewResult.before_video_path)"
+              muted
+              loop
+              autoplay
+              playsinline
+              controls
+              class="prev-media"
+              @play="syncPreviewVideos('play', 'before')"
+              @pause="syncPreviewVideos('pause', 'before')"
+              @seeking="syncPreviewVideos('seek', 'before')"
+            />
+          </div>
+          <div class="prev-pane">
+            <div class="prev-pane-badge after">擦除后 · {{ previewModeLabel(erasePreviewResult.mode) }}</div>
+            <video
+              ref="prevAfterVideoRef"
+              :key="erasePreviewResult.after_video_path"
+              :src="mediaUrl(erasePreviewResult.after_video_path)"
+              loop
+              autoplay
+              playsinline
+              controls
+              class="prev-media"
+              @play="syncPreviewVideos('play', 'after')"
+              @pause="syncPreviewVideos('pause', 'after')"
+              @seeking="syncPreviewVideos('seek', 'after')"
+            />
+          </div>
+        </div>
+
+        <!-- Tab 2：中心说话帧高清静图对比 -->
+        <div v-else class="prev-compare-grid" :class="{ portrait: isPortraitVideo }">
+          <div class="prev-pane">
+            <div class="prev-pane-badge before">擦除前 · {{ formatSec(erasePreviewResult.focus_sec) }} 原帧</div>
+            <img :src="mediaUrl(erasePreviewResult.before_frame_path)" class="prev-media" alt="擦除前原帧" />
+          </div>
+          <div class="prev-pane">
+            <div class="prev-pane-badge after">擦除后 · {{ previewModeLabel(erasePreviewResult.mode) }}</div>
+            <img :src="mediaUrl(erasePreviewResult.after_frame_path)" class="prev-media" alt="擦除后帧" />
+          </div>
+        </div>
+
+        <div class="modal-actions prev-modal-actions">
+          <button type="button" class="btn btn-ghost" @click="adjustEraseBoxFromPreview">
+            微调擦除框位置
+          </button>
+          <div class="prev-actions-right">
+            <button
+              v-if="localEraseMode !== erasePreviewResult.mode"
+              type="button"
+              class="btn btn-primary"
+              @click="applyPreviewMode"
+            >
+              采用此方案（{{ previewModeLabel(erasePreviewResult.mode) }}）
+            </button>
+            <button type="button" class="btn btn-ghost" @click="showErasePreviewModal = false">关闭</button>
+          </div>
         </div>
       </div>
     </div>
@@ -781,6 +1002,8 @@ import {
   ArrowLeft,
   BookOpen,
   Download,
+  Eye,
+  Film,
   Languages,
   Loader2,
   Plus,
@@ -824,7 +1047,8 @@ const selectedAudioConfigId = ref<number | null>(null)
 const selectedTargetLang = ref('en')
 const selectedEnhancement = ref<'off' | 'low' | 'medium' | 'high'>('medium')
 
-const previewAudioSource = ref<'dub' | 'original'>('dub')
+const previewAudioSource = ref<'exported' | 'dub' | 'original'>('dub')
+const exportDirty = ref(false)
 const videoFrameRef = ref<HTMLElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
 const dubAudioRef = ref<HTMLAudioElement | null>(null)
@@ -839,6 +1063,8 @@ const eraseReason = ref('')
 const eraseSampleTexts = ref<string[]>([])
 const eraseSampledAtSecs = ref<number[]>([])
 const localEraseMode = ref<'off' | 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar'>('off')
+const lastActiveEraseMode = ref<'smart_stroke' | 'sttn_ai'>('smart_stroke')
+const localAlignToEraseBox = ref(false)
 const localEraseOnlyDuringCues = ref(true)
 const localEraseBox = reactive({ xPct: 6, yPct: 76, wPct: 88, hPct: 10 })
 
@@ -847,38 +1073,40 @@ const eraserStatus = ref<any>(props.libraryAssets?.subtitle_eraser || null)
 const showEraserInstallModal = ref(false)
 let eraserPollTimer: ReturnType<typeof setInterval> | null = null
 
+// 一键擦除预览状态
+const previewingErase = ref(false)
+const showErasePreviewModal = ref(false)
+const erasePreviewTab = ref<'video' | 'frame'>('video')
+const erasePreviewResult = ref<any>(null)
+const prevBeforeVideoRef = ref<HTMLVideoElement | null>(null)
+const prevAfterVideoRef = ref<HTMLVideoElement | null>(null)
+let syncingPreview = false
+
+const previewModeOptions = [
+  { id: 'smart_stroke' as const, label: '路线 A · 笔画无痕' },
+  { id: 'sttn_ai' as const, label: '路线 B · AI 高清' },
+]
+
+function previewModeLabel(mode: string): string {
+  return previewModeOptions.find(m => m.id === mode)?.label || mode
+}
+
 const routeBInstalled = computed(() => Boolean(eraserStatus.value?.route_b?.installed))
 const eraserInstalling = computed(() => eraserStatus.value?.route_b?.install_status === 'installing')
 const eraserInstallError = computed(() =>
   eraserStatus.value?.route_b?.install_status === 'failed' ? (eraserStatus.value?.route_b?.error || '安装失败') : '',
 )
 const eraseGuideLabel = computed(() => {
-  if (localEraseMode.value === 'smart_stroke') return '路线 A · 笔画无痕擦除区'
   if (localEraseMode.value === 'sttn_ai') return '路线 B · AI 高清擦除区'
-  if (localEraseMode.value === 'frosted_bar') return '毛玻璃底条擦除区'
-  return 'delogo 擦除区'
-})
-const eraseModeHint = computed(() => {
-  if (localEraseMode.value === 'smart_stroke') {
-    return '路线 A（默认免安装）：仅扣出文字笔画与黑边轮廓，跨帧借用同镜头真实背景像素 + 方向感知修复，保留局部背景纹理。'
-  }
-  if (localEraseMode.value === 'sttn_ai') {
-    return '路线 B（高清 AI 小模型）：PP-OCRv4_det 神经网络定位 + STTN 时空 Transformer 跨帧修复，适合复杂动态背景。'
-  }
-  if (localEraseMode.value === 'delogo') {
-    return '极速整框 delogo：FFmpeg 内置矩形周边插值，速度快但整块区域较糊。'
-  }
-  if (localEraseMode.value === 'frosted_bar') {
-    return '毛玻璃柔化底条：用半透明柔化暗底遮盖原字幕，适合新译文字幕直接叠在上方。'
-  }
-  return '当前不擦除原画面；如原片有硬字幕，推荐点击「AI 抽帧检测」或直接开启默认「路线 A · 笔画无痕」。'
+  return '路线 A · 笔画无痕擦除区'
 })
 
 const editingCues = ref<Array<{ index: number; startSec: number; endSec: number; sourceText: string; targetText: string }>>([])
 const cuesDirty = ref(false)
 const localSubtitleMode = ref<'target_only' | 'bilingual' | 'off'>('target_only')
+const lastActiveSubtitleMode = ref<'target_only' | 'bilingual'>('target_only')
 const localSubtitlePreset = ref<'comic_cinema' | 'drama_karaoke' | 'clean_minimal'>('comic_cinema')
-const localSubtitleScale = ref(1.0)
+const localSubtitleScale = ref(0.85)
 const localMarginPct = ref(15.5)
 
 const showGlossaryModal = ref(false)
@@ -890,8 +1118,26 @@ const isPortraitVideo = computed(() => {
   const h = Number(props.activeEpisode?.height || props.project?.height || 720)
   return h > w
 })
-const defaultMarginPct = computed(() => (isPortraitVideo.value ? 15.5 : 7.5))
-const effectiveMarginPct = computed(() => Number(localMarginPct.value || defaultMarginPct.value))
+const defaultMarginPct = computed(() => 15.5)
+const eraseAlignedMarginPct = computed(() => {
+  const bottomFromEdge = 100 - (localEraseBox.yPct + localEraseBox.hPct)
+  const lift = Math.max(0, (localEraseBox.hPct - 6) * 0.3)
+  return Math.round(Math.min(32, Math.max(4, bottomFromEdge + lift)) * 10) / 10
+})
+const isUsingEraseBoxAlignment = computed(() => localEraseMode.value !== 'off' && localAlignToEraseBox.value)
+const effectiveMarginPct = computed(() =>
+  isUsingEraseBoxAlignment.value
+    ? eraseAlignedMarginPct.value
+    : Number(localMarginPct.value || defaultMarginPct.value),
+)
+const exportButtonLabel = computed(() => {
+  const hasErase = localEraseMode.value !== 'off'
+  const hasSub = localSubtitleMode.value !== 'off'
+  if (hasErase && hasSub) return '擦除原字幕并烧录导出 MP4'
+  if (hasErase && !hasSub) return '擦除原字幕并导出配音 MP4'
+  if (!hasErase && hasSub) return '烧录字幕并导出 MP4'
+  return '导出纯译制配音 MP4'
+})
 
 const activeDub = computed(() => props.dubs.find(d => d.id === activeDubId.value) || null)
 const projectGlossary = computed<Array<{ source: string; target: string }>>(
@@ -959,7 +1205,40 @@ const subtitleOverlayStyle = computed(() => {
   }
 })
 
+const stageVideoSrc = computed(() => {
+  if (previewAudioSource.value === 'exported' && activeDub.value?.dubbed_video_path) {
+    return mediaUrl(activeDub.value.dubbed_video_path)
+  }
+  return activeEpisodeSourceUrl.value
+})
+
+const videoFrameAspectStyle = computed(() => {
+  const w = Number(props.activeEpisode?.width || props.project?.width || 0)
+  const h = Number(props.activeEpisode?.height || props.project?.height || 0)
+  if (w > 0 && h > 0) {
+    if (h > w) {
+      return {
+        aspectRatio: `${w} / ${h}`,
+        height: '356px',
+        width: 'auto',
+      }
+    }
+    return {
+      aspectRatio: `${w} / ${h}`,
+      width: '100%',
+      maxWidth: `${Math.round(356 * (w / h))}px`,
+      height: 'auto',
+    }
+  }
+  return {}
+})
+
+const activeEpisodeSourceUrl = computed(() =>
+  props.activeEpisode?.source_path ? mediaUrl(props.activeEpisode.source_path) : '',
+)
+
 const shouldRenderEraseOverlay = computed(() => {
+  if (previewAudioSource.value === 'exported') return false
   if (localEraseMode.value === 'off') return false
   if (showEraseGuide.value || draggingEraseBox.value) return true
   if (!localEraseOnlyDuringCues.value) return true
@@ -982,6 +1261,8 @@ function syncEraseStateFromEpisode(ep: any | null) {
     eraseSampleTexts.value = []
     eraseSampledAtSecs.value = []
     localEraseMode.value = 'off'
+    lastActiveEraseMode.value = 'smart_stroke'
+    localAlignToEraseBox.value = false
     localEraseOnlyDuringCues.value = true
     return
   }
@@ -990,6 +1271,12 @@ function syncEraseStateFromEpisode(ep: any | null) {
   eraseSampleTexts.value = Array.isArray(cfg.sampleTexts) ? cfg.sampleTexts : []
   eraseSampledAtSecs.value = Array.isArray(cfg.sampledAtSecs) ? cfg.sampledAtSecs : []
   localEraseMode.value = cfg.mode || 'off'
+  if (cfg.lastActiveMode === 'sttn_ai' || cfg.mode === 'sttn_ai') {
+    lastActiveEraseMode.value = 'sttn_ai'
+  } else if (cfg.lastActiveMode === 'smart_stroke' || cfg.mode === 'smart_stroke') {
+    lastActiveEraseMode.value = 'smart_stroke'
+  }
+  localAlignToEraseBox.value = Boolean(cfg.alignNewSubtitle)
   localEraseOnlyDuringCues.value = cfg.onlyDuringCues !== false
   if (cfg.box) {
     localEraseBox.xPct = Number(cfg.box.xPct ?? 6)
@@ -1112,6 +1399,23 @@ onBeforeUnmount(() => {
   stopEraserPolling()
 })
 
+function enterLivePreviewForEdit() {
+  if (activeDub.value?.dubbed_video_path) {
+    exportDirty.value = true
+  }
+  if (previewAudioSource.value === 'exported') {
+    previewAudioSource.value = activeDub.value?.dubbed_audio_path ? 'dub' : 'original'
+    nextTick(() => {
+      applyMuteState()
+      if (currentTimeSec.value < 0.2 && editingCues.value.length > 0) {
+        const first = editingCues.value[0]
+        const mid = (Number(first.startSec || 0) + Number(first.endSec || 1)) * 0.5
+        if (mid > 0.1) seekToTime(mid)
+      }
+    })
+  }
+}
+
 async function onChangeEraseMode(mode: 'off' | 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar') {
   if (mode === 'sttn_ai') {
     const st = await refreshEraserStatus()
@@ -1124,33 +1428,151 @@ async function onChangeEraseMode(mode: 'off' | 'smart_stroke' | 'sttn_ai' | 'del
     }
   }
   localEraseMode.value = mode
-  if (mode !== 'off') showEraseGuide.value = true
-  else showEraseGuide.value = false
-  await saveEraseConfig()
+  if (mode === 'smart_stroke' || mode === 'sttn_ai') {
+    lastActiveEraseMode.value = mode
+  }
+  enterLivePreviewForEdit()
+  if (mode !== 'off') {
+    showEraseGuide.value = true
+  } else {
+    showEraseGuide.value = false
+  }
+  // 切换路线/开关时不强制覆盖 box，允许后端自动校验并纠偏偏离字幕带的擦除框
+  await saveEraseConfig(false)
 }
 
-async function saveEraseConfig() {
+async function handlePreviewErase(
+  explicitMode?: 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar',
+  explicitTimeSec?: number,
+) {
   if (!props.project?.id || !props.activeEpisode?.id) return
+  const targetMode: 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar' =
+    explicitMode || (localEraseMode.value === 'off' ? 'smart_stroke' : localEraseMode.value)
+
+  if (targetMode === 'sttn_ai') {
+    const st = await refreshEraserStatus()
+    if (!st?.route_b?.installed) {
+      showErasePreviewModal.value = false
+      showEraserInstallModal.value = true
+      if (st?.route_b?.install_status === 'installing') startEraserPolling()
+      return
+    }
+  }
+
+  previewingErase.value = true
+  try {
+    const timeSec = explicitTimeSec !== undefined
+      ? explicitTimeSec
+      : (currentTimeSec.value > 0.15 ? Number(currentTimeSec.value.toFixed(2)) : undefined)
+    const res = await replaceAPI.previewEpisodeSubtitleErase(props.project.id, props.activeEpisode.id, {
+      mode: targetMode,
+      box: { ...localEraseBox },
+      ...(timeSec !== undefined ? { time_sec: timeSec } : {}),
+    })
+    erasePreviewResult.value = res
+    showErasePreviewModal.value = true
+  } catch (err: any) {
+    toast.error(err?.message || '生成擦除预览失败')
+  } finally {
+    previewingErase.value = false
+  }
+}
+
+function syncPreviewVideos(action: 'play' | 'pause' | 'seek', source: 'before' | 'after') {
+  if (syncingPreview) return
+  const src = source === 'before' ? prevBeforeVideoRef.value : prevAfterVideoRef.value
+  const dst = source === 'before' ? prevAfterVideoRef.value : prevBeforeVideoRef.value
+  if (!src || !dst) return
+  syncingPreview = true
+  try {
+    if (Math.abs(dst.currentTime - src.currentTime) > 0.12) {
+      dst.currentTime = src.currentTime
+    }
+    if (action === 'play' && dst.paused) {
+      dst.play().catch(() => {})
+    } else if (action === 'pause' && !dst.paused) {
+      dst.pause()
+    }
+  } finally {
+    setTimeout(() => { syncingPreview = false }, 40)
+  }
+}
+
+async function applyPreviewMode() {
+  const m = erasePreviewResult.value?.mode
+  if (!m) return
+  await onChangeEraseMode(m)
+  toast.success(`已采用「${previewModeLabel(m)}」`)
+  showErasePreviewModal.value = false
+}
+
+function adjustEraseBoxFromPreview() {
+  const focus = erasePreviewResult.value?.focus_sec
+  const m = erasePreviewResult.value?.mode
+  showErasePreviewModal.value = false
+  if (localEraseMode.value === 'off' && m) {
+    void onChangeEraseMode(m)
+  } else {
+    showEraseGuide.value = true
+  }
+  if (typeof focus === 'number' && Number.isFinite(focus)) {
+    seekToTime(focus)
+  }
+}
+
+async function saveEraseConfig(includeBox = true) {
+  if (!props.project?.id || !props.activeEpisode?.id) return
+  if (activeDub.value?.dubbed_video_path) {
+    exportDirty.value = true
+  }
   try {
     const res = await replaceAPI.patchEpisodeSubtitleErase(props.project.id, props.activeEpisode.id, {
       mode: localEraseMode.value,
       only_during_cues: localEraseOnlyDuringCues.value,
-      box: { ...localEraseBox },
+      align_new_subtitle: localAlignToEraseBox.value,
+      ...(includeBox ? { box: { ...localEraseBox } } : {}),
     })
     if (res?.subtitle_erase) {
       eraseDetectStatus.value = res.subtitle_erase.detectStatus
+      if (res.subtitle_erase.box) {
+        localEraseBox.xPct = Number(res.subtitle_erase.box.xPct ?? localEraseBox.xPct)
+        localEraseBox.yPct = Number(res.subtitle_erase.box.yPct ?? localEraseBox.yPct)
+        localEraseBox.wPct = Number(res.subtitle_erase.box.wPct ?? localEraseBox.wPct)
+        localEraseBox.hPct = Number(res.subtitle_erase.box.hPct ?? localEraseBox.hPct)
+      }
     }
   } catch (err: any) {
     toast.error(err?.message || '保存擦除配置失败')
   }
 }
 
-async function alignNewSubtitleToEraseBox() {
-  const bottomFromEdge = 100 - (localEraseBox.yPct + localEraseBox.hPct)
-  const lift = Math.max(0, (localEraseBox.hPct - 6) * 0.3)
-  localMarginPct.value = Math.round(Math.min(32, Math.max(4, bottomFromEdge + lift)) * 10) / 10
-  await onChangeStyle({})
-  toast.success(`已将新字幕底部高度对齐至 ${localMarginPct.value}%`)
+async function setAlignToEraseBox(align: boolean) {
+  if (align && localEraseMode.value === 'off') {
+    toast.info('请先勾选开启「擦除原片硬字幕」后再对齐擦除区域')
+    return
+  }
+  localAlignToEraseBox.value = align
+  enterLivePreviewForEdit()
+  await saveEraseConfig(false)
+}
+
+async function onToggleExportBurnSubtitles(checked: boolean) {
+  if (checked) {
+    await onChangeStyle({ subtitleMode: lastActiveSubtitleMode.value || 'target_only' })
+  } else {
+    await onChangeStyle({ subtitleMode: 'off' })
+  }
+}
+
+async function onToggleExportEraseSubtitles(checked: boolean) {
+  if (checked) {
+    const target = lastActiveEraseMode.value === 'sttn_ai' && routeBInstalled.value
+      ? 'sttn_ai'
+      : 'smart_stroke'
+    await onChangeEraseMode(target)
+  } else {
+    await onChangeEraseMode('off')
+  }
 }
 
 function onEraseBoxMouseDown(ev: MouseEvent) {
@@ -1192,9 +1614,12 @@ function syncLocalStateFromDub(dub: any | null) {
     }))
   }
   localSubtitleMode.value = dub.subtitle_mode || 'target_only'
+  if (localSubtitleMode.value === 'target_only' || localSubtitleMode.value === 'bilingual') {
+    lastActiveSubtitleMode.value = localSubtitleMode.value
+  }
   localSubtitlePreset.value = dub.subtitle_preset || 'comic_cinema'
-  localSubtitleScale.value = Number(dub.subtitle_scale || 1.0)
-  localMarginPct.value = dub.margin_v_pct != null ? Number(dub.margin_v_pct) : defaultMarginPct.value
+  localSubtitleScale.value = Number(dub.subtitle_scale || 0.85)
+  localMarginPct.value = dub.margin_v_pct != null ? Number(dub.margin_v_pct) : 15.5
 }
 
 watch(
@@ -1216,9 +1641,26 @@ watch(
 )
 
 watch(
+  () => activeDub.value?.dubbed_video_path,
+  (nextPath, prevPath) => {
+    if (nextPath && nextPath !== prevPath) {
+      previewAudioSource.value = 'exported'
+      exportDirty.value = false
+      showEraseGuide.value = false
+      nextTick(() => applyMuteState())
+    } else if (!nextPath && previewAudioSource.value === 'exported') {
+      previewAudioSource.value = activeDub.value?.dubbed_audio_path ? 'dub' : 'original'
+      nextTick(() => applyMuteState())
+    }
+  },
+  { immediate: true },
+)
+
+watch(
   () => props.activeEpisode?.id,
   () => {
     cuesDirty.value = false
+    exportDirty.value = false
     currentTimeSec.value = 0
   },
 )
@@ -1265,8 +1707,11 @@ function applyMuteState() {
   }
 }
 
-function setAudioSource(mode: 'dub' | 'original') {
+function setAudioSource(mode: 'exported' | 'dub' | 'original') {
   previewAudioSource.value = mode
+  if (mode === 'exported') {
+    showEraseGuide.value = false
+  }
   nextTick(() => applyMuteState())
 }
 
@@ -1431,7 +1876,13 @@ async function saveSubtitleChanges() {
 }
 
 async function onChangeStyle(patch: { subtitleMode?: 'target_only' | 'bilingual' | 'off' }) {
-  if (patch.subtitleMode) localSubtitleMode.value = patch.subtitleMode
+  if (patch.subtitleMode) {
+    localSubtitleMode.value = patch.subtitleMode
+    if (patch.subtitleMode === 'target_only' || patch.subtitleMode === 'bilingual') {
+      lastActiveSubtitleMode.value = patch.subtitleMode
+    }
+  }
+  enterLivePreviewForEdit()
   if (!activeDub.value) return
   try {
     await replaceAPI.patchDub(props.project.id, activeDub.value.id, {
@@ -1452,7 +1903,13 @@ async function handleExportDub() {
   }
   exportingDub.value = true
   try {
-    await replaceAPI.exportDub(props.project.id, activeDub.value.id, false)
+    await replaceAPI.exportDub(props.project.id, activeDub.value.id, false, {
+      subtitle_mode: localSubtitleMode.value,
+      erase_mode: localEraseMode.value,
+      align_new_subtitle: localAlignToEraseBox.value,
+      margin_v_pct: localMarginPct.value,
+    })
+    exportDirty.value = false
     toast.success('已开始合成导出译制成片 MP4…')
     emit('reload', props.activeEpisode?.id)
   } catch (err: any) {
@@ -1803,19 +2260,23 @@ async function saveProjectGlossary() {
 }
 .video-frame {
   position: relative;
-  width: 100%;
-  max-height: 360px;
+  max-height: 356px;
+  max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
+  border-radius: 6px;
+  background: #000;
 }
 .video-frame.portrait {
-  max-width: 260px;
+  height: 356px;
 }
 .stage-video {
   width: 100%;
-  max-height: 356px;
-  border-radius: 6px;
+  height: 100%;
+  display: block;
+  object-fit: fill;
   background: #000;
 }
 .subtitle-overlay {
@@ -1844,7 +2305,18 @@ async function saveProjectGlossary() {
 }
 .erase-overlay.erase-smart_stroke,
 .erase-overlay.erase-sttn_ai {
-  background: rgba(14, 165, 233, 0.08);
+  background: rgba(14, 165, 233, 0.12);
+  border: 1.5px dashed rgba(56, 189, 248, 0.78);
+}
+.export-dirty-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  padding: 5px 8px;
+  text-align: center;
 }
 .erase-overlay.erase-frosted_bar {
   backdrop-filter: blur(12px);
@@ -2036,6 +2508,132 @@ async function saveProjectGlossary() {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-all;
+}
+.preview-erase-btn {
+  margin-top: 8px;
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(79, 70, 229, 0.38);
+  background: rgba(79, 70, 229, 0.09);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.preview-erase-btn:hover:not(:disabled) {
+  background: rgba(79, 70, 229, 0.16);
+  border-color: var(--accent);
+}
+.preview-erase-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.preview-modal-card {
+  width: min(920px, 94vw);
+  max-width: 920px;
+}
+.prev-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.prev-meta-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.prev-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.prev-mode-switch,
+.prev-view-tabs,
+.prev-samples-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.prev-label {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.time-pill.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(79, 70, 229, 0.1);
+}
+.prev-loading-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(79, 70, 229, 0.08);
+  color: var(--accent);
+  font-size: 12px;
+}
+.prev-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.prev-pane {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #0b0f19;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.prev-pane-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  pointer-events: none;
+}
+.prev-pane-badge.before {
+  background: rgba(15, 23, 42, 0.8);
+}
+.prev-pane-badge.after {
+  background: rgba(79, 70, 229, 0.9);
+}
+.prev-media {
+  width: 100%;
+  max-height: 54vh;
+  object-fit: contain;
+  display: block;
+}
+.prev-modal-actions {
+  justify-content: space-between;
+}
+.prev-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .erase-overlay.with-guide {
   pointer-events: auto;
@@ -2494,11 +3092,66 @@ async function saveProjectGlossary() {
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.62);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 70;
+  z-index: 80;
+}
+.modal-card {
+  width: 520px;
+  max-width: 94vw;
+  max-height: 92vh;
+  overflow-y: auto;
+  background: var(--bg-0, #ffffff);
+  color: var(--text-1, #0f172a);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 16px;
+  padding: 18px 20px;
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.modal-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-1, #0f172a);
+}
+.modal-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-2, #475569);
+}
+.close-x {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #e2e8f0);
+  background: var(--bg-1, #f8fafc);
+  color: var(--text-2, #475569);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.close-x:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .glossary-modal {
   width: 500px;
@@ -2540,5 +3193,89 @@ async function saveProjectGlossary() {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 14px;
+}
+.pos-radio-row {
+  grid-template-columns: repeat(2, 1fr);
+}
+.chip-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.aligned-pos-pill {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(79, 70, 229, 0.35);
+  background: rgba(79, 70, 229, 0.06);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.aligned-pos-pill strong {
+  color: var(--accent);
+}
+.export-options-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+}
+.export-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+}
+.export-opt-row.disabled {
+  opacity: 0.48;
+}
+.export-opt-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-1);
+  cursor: pointer;
+  user-select: none;
+}
+.export-opt-row.disabled .export-opt-check {
+  cursor: not-allowed;
+}
+.export-opt-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.export-opt-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.export-action-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.btn-outline-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(79, 70, 229, 0.38);
+  background: rgba(79, 70, 229, 0.08);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+.btn-outline-primary:hover {
+  background: rgba(79, 70, 229, 0.14);
 }
 </style>

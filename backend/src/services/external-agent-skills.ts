@@ -11,6 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
+import { fetchWithDomesticFallback } from '../utils/domestic-mirror.js'
 import { getRuntimeManifestPath, getTuotuHomeDir, readRuntimeManifest } from '../utils/runtime-manifest.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -591,44 +592,41 @@ async function fetchRemoteSkillsCatalog(
     return cached
   }
 
-  // 1. 优先轻量读取远程仓库 manifest.json（单次 JSON 请求）
+  // 1. 优先通过国内高速加速源轻量读取远程仓库 manifest.json（单次 JSON 请求）
   const manifestUrl = `https://raw.githubusercontent.com/${repo}/main/.agents/skills/manifest.json`
   try {
-    const resp = await fetch(manifestUrl, {
-      redirect: 'follow',
-      signal: AbortSignal.timeout(6_000),
+    const { response: resp } = await fetchWithDomesticFallback(manifestUrl, {
+      connectTimeoutMs: 6_000,
       headers: { 'User-Agent': 'TuotuDramaStudio-SkillsUpdater/1.0' },
     })
-    if (resp.ok) {
-      const parsed = parseManifestJsonObject(await resp.json())
-      if (parsed && Object.keys(parsed.skills).length > 0) {
-        const result: RemoteSkillsCatalog = {
-          checked: true,
-          reachable: true,
-          repo,
-          pack_version: parsed.pack_version,
-          skills: parsed.skills,
-          fetchedAt: Date.now(),
-        }
-        remoteCatalogCache.set(repo, result)
-        return result
+    const parsed = parseManifestJsonObject(await resp.json())
+    if (parsed && Object.keys(parsed.skills).length > 0) {
+      const result: RemoteSkillsCatalog = {
+        checked: true,
+        reachable: true,
+        repo,
+        pack_version: parsed.pack_version,
+        skills: parsed.skills,
+        fetchedAt: Date.now(),
       }
-    } else if (resp.status !== 404) {
-      throw new Error(`HTTP ${resp.status}`)
+      remoteCatalogCache.set(repo, result)
+      return result
     }
   } catch (err: any) {
-    // 非 404 的网络/超时异常，直接标记远程仓库暂不可达，避免二次阻塞等待
-    const msg = err?.message || String(err)
-    const fallback: RemoteSkillsCatalog = {
-      checked: true,
-      reachable: false,
-      repo,
-      pack_version: null,
-      error: `检查远程仓库版本失败：${msg}`,
-      skills: {},
-      fetchedAt: Date.now(),
+    // 若非全部 404（即网络不可达），直接返回不可达避免二次阻塞
+    if (!err?.notFoundOnly) {
+      const msg = err?.message || String(err)
+      const fallback: RemoteSkillsCatalog = {
+        checked: true,
+        reachable: false,
+        repo,
+        pack_version: null,
+        error: `检查远程仓库版本失败：${msg}`,
+        skills: {},
+        fetchedAt: Date.now(),
+      }
+      return fallback
     }
-    return fallback
   }
 
   // 2. 若远程仓库尚未推送 manifest.json（HTTP 404），平滑回退拉取 main 分支 tarball 解析各 SKILL.md 版本
@@ -775,13 +773,15 @@ export function extractAgentSkillsFromTarGzBuffer(gzBuf: Buffer, destSkillsDir: 
 
 async function fetchRemoteAgentSkillsToTemp(repo: string): Promise<string> {
   const url = `https://codeload.github.com/${repo}/tar.gz/refs/heads/main`
-  const resp = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(25_000),
-    headers: { 'User-Agent': 'TuotuDramaStudio-SkillsUpdater/1.0' },
-  })
-  if (!resp.ok) {
-    throw new Error(`从官方仓库 ${repo} 拉取技能包失败（HTTP ${resp.status}），可改用「内置版一键安装」`)
+  let resp: Response
+  try {
+    const res = await fetchWithDomesticFallback(url, {
+      connectTimeoutMs: 15_000,
+      headers: { 'User-Agent': 'TuotuDramaStudio-SkillsUpdater/1.0' },
+    })
+    resp = res.response
+  } catch (err: any) {
+    throw new Error(`从官方仓库 ${repo} 拉取技能包失败（${err?.message || '网络不可达'}），可改用「内置版一键安装」`)
   }
   const gzBuf = Buffer.from(await resp.arrayBuffer())
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tuotu-remote-skills-'))

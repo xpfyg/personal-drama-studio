@@ -146,8 +146,8 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   assert.equal(fs.existsSync(path.join(fakeTuotuHome, 'bin', 'pds.cmd')), true)
 
   const vtSkill = installed.status.skills.find((s: any) => s.slug === 'video-translate')
-  assert.equal(vtSkill?.bundled_version, '1.5.0')
-  assert.equal(vtSkill?.installed_version, '1.5.0')
+  assert.equal(vtSkill?.bundled_version, '1.6.0')
+  assert.equal(vtSkill?.installed_version, '1.6.0')
   assert.equal(installed.status.skills.every((s: any) => s.status === 'up_to_date'), true)
   assert.equal(installed.status.cli.installed, true)
 
@@ -234,23 +234,24 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   // 6. 模拟远程仓库：仅当本地版本低于远程仓库版本（1.5.0 < 1.6.0）时才标为需要更新并更新该技能
   const fakeRemoteDir = path.join(tmpRoot, 'remote-skills')
   fs.cpSync(path.join(fakeHome, '.agents', 'skills'), fakeRemoteDir, { recursive: true })
+  const currentLocalManifest = JSON.parse(
+    fs.readFileSync(path.join(fakeHome, '.agents', 'skills', 'manifest.json'), 'utf8'),
+  )
+  const blenderCurrentVer = currentLocalManifest.skills['blender-clay-render'].version
   const remotePdsMd = path.join(fakeRemoteDir, 'personal-drama-studio', 'SKILL.md')
   fs.writeFileSync(
     remotePdsMd,
-    originalSkillMd.replace(/skill_version:\s*["']?[\d.]+["']?/, 'skill_version: "1.6.0"'),
+    originalSkillMd.replace(/skill_version:\s*["']?[\d.]+["']?/, 'skill_version: "9.9.0"'),
     'utf8',
   )
   fs.writeFileSync(
     path.join(fakeRemoteDir, 'manifest.json'),
     JSON.stringify({
       schema_version: 1,
-      pack_version: '1.6.0',
+      pack_version: '9.9.0',
       skills: {
-        'blender-clay-render': { name: 'blender-clay-render', version: '1.3.0' },
-        'happywan-clay-render': { name: 'happywan-clay-render', version: '0.7.1' },
-        'personal-drama-studio': { name: 'personal-drama-studio', version: '1.6.0' },
-        'seed-audio-1-5-pe': { name: 'seed-audio-1-5-pe', version: '0.0.1' },
-        'video-translate': { name: 'video-translate', version: '1.5.0' },
+        ...currentLocalManifest.skills,
+        'personal-drama-studio': { name: 'personal-drama-studio', version: '9.9.0' },
       },
     }, null, 2),
     'utf8',
@@ -261,14 +262,14 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
     const remoteSt = (await remoteStatusRes.json() as any).data
     assert.equal(remoteSt.remote.checked, true)
     assert.equal(remoteSt.remote.reachable, true)
-    assert.equal(remoteSt.remote.pack_version, '1.6.0')
+    assert.equal(remoteSt.remote.pack_version, '9.9.0')
 
     const remotePds = remoteSt.skills.find((s: any) => s.slug === 'personal-drama-studio')
     const remoteBlender = remoteSt.skills.find((s: any) => s.slug === 'blender-clay-render')
-    assert.equal(remotePds.remote_version, '1.6.0')
+    assert.equal(remotePds.remote_version, '9.9.0')
     assert.equal(remotePds.remote_update_available, true)
     assert.equal(remotePds.status, 'update_available')
-    assert.equal(remoteBlender.remote_version, '1.3.0')
+    assert.equal(remoteBlender.remote_version, blenderCurrentVer)
     assert.equal(remoteBlender.remote_update_available, false)
     assert.equal(remoteBlender.status, 'up_to_date')
 
@@ -282,7 +283,7 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
     assert.ok(ghInstalled.skipped_skills.some((s: any) => s.slug === 'blender-clay-render' && s.reason === 'up_to_date'))
     assert.equal(
       ghInstalled.status.skills.find((s: any) => s.slug === 'personal-drama-studio')?.installed_version,
-      '1.6.0',
+      '9.9.0',
     )
     assert.equal(ghInstalled.status.skills.every((s: any) => s.status === 'up_to_date'), true)
   } finally {

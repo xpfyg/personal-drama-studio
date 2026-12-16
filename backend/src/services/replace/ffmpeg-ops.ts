@@ -20,7 +20,13 @@ import { generateImageThumb } from '../../utils/storage.js'
 import { decideDurationFix } from './segment-planner.js'
 import { eraseSubtitleStripRouteA } from './stroke-inpaint.js'
 import { eraseSubtitleStripRouteB } from './subtitle-eraser-env.js'
-import type { DurationFixDecision, ReplaceSubShot, ReplaceSubtitleEraseConfig } from './types.js'
+import type {
+  DurationFixDecision,
+  ReplaceSubShot,
+  ReplaceSubtitleEraseBox,
+  ReplaceSubtitleEraseConfig,
+  ReplaceSubtitleEraseMode,
+} from './types.js'
 
 /** 切段与归一化共享编码参数，保证最终 concat demuxer 可直接流复制 */
 export const REPLACE_VIDEO_CODEC_ARGS = [
@@ -1317,20 +1323,10 @@ export async function muxDubAudioAndBurnSubtitles(opts: {
   const enableExpr = opts.eraseConfig!.onlyDuringCues ? buildCueTimelineEnableExpr(opts.cues) : null
 
   if (eraseMode === 'smart_stroke' || eraseMode === 'sttn_ai') {
-    let activeIntervals: Array<[number, number]> | null = null
-    if (opts.eraseConfig!.onlyDuringCues) {
-      const cueIntervals = (opts.cues || [])
-        .filter(c => Number.isFinite(c.startSec) && Number.isFinite(c.endSec) && c.endSec > c.startSec)
-        .map(c => [Math.max(0, c.startSec - 0.15), c.endSec + 0.15] as [number, number])
-      if (cueIntervals.length) {
-        activeIntervals = cueIntervals
-      } else {
-        const bursts = await detectVocalSpeechBursts(opts.absSourceVideo).catch(() => [])
-        if (bursts.length) {
-          activeIntervals = bursts.map(b => [Math.max(0, b.startSec - 0.2), b.endSec + 0.2] as [number, number])
-        }
-      }
-    }
+    // 路线 A（笔画掩码）与路线 B（PP-OCRv4_det 神经网络检测）本身逐帧识别文字，无字帧掩码为 0 原画无损，
+    // 不再用狭窄的英文译制 cues ± 0.12s 截断擦除，彻底杜绝句首早出 / 句尾晚退的原中文字幕闪现漏擦！
+    const activeIntervals: Array<[number, number]> | null = null
+    const targetFps = Math.max(1, Number(probe.fps) || 24)
 
     const tempDir = path.join(STORAGE_ROOT, 'temp')
     await fsp.mkdir(tempDir, { recursive: true })
@@ -1343,7 +1339,7 @@ export async function muxDubAudioAndBurnSubtitles(opts: {
         y,
         w,
         h,
-        fps: probe.fps || 24,
+        fps: targetFps,
         activeIntervals,
       }
       if (eraseMode === 'sttn_ai') {
@@ -1352,11 +1348,9 @@ export async function muxDubAudioAndBurnSubtitles(opts: {
         await eraseSubtitleStripRouteA(stripOpts)
       }
 
-      const ovFilter = enableExpr
-        ? `overlay=${x}:${y}:eof_action=pass:enable='${enableExpr}'`
-        : `overlay=${x}:${y}:eof_action=pass`
       const parts = [
-        `[0:v][1:v]${ovFilter}[verased]`,
+        `[0:v]fps=${targetFps}[vbase]`,
+        `[vbase][1:v]overlay=${x}:${y}:eof_action=pass[verased]`,
       ]
       let finalVLabel = '[verased]'
       if (hasAss && opts.absAssPath) {
@@ -1451,4 +1445,194 @@ export async function muxDubAudioAndBurnSubtitles(opts: {
     '-movflags', '+faststart',
     opts.absOutputMp4,
   ])
+}
+
+/**
+ * 一键硬字幕擦除预览：
+ * 围绕指定说话帧截取约 3.2 秒短片段，分别生成「擦除前 / 擦除后」动态对比视频与中心说话帧高清静图，
+ * 便于用户在整集翻配或导出前秒级对比路线 A / 路线 B / delogo / 毛玻璃效果。
+ */
+export async function renderSubtitleErasePreview(opts: {
+  absSourceVideo: string
+  outDir: string
+  mode: Exclude<ReplaceSubtitleEraseMode, 'off'>
+  box: ReplaceSubtitleEraseBox
+  focusSec: number
+  clipDurationSec?: number
+}): Promise<{
+  mode: Exclude<ReplaceSubtitleEraseMode, 'off'>
+  startSec: number
+  endSec: number
+  durationSec: number
+  focusSec: number
+  beforeVideoAbs: string
+  afterVideoAbs: string
+  beforeFrameAbs: string
+  afterFrameAbs: string
+  elapsedMs: number
+}> {
+  const startedAt = Date.now()
+  await ensureFfmpegAvailable()
+  if (!fs.existsSync(opts.absSourceVideo)) {
+    throw new Error('原片视频文件不存在，无法生成擦除预览')
+  }
+
+  const probe = await probeSourceVideo(opts.absSourceVideo)
+  await fsp.mkdir(opts.outDir, { recursive: true })
+
+  // 清理该集历史预览缓存，避免反复调试累积磁盘垃圾
+  const oldFiles = await fsp.readdir(opts.outDir).catch(() => [])
+  for (const name of oldFiles) {
+    if (name.startsWith('preview_')) {
+      await fsp.rm(path.join(opts.outDir, name), { force: true }).catch(() => {})
+    }
+  }
+
+  const totalDur = Math.max(0.5, probe.durationSec)
+  const targetDur = Math.min(5.0, Math.max(1.2, Number(opts.clipDurationSec) || 3.2))
+  const safeFocus = Math.min(Math.max(0.05, Number(opts.focusSec) || 0), Math.max(0.05, totalDur - 0.05))
+  const startSec = Number(Math.max(0, Math.min(Math.max(0, totalDur - targetDur), safeFocus - targetDur * 0.45)).toFixed(3))
+  const durationSec = Number(Math.max(0.5, Math.min(targetDur, totalDur - startSec)).toFixed(3))
+  const relFocusSec = Number(Math.max(0.05, Math.min(durationSec - 0.08, safeFocus - startSec)).toFixed(3))
+
+  const tag = Date.now()
+  const beforeVideoAbs = path.join(opts.outDir, `preview_before_${tag}.mp4`)
+  const afterVideoAbs = path.join(opts.outDir, `preview_after_${tag}.mp4`)
+  const beforeFrameAbs = path.join(opts.outDir, `preview_before_${tag}.jpg`)
+  const afterFrameAbs = path.join(opts.outDir, `preview_after_${tag}.jpg`)
+
+  // 1. 截取 3 秒左右源片段（时间戳归零，保留原声以便边听边验收）
+  await runFfmpegArgs([
+    '-y', '-hide_banner',
+    '-ss', startSec.toFixed(3),
+    '-i', opts.absSourceVideo,
+    '-t', durationSec.toFixed(3),
+    '-map', '0:v:0',
+    '-map', '0:a?',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '17',
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-movflags', '+faststart',
+    beforeVideoAbs,
+  ])
+
+  const W = Math.max(32, probe.width)
+  const H = Math.max(32, probe.height)
+  const x = Math.max(2, Math.min(W - 18, Math.round((opts.box.xPct / 100) * W)))
+  const y = Math.max(2, Math.min(H - 18, Math.round((opts.box.yPct / 100) * H)))
+  const rawW = Math.max(16, Math.min(W - 2 - x, Math.round((opts.box.wPct / 100) * W)))
+  const rawH = Math.max(16, Math.min(H - 2 - y, Math.round((opts.box.hPct / 100) * H)))
+  const w = Math.max(16, rawW - (rawW % 2))
+  const h = Math.max(16, rawH - (rawH % 2))
+
+  // 2. 在 3 秒预览片段上执行对应擦除模式（全段生效，不叠加新译文字幕以看清真实底图修复质量）
+  if (opts.mode === 'smart_stroke' || opts.mode === 'sttn_ai') {
+    const tmpStripMp4 = path.join(opts.outDir, `tmp_strip_${tag}.mp4`)
+    try {
+      const stripOpts = {
+        absSourceVideo: beforeVideoAbs,
+        absOutStripVideo: tmpStripMp4,
+        x,
+        y,
+        w,
+        h,
+        fps: probe.fps || 24,
+        activeIntervals: null,
+      }
+      if (opts.mode === 'sttn_ai') {
+        await eraseSubtitleStripRouteB(stripOpts)
+      } else {
+        await eraseSubtitleStripRouteA(stripOpts)
+      }
+      await runFfmpegArgs([
+        '-y', '-hide_banner',
+        '-i', beforeVideoAbs,
+        '-i', tmpStripMp4,
+        '-filter_complex', `[0:v][1:v]overlay=${x}:${y}:eof_action=pass[vout]`,
+        '-map', '[vout]',
+        '-map', '0:a?',
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-crf', '17',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'copy',
+        '-movflags', '+faststart',
+        afterVideoAbs,
+      ])
+    } finally {
+      await fsp.rm(tmpStripMp4, { force: true }).catch(() => {})
+    }
+  } else if (opts.mode === 'delogo') {
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-i', beforeVideoAbs,
+      '-vf', `delogo=x=${x}:y=${y}:w=${w}:h=${h}`,
+      '-map', '0:v:0',
+      '-map', '0:a?',
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '17',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'copy',
+      '-movflags', '+faststart',
+      afterVideoAbs,
+    ])
+  } else {
+    const blurRadius = Math.max(2, Math.min(16, Math.floor(Math.min(w, h) / 4) - 1))
+    const fc = [
+      `[0:v]split=2[vbase][vcrop]`,
+      `[vcrop]crop=${w}:${h}:${x}:${y},boxblur=${blurRadius}:2,eq=brightness=-0.10:contrast=0.92[vblur]`,
+      `[vbase][vblur]overlay=${x}:${y}[vout]`,
+    ].join(';')
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-i', beforeVideoAbs,
+      '-filter_complex', fc,
+      '-map', '[vout]',
+      '-map', '0:a?',
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '17',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'copy',
+      '-movflags', '+faststart',
+      afterVideoAbs,
+    ])
+  }
+
+  // 3. 抽取中心说话帧的高清原图 / 擦除后对比静图
+  await Promise.all([
+    runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-ss', relFocusSec.toFixed(3),
+      '-i', beforeVideoAbs,
+      '-frames:v', '1',
+      '-q:v', '2',
+      beforeFrameAbs,
+    ]),
+    runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-ss', relFocusSec.toFixed(3),
+      '-i', afterVideoAbs,
+      '-frames:v', '1',
+      '-q:v', '2',
+      afterFrameAbs,
+    ]),
+  ])
+
+  return {
+    mode: opts.mode,
+    startSec,
+    endSec: Number((startSec + durationSec).toFixed(3)),
+    durationSec,
+    focusSec: Number(safeFocus.toFixed(3)),
+    beforeVideoAbs,
+    afterVideoAbs,
+    beforeFrameAbs,
+    afterFrameAbs,
+    elapsedMs: Date.now() - startedAt,
+  }
 }

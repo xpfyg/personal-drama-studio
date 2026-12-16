@@ -24,7 +24,7 @@
 
 | 函数 | 用途 |
 | :--- | :--- |
-| `ck.init_clay_scene(fps, duration_sec, aspect, base_res, engine, sky_top, sky_horizon, eevee_samples)` | 初始化空场景与光照（返回单个 `scene` 对象，非元组） |
+| `ck.init_clay_scene(fps, duration_sec, aspect, base_res, engine, sky_top, sky_horizon, eevee_samples, still)` | 初始化空场景与光照（`still=True` 仅 1 帧，供单帧白模站位图使用） |
 | `ck.make_clay_material(name, hex_color, roughness, metallic, emission_strength, alpha)` | 创建 EEVEE 与 Workbench 颜色一致的纯色/自发光材质 |
 | `ck.add_ground_and_street(size, road_width, ground_hex, road_hex, curb_hex, wet_road)` | 创建 `Z=0` 地面、街道与路缘 |
 | `ck.add_box(name, size, loc, ..., mat=...)` / `add_cylinder(name, radius, height, loc, ..., mat=...)` | 基础体块（注意 `size`/`radius,height` 在 `loc` 之前，`mat` 为关键字参数） |
@@ -40,11 +40,14 @@
 | `ck.add_whip_pan_camera(name, start_sec, end_sec, pos, from_target, to_target, whip_at_sec, whip_dur_sec, fov_deg)` | **`0.3s` 快速戏剧甩摇反应切** |
 | `ck.add_punch_shot_camera(name, start_sec, end_sec, from_pos, to_pos, from_target, to_target, punch_at_sec, punch_dur_sec, fov_deg)` | **核爆重音急推 + 硬定格**（每 60s 限 `1–2` 次，严禁连用） |
 | `ck.check_vertical_framing(scene, margin=0.06)` | **9:16 竖屏视锥自动预检**（捕获出画或左右边缘半裁脸告警） |
+| `ck.check_clay_budget(scene, max_meshes=25, max_verts=15000)` | **白模建模精度与预算体检**（捕获超 25 个 Mesh、细分/布尔高模修改器或贴图违规） |
 
 ---
 
 ## 4. HappyWan 白模生视频极简映射公式
-使用 `scripts/submit_happywan.py` 提交 `happywan-prime` 时，不要重复堆砌冗长的 `[0s-...]` 分段剧本，保持极简一对一映射（后端会自动把 `@视频1` → `视频1`、`@图片N` → `图N`）：
+
+### 4A. 动态白模视频映射（承载动作、运动轨迹、运镜、切镜、空间关系、声音等时序）
+使用 `scripts/submit_happywan.py --clay-video ...` 提交 `happywan-prime` 时，不要重复堆砌冗长的 `[0s-...]` 分段剧本，保持极简一对一映射（后端会自动把 `@视频1` → `视频1`、`@图片N` → `图N`）：
 
 ```text
 参考 @视频1 这个白模视频的主体动作、运动轨迹、运镜、切镜、空间关系等时序信息。
@@ -52,6 +55,16 @@
 主体2参考 @图片2，对应白模视频中的紫色四足巨兽（补充核心形态约束，如严禁双足直立）。
 场景参考 @图片3，沿用环境氛围与光影，排除参考空镜的固定机位与无关空车。
 9:16 竖屏电影写实质感，无字幕、无水印；不要配乐与旁白，保留真实环境音与动作物理音效。
+```
+
+### 4B. 静态白模站位图映射（不使用白模视频时，控制人物站位与空间关系）
+使用 `scripts/submit_happywan.py --clay-blocking ...`（`@图片1` 为单帧白模站位图）或在工作台用 `pds storyboards upload-blocking` 绑定 `@白模站位图` 后：
+
+```text
+9:16 竖屏电影写实短剧。
+站位参考 @图片1 白模站位图，仅沿用画面中人物的左右/纵深站位、朝向与空间遮挡关系（红色人体对应 @图片2，蓝色人体对应 @图片3），排除白模的纯色几何外观与材质。
+场景参考 @图片4 沿用空间环境与光影。
+[0s-5s] 在该站位基础上展开角色自然表演、微表情、运镜与对白台词……
 ```
 
 ---

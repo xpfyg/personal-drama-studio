@@ -58,6 +58,11 @@ export function normalizeProjectType(raw?: string | null): ReplaceProjectType {
 export type ReplaceSubtitleMode = 'target_only' | 'bilingual' | 'off'
 export type ReplaceDialogueEnhancement = 'off' | 'low' | 'medium' | 'high'
 
+export const DEFAULT_DUB_SUBTITLE_MODE: ReplaceSubtitleMode = 'target_only'
+export const DEFAULT_DUB_SUBTITLE_PRESET = 'comic_cinema' as const
+export const DEFAULT_DUB_SUBTITLE_SCALE = 0.85
+export const DEFAULT_DUB_MARGIN_V_PCT = 15.5
+
 export interface ReplaceGlossaryItem {
   source: string
   target: string
@@ -128,6 +133,8 @@ export interface ReplaceSubtitleEraseConfig {
   detectStatus: ReplaceSubtitleDetectStatus
   hasHardSubtitles: boolean
   mode: ReplaceSubtitleEraseMode
+  lastActiveMode?: 'smart_stroke' | 'sttn_ai'
+  alignNewSubtitle?: boolean
   onlyDuringCues: boolean
   box: ReplaceSubtitleEraseBox
   sampleTexts: string[]
@@ -167,6 +174,8 @@ export function parseSubtitleEraseConfig(
     detectStatus: 'unchecked',
     hasHardSubtitles: false,
     mode: 'off',
+    lastActiveMode: 'smart_stroke',
+    alignNewSubtitle: false,
     onlyDuringCues: true,
     box: normalizeSubtitleEraseBox(null, isPortrait),
     sampleTexts: [],
@@ -182,10 +191,14 @@ export function parseSubtitleEraseConfig(
         ? p.detectStatus
         : 'unchecked'
     const mode: ReplaceSubtitleEraseMode = normalizeSubtitleEraseMode(p.mode, 'off')
+    const lastActiveMode: 'smart_stroke' | 'sttn_ai' =
+      p.lastActiveMode === 'sttn_ai' ? 'sttn_ai' : (mode === 'sttn_ai' ? 'sttn_ai' : 'smart_stroke')
     return {
       detectStatus,
       hasHardSubtitles: Boolean(p.hasHardSubtitles),
       mode,
+      lastActiveMode,
+      alignNewSubtitle: Boolean(p.alignNewSubtitle),
       onlyDuringCues: p.onlyDuringCues !== false,
       box: normalizeSubtitleEraseBox(p.box, isPortrait),
       sampleTexts: Array.isArray(p.sampleTexts)

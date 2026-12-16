@@ -26,6 +26,7 @@ import {
   extractSourceAudio,
   muxDubAudioAndBurnSubtitles,
   probeSourceVideo,
+  renderSubtitleErasePreview,
 } from '../services/replace/ffmpeg-ops.js'
 import {
   buildAssForDub,
@@ -50,6 +51,10 @@ import {
 } from '../services/replace/runner.js'
 import { deriveSubShotsFromCuts, planSegments, validateManualCutPoints } from '../services/replace/segment-planner.js'
 import {
+  DEFAULT_DUB_MARGIN_V_PCT,
+  DEFAULT_DUB_SUBTITLE_MODE,
+  DEFAULT_DUB_SUBTITLE_PRESET,
+  DEFAULT_DUB_SUBTITLE_SCALE,
   DEFAULT_REPLACE_SETTINGS,
   normalizeCharacterMode,
   normalizeItemType,
@@ -69,12 +74,17 @@ import {
   type ReplaceSubShot,
   type ReplaceSubtitleEraseMode,
 } from '../services/replace/types.js'
-import { computeRecommendedMarginVPct, detectEpisodeHardSubtitles } from '../services/replace/subtitle-erase.js'
+import {
+  computeRecommendedMarginVPct,
+  detectEpisodeHardSubtitles,
+  pickSubtitleSampleTimestamps,
+} from '../services/replace/subtitle-erase.js'
 import {
   getSubtitleEraserStatus,
   isSubtitleEraserRouteBInstalled,
   startSubtitleEraserInstall,
 } from '../services/replace/subtitle-eraser-env.js'
+import { ensureValidSubtitleEraseBox } from '../services/replace/stroke-inpaint.js'
 import { redetectSegmentWithCast, runProjectDetection, runVideoTakeVisionQa } from '../services/replace/vision.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { badRequest, created, notFound, now, success } from '../utils/response.js'
@@ -148,8 +158,8 @@ function formatDub(row: typeof schema.replaceDubs.$inferSelect) {
     cues: parseJsonSafe<ReplaceDubCue[]>(row.cuesJson, []),
     subtitle_mode: normalizeSubtitleMode(row.subtitleMode),
     subtitle_preset: normalizeSubtitlePreset(row.subtitlePreset),
-    subtitle_scale: Number.isFinite(Number(row.subtitleScale)) ? Number(row.subtitleScale) : 1.0,
-    margin_v_pct: row.marginVPct ?? null,
+    subtitle_scale: Number.isFinite(Number(row.subtitleScale)) ? Number(row.subtitleScale) : DEFAULT_DUB_SUBTITLE_SCALE,
+    margin_v_pct: row.marginVPct ?? DEFAULT_DUB_MARGIN_V_PCT,
     dubbed_audio_path: row.dubbedAudioPath,
     dubbed_video_path: row.dubbedVideoPath,
     source_srt_path: row.sourceSrtPath,
@@ -2589,9 +2599,10 @@ app.post('/:id/dubs', async (c) => {
       dialogueEnhancement,
       glossariesJson: JSON.stringify(glossaries),
       cuesJson: '[]',
-      subtitleMode: 'target_only',
-      subtitlePreset: 'comic_cinema',
-      subtitleScale: 1.0,
+      subtitleMode: DEFAULT_DUB_SUBTITLE_MODE,
+      subtitlePreset: DEFAULT_DUB_SUBTITLE_PRESET,
+      subtitleScale: DEFAULT_DUB_SUBTITLE_SCALE,
+      marginVPct: DEFAULT_DUB_MARGIN_V_PCT,
       createdAt: ts,
       updatedAt: ts,
     }).returning().get()
@@ -2644,12 +2655,12 @@ app.patch('/:id/dubs/:dubId', async (c) => {
     : normalizeSubtitlePreset(dub.subtitlePreset)
   const subtitleScale = body.subtitle_scale !== undefined && Number.isFinite(Number(body.subtitle_scale))
     ? Math.min(1.6, Math.max(0.65, Number(body.subtitle_scale)))
-    : (Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : 1.0)
+    : (Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : DEFAULT_DUB_SUBTITLE_SCALE)
   const marginVPct = body.margin_v_pct === null
-    ? null
+    ? DEFAULT_DUB_MARGIN_V_PCT
     : (body.margin_v_pct !== undefined && Number.isFinite(Number(body.margin_v_pct))
       ? Math.min(35, Math.max(3, Number(body.margin_v_pct)))
-      : dub.marginVPct)
+      : (dub.marginVPct ?? DEFAULT_DUB_MARGIN_V_PCT))
   const dialogueEnhancement = body.dialogue_enhancement !== undefined
     ? normalizeDialogueEnhancement(body.dialogue_enhancement)
     : normalizeDialogueEnhancement(dub.dialogueEnhancement)
@@ -2711,7 +2722,7 @@ async function executeExportDubVideo(projectId: number, dubId: number) {
   const langOpt = resolveDubLanguageOption(dub.targetLanguage)
   const subtitleMode = normalizeSubtitleMode(dub.subtitleMode)
   const subtitlePreset = normalizeSubtitlePreset(dub.subtitlePreset)
-  const subtitleScale = Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : 1.0
+  const subtitleScale = Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : DEFAULT_DUB_SUBTITLE_SCALE
   const cues = parseJsonSafe<ReplaceDubCue[]>(dub.cuesJson, [])
 
   const eraseConfig = parseSubtitleEraseConfig(
@@ -2739,7 +2750,31 @@ async function executeExportDubVideo(projectId: number, dubId: number) {
     updatedAt: now(),
   })
 
+  let isolatedAssAbs: string | null = null
   try {
+    // 若开启路线 A/B 擦除，导出前强制校验擦除框是否真的覆盖硬字幕带（防止旧误报框或默认框漏擦）
+    if (eraseConfig.mode === 'smart_stroke' || eraseConfig.mode === 'sttn_ai') {
+      const verified = await ensureValidSubtitleEraseBox({
+        absVideoPath: toAbsPath(ep.sourcePath),
+        videoW: Number(ep.width || project.width || 1080),
+        videoH: Number(ep.height || project.height || 1920),
+        durationSec: Number(ep.durationSec || 0),
+        cues: cues.map(q => ({ start: Number(q.startSec || 0), end: Number(q.endSec || 0) })),
+        currentBox: eraseConfig.box,
+      }).catch(() => null)
+      if (verified?.corrected) {
+        eraseConfig.box = verified.box
+        await db.update(schema.replaceEpisodes)
+          .set({ subtitleEraseJson: JSON.stringify(eraseConfig), updatedAt: now() })
+          .where(eq(schema.replaceEpisodes.id, ep.id))
+      }
+    }
+
+    const effectiveMarginVPct =
+      eraseConfig.mode !== 'off' && eraseConfig.alignNewSubtitle
+        ? computeRecommendedMarginVPct(eraseConfig.box)
+        : (dub.marginVPct ?? DEFAULT_DUB_MARGIN_V_PCT)
+
     const subArtifacts = await writeDubSubtitleArtifacts({
       projectId,
       episodeId: ep.id,
@@ -2752,8 +2787,16 @@ async function executeExportDubVideo(projectId: number, dubId: number) {
       subtitleMode,
       subtitlePreset,
       subtitleScale,
-      marginVPct: dub.marginVPct,
+      marginVPct: effectiveMarginVPct,
     })
+
+    // 为本次导出创建独立 .ass 快照，防止异步导出期间用户拖动样式滑块覆写共享 .ass 文件
+    if (subtitleMode !== 'off' && subArtifacts.assPath) {
+      const tempDir = path.join(STORAGE_ROOT, 'temp')
+      await fsp.mkdir(tempDir, { recursive: true })
+      isolatedAssAbs = path.join(tempDir, `export_burn_${dubId}_${Date.now()}.ass`)
+      await fsp.copyFile(toAbsPath(subArtifacts.assPath), isolatedAssAbs)
+    }
 
     const exportDir = path.join(STORAGE_ROOT, 'replace', String(projectId), `ep_${ep.id}`, 'export')
     await fsp.mkdir(exportDir, { recursive: true })
@@ -2763,7 +2806,7 @@ async function executeExportDubVideo(projectId: number, dubId: number) {
     await muxDubAudioAndBurnSubtitles({
       absSourceVideo: toAbsPath(ep.sourcePath),
       absDubAudio: toAbsPath(dub.dubbedAudioPath),
-      absAssPath: subtitleMode !== 'off' && subArtifacts.assPath ? toAbsPath(subArtifacts.assPath) : null,
+      absAssPath: isolatedAssAbs,
       eraseConfig,
       cues,
       totalDurationSec: ep.durationSec,
@@ -2810,6 +2853,10 @@ async function executeExportDubVideo(projectId: number, dubId: number) {
       updatedAt: now(),
     })
     throw err
+  } finally {
+    if (isolatedAssAbs) {
+      await fsp.rm(isolatedAssAbs, { force: true }).catch(() => {})
+    }
   }
 }
 
@@ -2821,6 +2868,52 @@ app.post('/:id/dubs/:dubId/export', async (c) => {
   const [dub] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, dubId))
   if (!dub || dub.projectId !== id) return notFound(c, '译制轨不存在')
   const body = await c.req.json().catch(() => ({}))
+
+  // 原子同步导出界面勾选的字幕烧录 / 原字幕擦除 / 对齐擦除区设置，杜绝前端刚勾选就点导出时的竞态
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, dub.episodeId))
+  const ts = now()
+  if (ep && (body.erase_mode !== undefined || body.align_new_subtitle !== undefined)) {
+    const isPortrait = Number(ep.height || project.height || 720) > Number(ep.width || project.width || 1280)
+    const curErase = parseSubtitleEraseConfig(ep.subtitleEraseJson, isPortrait)
+    const nextEraseMode = body.erase_mode !== undefined
+      ? normalizeSubtitleEraseMode(body.erase_mode, curErase.mode)
+      : curErase.mode
+    if (nextEraseMode === 'sttn_ai' && !isSubtitleEraserRouteBInstalled()) {
+      return badRequest(
+        c,
+        '路线 B（PP-OCRv4 + STTN AI 高清去字幕独立引擎）尚未下载安装，请先点击一键高速下载后再导出',
+      )
+    }
+    const nextAlign = typeof body.align_new_subtitle === 'boolean'
+      ? body.align_new_subtitle
+      : Boolean(curErase.alignNewSubtitle)
+    const nextLastActive = nextEraseMode === 'smart_stroke' || nextEraseMode === 'sttn_ai'
+      ? nextEraseMode
+      : (curErase.lastActiveMode || 'smart_stroke')
+    const nextEraseConfig = {
+      ...curErase,
+      detectStatus: curErase.detectStatus === 'unchecked' ? ('manual' as const) : curErase.detectStatus,
+      mode: nextEraseMode,
+      lastActiveMode: nextLastActive,
+      alignNewSubtitle: nextAlign,
+    }
+    await db.update(schema.replaceEpisodes)
+      .set({ subtitleEraseJson: JSON.stringify(nextEraseConfig), updatedAt: ts })
+      .where(eq(schema.replaceEpisodes.id, ep.id))
+  }
+
+  if (body.subtitle_mode !== undefined || body.margin_v_pct !== undefined) {
+    const dubUpdates: Record<string, any> = { updatedAt: ts }
+    if (body.subtitle_mode !== undefined) {
+      dubUpdates.subtitleMode = normalizeSubtitleMode(body.subtitle_mode)
+    }
+    if (body.margin_v_pct !== undefined && Number.isFinite(Number(body.margin_v_pct))) {
+      dubUpdates.marginVPct = Math.min(35, Math.max(3, Number(body.margin_v_pct)))
+    }
+    await db.update(schema.replaceDubs)
+      .set(dubUpdates)
+      .where(eq(schema.replaceDubs.id, dubId))
+  }
 
   if (body.sync === true) {
     try {
@@ -2855,12 +2948,18 @@ app.get('/:id/dubs/:dubId/subtitle-file', async (c) => {
   let content = ''
   if (fmt === 'ass') {
     const mode = track === 'bilingual' ? 'bilingual' : 'target_only'
+    const isPortrait = Number(ep?.height || project.height || 720) > Number(ep?.width || project.width || 1280)
+    const eraseConfig = parseSubtitleEraseConfig(ep?.subtitleEraseJson, isPortrait)
+    const effectiveMarginVPct =
+      eraseConfig.mode !== 'off' && eraseConfig.alignNewSubtitle
+        ? computeRecommendedMarginVPct(eraseConfig.box)
+        : (dub.marginVPct ?? DEFAULT_DUB_MARGIN_V_PCT)
     content = buildAssForDub({
       cues,
       subtitleMode: mode,
       subtitlePreset: normalizeSubtitlePreset(dub.subtitlePreset),
-      subtitleScale: Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : 1.0,
-      marginVPct: dub.marginVPct,
+      subtitleScale: Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : DEFAULT_DUB_SUBTITLE_SCALE,
+      marginVPct: effectiveMarginVPct,
       width: ep?.width || project.width || 1280,
       height: ep?.height || project.height || 720,
       title: `${project.title} - ${ep?.title || 'EP'} (${langOpt.shortLabel})`,
@@ -2954,17 +3053,55 @@ app.patch('/:id/episodes/:eid/subtitle-erase', async (c) => {
       '路线 B（PP-OCRv4 + STTN AI 高清去字幕小模型）尚未安装下载，请先在界面点击一键安装或执行 ./pds translate install-eraser --wait',
     )
   }
-  const nextBox = body.box && typeof body.box === 'object'
+  let nextBox = body.box && typeof body.box === 'object'
     ? normalizeSubtitleEraseBox({ ...cur.box, ...body.box }, isPortrait)
     : cur.box
+  // 勾选开启擦除或切换路线（未手动传 box）时，自动本地像素校验并纠偏擦除框
+  if (
+    !(body.box && typeof body.box === 'object')
+    && (nextMode === 'smart_stroke' || nextMode === 'sttn_ai')
+    && ep.sourcePath
+    && fs.existsSync(toAbsPath(ep.sourcePath))
+  ) {
+    const epDubs = await db.select().from(schema.replaceDubs)
+      .where(and(eq(schema.replaceDubs.projectId, id), eq(schema.replaceDubs.episodeId, eid)))
+    let cueIntervals: Array<{ start: number; end: number }> = []
+    for (const d of epDubs) {
+      const cList = parseJsonSafe<ReplaceDubCue[]>(d.cuesJson, [])
+      if (cList.length) {
+        cueIntervals = cList.map(q => ({ start: Number(q.startSec || 0), end: Number(q.endSec || 0) }))
+        break
+      }
+    }
+    const verified = await ensureValidSubtitleEraseBox({
+      absVideoPath: toAbsPath(ep.sourcePath),
+      videoW: Number(ep.width || 1080),
+      videoH: Number(ep.height || 1920),
+      durationSec: Number(ep.durationSec || 0),
+      cues: cueIntervals,
+      currentBox: nextBox,
+    }).catch(() => null)
+    if (verified?.corrected) {
+      nextBox = verified.box
+    }
+  }
   const nextOnlyDuringCues = typeof body.only_during_cues === 'boolean'
     ? body.only_during_cues
     : cur.onlyDuringCues
+  const nextAlignNewSubtitle = typeof body.align_new_subtitle === 'boolean'
+    ? body.align_new_subtitle
+    : Boolean(cur.alignNewSubtitle)
+  const nextLastActiveMode: 'smart_stroke' | 'sttn_ai' =
+    nextMode === 'smart_stroke' || nextMode === 'sttn_ai'
+      ? nextMode
+      : (cur.lastActiveMode || 'smart_stroke')
 
   const nextConfig = {
     ...cur,
     detectStatus: 'manual' as const,
     mode: nextMode,
+    lastActiveMode: nextLastActiveMode,
+    alignNewSubtitle: nextAlignNewSubtitle,
     onlyDuringCues: nextOnlyDuringCues,
     box: nextBox,
   }
@@ -2977,6 +3114,117 @@ app.patch('/:id/episodes/:eid/subtitle-erase', async (c) => {
     subtitle_erase: nextConfig,
     recommended_margin_v_pct: computeRecommendedMarginVPct(nextBox),
   })
+})
+
+app.post('/:id/episodes/:eid/preview-erase', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+  if (!ep || ep.projectId !== id) return notFound(c, '剧集不存在')
+  if (!ep.sourcePath || !fs.existsSync(toAbsPath(ep.sourcePath))) {
+    return badRequest(c, '请先上传本集原片视频后再预览擦除效果')
+  }
+
+  const body = await c.req.json().catch(() => ({}))
+  const isPortrait = Number(ep.height || 0) > Number(ep.width || 0)
+  const cur = parseSubtitleEraseConfig(ep.subtitleEraseJson, isPortrait)
+
+  const requestedMode = body.mode !== undefined
+    ? normalizeSubtitleEraseMode(body.mode, cur.mode)
+    : cur.mode
+  const previewMode: Exclude<ReplaceSubtitleEraseMode, 'off'> =
+    requestedMode === 'off' ? 'smart_stroke' : requestedMode
+
+  if (previewMode === 'sttn_ai' && !isSubtitleEraserRouteBInstalled()) {
+    return badRequest(
+      c,
+      '路线 B（PP-OCRv4 + STTN AI 高清去字幕小模型）尚未安装下载，请先在界面点击一键安装或执行 ./pds translate install-eraser --wait',
+    )
+  }
+
+  let box = body.box && typeof body.box === 'object'
+    ? normalizeSubtitleEraseBox({ ...cur.box, ...body.box }, isPortrait)
+    : cur.box
+
+  const absVideo = toAbsPath(ep.sourcePath)
+  if (!(body.box && typeof body.box === 'object') && (previewMode === 'smart_stroke' || previewMode === 'sttn_ai')) {
+    const epDubs = await db.select().from(schema.replaceDubs)
+      .where(and(eq(schema.replaceDubs.projectId, id), eq(schema.replaceDubs.episodeId, eid)))
+    let cueIntervals: Array<{ start: number; end: number }> = []
+    for (const d of epDubs) {
+      const cList = parseJsonSafe<ReplaceDubCue[]>(d.cuesJson, [])
+      if (cList.length) {
+        cueIntervals = cList.map(q => ({ start: Number(q.startSec || 0), end: Number(q.endSec || 0) }))
+        break
+      }
+    }
+    const verified = await ensureValidSubtitleEraseBox({
+      absVideoPath: absVideo,
+      videoW: Number(ep.width || 1080),
+      videoH: Number(ep.height || 1920),
+      durationSec: Number(ep.durationSec || 0),
+      cues: cueIntervals,
+      currentBox: box,
+    }).catch(() => null)
+    if (verified?.corrected) {
+      box = verified.box
+      await db.update(schema.replaceEpisodes)
+        .set({ subtitleEraseJson: JSON.stringify({ ...cur, box }), updatedAt: now() })
+        .where(eq(schema.replaceEpisodes.id, eid))
+    }
+  }
+  const totalDur = Number(ep.durationSec || 10)
+  let focusSec: number | null = null
+  if (body.time_sec !== undefined && Number.isFinite(Number(body.time_sec)) && Number(body.time_sec) > 0.15) {
+    focusSec = Number(body.time_sec)
+  } else if (Array.isArray(cur.sampledAtSecs) && cur.sampledAtSecs.length > 0) {
+    focusSec = cur.sampledAtSecs[0]
+  } else {
+    const epDubs = await db.select().from(schema.replaceDubs)
+      .where(and(eq(schema.replaceDubs.projectId, id), eq(schema.replaceDubs.episodeId, eid)))
+    for (const d of epDubs) {
+      const cues = parseJsonSafe<ReplaceDubCue[]>(d.cuesJson, [])
+      if (cues.length) {
+        focusSec = (Number(cues[0].startSec || 0) + Number(cues[0].endSec || 1)) / 2
+        break
+      }
+    }
+    if (focusSec === null) {
+      const picked = await pickSubtitleSampleTimestamps({
+        absVideoPath: absVideo,
+        durationSec: totalDur,
+        maxSamples: 1,
+      }).catch(() => ({ timestamps: [], vocalBurstCount: 0 }))
+      focusSec = picked.timestamps[0] ?? Math.min(totalDur * 0.35, 2.0)
+    }
+  }
+
+  try {
+    const outDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${eid}`, 'erase_preview')
+    const res = await renderSubtitleErasePreview({
+      absSourceVideo: absVideo,
+      outDir,
+      mode: previewMode,
+      box,
+      focusSec,
+      clipDurationSec: body.duration_sec !== undefined ? Number(body.duration_sec) : 3.2,
+    })
+    return success(c, {
+      mode: res.mode,
+      box,
+      focus_sec: res.focusSec,
+      start_sec: res.startSec,
+      end_sec: res.endSec,
+      duration_sec: res.durationSec,
+      elapsed_ms: res.elapsedMs,
+      before_video_path: toRelPath(res.beforeVideoAbs),
+      after_video_path: toRelPath(res.afterVideoAbs),
+      before_frame_path: toRelPath(res.beforeFrameAbs),
+      after_frame_path: toRelPath(res.afterFrameAbs),
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '生成硬字幕擦除预览失败')
+  }
 })
 
 export default app

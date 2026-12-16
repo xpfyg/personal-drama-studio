@@ -2236,7 +2236,7 @@ export async function rewriteVideoPromptFromStoryboard(
     const idx = imageEntries.length + 1
     await tryLoadImage(
       ctx.storyboard.blockingImage,
-      `图${idx}: 《场景与走位设计》站位骨架图（@站位骨架）`,
+      `图${idx}: 站位参考图（@站位骨架 / @白模站位图，仅锁定人物空间站位与朝向）`,
       896,
     )
   }

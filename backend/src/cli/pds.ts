@@ -894,6 +894,16 @@ async function handleShotsGenerate(
         pushRef(sb.composed_image, '故事板')
         if (refIndexByName['故事板']) refIndexByName['Storyboard'] = refIndexByName['故事板']
       }
+      if (sb.blocking_image) {
+        pushRef(sb.blocking_image, '站位骨架')
+        const bIdx = refIndexByName['站位骨架']
+        if (bIdx) {
+          refIndexByName['白模站位图'] = bIdx
+          refIndexByName['白模站位'] = bIdx
+          refIndexByName['Blocking'] = bIdx
+          refIndexByName['ClayBlocking'] = bIdx
+        }
+      }
       const boundScene = (drama.scenes || []).find((s: any) => Number(s.id) === Number(sb.scene_id))
       if (boundScene?.image_url) pushRef(boundScene.image_url, boundScene.location)
       for (const ch of sb.characters || []) {
@@ -1596,6 +1606,9 @@ async function handleTranslateCommand(
     if (flags['only-during-cues'] !== undefined) {
       body.only_during_cues = flagBool(flags, 'only-during-cues')
     }
+    if (flags['align-subtitle'] !== undefined) {
+      body.align_new_subtitle = flagBool(flags, 'align-subtitle')
+    }
     const box: Record<string, number> = {}
     const xPct = flagNum(flags, 'x')
     const yPct = flagNum(flags, 'y')
@@ -1611,6 +1624,50 @@ async function handleTranslateCommand(
       project_id: projectId,
       episode_id: epId,
       ...res,
+    }
+  }
+
+  if (sub === 'preview-erase') {
+    const projectId = flagNum(flags, 'project') || Number(arg3)
+    if (!Number.isInteger(projectId) || projectId <= 0) {
+      throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
+    }
+    const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
+    const body: Record<string, any> = {}
+    const modeRaw = flagStr(flags, 'mode')?.trim().toLowerCase()
+    if (modeRaw) {
+      body.mode = modeRaw === 'route_a' ? 'smart_stroke' : (modeRaw === 'route_b' ? 'sttn_ai' : modeRaw)
+    }
+    const timeSec = flagNum(flags, 'time')
+    if (timeSec !== undefined) body.time_sec = timeSec
+    const durationSec = flagNum(flags, 'duration')
+    if (durationSec !== undefined) body.duration_sec = durationSec
+    const box: Record<string, number> = {}
+    const xPct = flagNum(flags, 'x')
+    const yPct = flagNum(flags, 'y')
+    const wPct = flagNum(flags, 'w')
+    const hPct = flagNum(flags, 'h')
+    if (xPct !== undefined) box.xPct = xPct
+    if (yPct !== undefined) box.yPct = yPct
+    if (wPct !== undefined) box.wPct = wPct
+    if (hPct !== undefined) box.hPct = hPct
+    if (Object.keys(box).length) body.box = box
+
+    const res = await client.request<any>('POST', `/replace/${projectId}/episodes/${epId}/preview-erase`, body, 300_000)
+    const outPath = flagStr(flags, 'out')
+    let copiedAfterMp4: string | null = null
+    if (outPath && res?.after_video_path) {
+      copiedAfterMp4 = await copyOrDownloadStorageFile(client, res.after_video_path, outPath)
+    }
+    return {
+      project_id: projectId,
+      episode_id: epId,
+      ...res,
+      before_video_abs_path: resolveLocalDataAbsPath(res?.before_video_path),
+      after_video_abs_path: resolveLocalDataAbsPath(res?.after_video_path),
+      before_frame_abs_path: resolveLocalDataAbsPath(res?.before_frame_path),
+      after_frame_abs_path: resolveLocalDataAbsPath(res?.after_frame_path),
+      copied_after_mp4_path: copiedAfterMp4,
     }
   }
 
@@ -1759,7 +1816,7 @@ async function handleTranslateCommand(
     const audioConfigId = await resolveTranslateAudioConfigId(client, flags)
     const glossaries = parseTranslateGlossary(flags)
     const enhancement = flagStr(flags, 'enhancement') || 'medium'
-    const erasePolicyRaw = (flagStr(flags, 'erase') || 'auto').trim().toLowerCase()
+    const erasePolicyRaw = (flagStr(flags, 'erase') || 'off').trim().toLowerCase()
     const erasePolicy = erasePolicyRaw === 'route_a'
       ? 'smart_stroke'
       : (erasePolicyRaw === 'route_b' ? 'sttn_ai' : erasePolicyRaw)
@@ -1920,7 +1977,7 @@ async function handleTranslateCommand(
   }
 
   throw new Error(
-    `未知 translate 子命令: ${sub}（支持 models | eraser-status | install-eraser | list | create | get | delete | add-episode | upload | detect-subtitles | set-erase | dub | set-subtitles | export | run）`,
+    `未知 translate 子命令: ${sub}（支持 models | eraser-status | install-eraser | list | create | get | delete | add-episode | upload | detect-subtitles | set-erase | preview-erase | dub | set-subtitles | export | run）`,
   )
 }
 
@@ -1955,6 +2012,8 @@ function printHelp() {
                                                外部 Agent 原声先行：调用 SeedAudio 1.5 先生成母带 WAV + 字幕时间戳，再驱动本地 Blender 白模
   storyboards upload-clay [<storyboardId>] --file <mp4Path> [--episode <epId> --shot <shotNum>] [--blend <blendPath>] [--sheet <pngPath>] [--legend '<json>'] [--summary "..."] [--sync-prompt] [--keep-duration]
                                                上传本地外部制作好的 3D 白模预演（MP4 + 可选 .blend 工程）并绑定到指定分镜
+  storyboards upload-blocking [<storyboardId>] --file <pngPath> [--episode <epId> --shot <shotNum>]
+                                               上传本地单帧「白模站位图」（PNG/JPG）并绑定到分镜 blocking_image（供 @白模站位图 引用）
   shots generate-storyboards --episode <id> [--shots 1,3] [--no-prev-tail] [--with-blocking] [--rewrite-prompt] [--force] [--wait]
                                                按需生成图1 电影多格叙事故事板（默认自动参考上一镜尾帧+全量绑定多参，不自动覆写视频词）
   shots generate-blocking --episode <id> [--shots 2,5] [--no-prev-tail] [--auto-storyboard] [--wait]
@@ -2008,12 +2067,14 @@ function printHelp() {
   translate upload --project <id> [--episode <eid>] --file <mp4Path>
   translate detect-subtitles --project <id> [--episode <eid>]
                                                按 260-3400Hz 人声波段抽说话帧 + 视觉模型检测原片是否有硬字幕（有则默认开路线 A）
-  translate set-erase --project <id> [--episode <eid>] --mode off|smart_stroke|sttn_ai|delogo|frosted_bar [--only-during-cues true|false] [--x --y --w --h]
+  translate set-erase --project <id> [--episode <eid>] --mode off|smart_stroke|sttn_ai [--only-during-cues true|false] [--x --y --w --h]
+  translate preview-erase --project <id> [--episode <eid>] [--mode smart_stroke|sttn_ai] [--time <sec>] [--duration 3.2] [--out <mp4>]
+                                               一键生成 3 秒硬字幕擦除前后对比片段 MP4 与高清关键帧静图（对比路线 A / 路线 B 效果）
   translate dub --project <id> [--episode <eid>] --lang en[,es,ja] [--channel direct|relay | --audio-config <id>] [--enhancement medium] [--glossary '<json>'] [--wait]
-  translate set-subtitles --project <id> --dub <dubId> [--mode target_only|bilingual|off] [--preset comic_cinema|drama_karaoke|clean_minimal] [--scale 1.0] [--margin-v 10]
+  translate set-subtitles --project <id> --dub <dubId> [--mode target_only|bilingual|off] [--preset comic_cinema|drama_karaoke|clean_minimal] [--scale 0.85] [--margin-v 15.5]
   translate export --project <id> --dub <dubId> [--out <mp4>] [--srt-out <srt>] [--source-srt-out <srt>] [--ass-out <ass>] [--track target|source|bilingual] [--wait]
-  translate run --file <mp4Path> --lang en[,es,ja] [--channel direct|relay] [--erase auto|off|smart_stroke|sttn_ai|delogo|frosted_bar] [--subtitle-mode target_only|bilingual|off] [--preset comic_cinema] [--out-dir <dir>]
-                                               一步全自动视频翻译配音 + 智能原片硬字幕擦除（默认路线 A） + 烧录成片 MP4 & SRT/ASS 字幕导出
+  translate run --file <mp4Path> --lang en[,es,ja] [--channel direct|relay] [--erase off|smart_stroke|sttn_ai|auto] [--subtitle-mode target_only|bilingual|off] [--preset comic_cinema] [--scale 0.85] [--margin-v 15.5] [--out-dir <dir>]
+                                               一步视频翻译配音 + 可选硬字幕擦除（默认 off，可选路线 A/B） + 烧录成片 MP4 & SRT/ASS 字幕导出
   pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]
 `)
 }
@@ -2379,6 +2440,35 @@ async function main() {
         auto_sync_prompt: flagBool(flags, 'sync-prompt'),
         update_duration: !flagBool(flags, 'keep-duration'),
       }, 120_000)
+    } else if (sub === 'upload-blocking' || sub === 'import-blocking') {
+      let sbId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'storyboard'))
+      if (!Number.isSafeInteger(sbId) || sbId <= 0) {
+        const epId = flagNum(flags, 'episode')
+        const shotNum = flagNum(flags, 'shot')
+        if (epId && shotNum) {
+          const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+          const matched = (sbs || []).find((s: any) => Number(s.storyboard_number) === shotNum)
+          if (!matched) throw new Error(`第 ${epId} 集未找到镜号 #${shotNum}`)
+          sbId = Number(matched.id)
+        }
+      }
+      if (!Number.isSafeInteger(sbId) || sbId <= 0) {
+        throw new Error('请指定分镜 ID 或 --episode <epId> --shot <shotNum>')
+      }
+      const filePath = flagStr(flags, 'file')
+      if (!filePath) throw new Error('请通过 --file <pngPath> 指定要上传的白模站位图文件')
+      const absImg = path.resolve(filePath)
+      if (!fs.existsSync(absImg)) throw new Error(`白模站位图文件不存在: ${absImg}`)
+      const uploaded = await client.uploadMultipartFile<{ url: string; path: string }>('/upload/image', absImg, 'file', 60_000)
+      if (!uploaded?.url) throw new Error('上传白模站位图失败：未返回图片 URL')
+      const updated = await client.request<any>('PUT', `/storyboards/${sbId}`, {
+        blocking_image: uploaded.url,
+      })
+      output = {
+        storyboard_id: sbId,
+        blocking_image: uploaded.url,
+        storyboard: updated,
+      }
     } else if (sub === 'dub-clay') {
       const mode = flagStr(flags, 'mode') || 'auto'
       const refVideo = flagBool(flags, 'with-video')
@@ -2736,6 +2826,35 @@ async function main() {
         auto_sync_prompt: flagBool(flags, 'sync-prompt'),
         update_duration: !flagBool(flags, 'keep-duration'),
       }, 120_000)
+    } else if (sub === 'upload-blocking' || sub === 'import-blocking') {
+      let sbId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'storyboard'))
+      if (!Number.isSafeInteger(sbId) || sbId <= 0) {
+        const epId = flagNum(flags, 'episode')
+        const shotNum = flagNum(flags, 'shot')
+        if (epId && shotNum) {
+          const sbs = await client.request<any[]>('GET', `/episodes/${epId}/storyboards`)
+          const matched = (sbs || []).find((s: any) => Number(s.storyboard_number) === shotNum)
+          if (!matched) throw new Error(`第 ${epId} 集未找到镜号 #${shotNum}`)
+          sbId = Number(matched.id)
+        }
+      }
+      if (!Number.isSafeInteger(sbId) || sbId <= 0) {
+        throw new Error('请指定分镜 ID 或 --episode <epId> --shot <shotNum>')
+      }
+      const filePath = flagStr(flags, 'file')
+      if (!filePath) throw new Error('请通过 --file <pngPath> 指定要上传的白模站位图文件')
+      const absImg = path.resolve(filePath)
+      if (!fs.existsSync(absImg)) throw new Error(`白模站位图文件不存在: ${absImg}`)
+      const uploaded = await client.uploadMultipartFile<{ url: string; path: string }>('/upload/image', absImg, 'file', 60_000)
+      if (!uploaded?.url) throw new Error('上传白模站位图失败：未返回图片 URL')
+      const updated = await client.request<any>('PUT', `/storyboards/${sbId}`, {
+        blocking_image: uploaded.url,
+      })
+      output = {
+        storyboard_id: sbId,
+        blocking_image: uploaded.url,
+        storyboard: updated,
+      }
     } else if (sub === 'dub-clay') {
       const mode = flagStr(flags, 'mode') || 'auto'
       const refVideo = flagBool(flags, 'with-video')

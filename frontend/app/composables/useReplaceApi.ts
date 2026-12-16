@@ -271,8 +271,21 @@ export const replaceAPI = {
     },
   ) => api.patch<any>(`/replace/${id}/dubs/${dubId}`, payload),
 
-  exportDub: (id: number, dubId: number, sync = false) =>
-    api.post<{ started?: boolean; dubbed_video_path?: string; dub?: any }>(`/replace/${id}/dubs/${dubId}/export`, { sync }),
+  exportDub: (
+    id: number,
+    dubId: number,
+    sync = false,
+    options?: {
+      subtitle_mode?: 'target_only' | 'bilingual' | 'off'
+      erase_mode?: 'off' | 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar'
+      align_new_subtitle?: boolean
+      margin_v_pct?: number
+    },
+  ) =>
+    api.post<{ started?: boolean; dubbed_video_path?: string; dub?: any }>(
+      `/replace/${id}/dubs/${dubId}/export`,
+      { sync, ...(options || {}) },
+    ),
 
   deleteDub: (id: number, dubId: number) => api.del(`/replace/${id}/dubs/${dubId}`),
 
@@ -298,7 +311,31 @@ export const replaceAPI = {
     payload: {
       mode?: 'off' | 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar'
       only_during_cues?: boolean
+      align_new_subtitle?: boolean
       box?: { xPct: number; yPct: number; wPct: number; hPct: number }
     },
   ) => api.patch<{ subtitle_erase: any; recommended_margin_v_pct: number }>(`/replace/${id}/episodes/${eid}/subtitle-erase`, payload),
+
+  previewEpisodeSubtitleErase: (
+    id: number,
+    eid: number,
+    payload: {
+      mode?: 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar'
+      box?: { xPct: number; yPct: number; wPct: number; hPct: number }
+      time_sec?: number
+      duration_sec?: number
+    } = {},
+  ) => api.post<{
+    mode: 'smart_stroke' | 'sttn_ai' | 'delogo' | 'frosted_bar'
+    box: { xPct: number; yPct: number; wPct: number; hPct: number }
+    focus_sec: number
+    start_sec: number
+    end_sec: number
+    duration_sec: number
+    elapsed_ms: number
+    before_video_path: string
+    after_video_path: string
+    before_frame_path: string
+    after_frame_path: string
+  }>(`/replace/${id}/episodes/${eid}/preview-erase`, payload),
 }

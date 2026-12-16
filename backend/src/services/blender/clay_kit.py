@@ -91,6 +91,7 @@ def init_clay_scene(
     key_energy: float = 3.2,
     fill_energy: float = 1.15,
     eevee_samples: int = 16,
+    still: bool = False,
 ) -> bpy.types.Scene:
     """Reset the Blender scene and configure studio clay lighting, color management, and collections."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -105,7 +106,10 @@ def init_clay_scene(
     scene.render.resolution_percentage = 100
     scene.render.fps = int(fps)
     scene.frame_start = 1
-    scene.frame_end = max(2, int(round(float(duration_sec) * int(fps))))
+    if still or float(duration_sec) <= 0.0:
+        scene.frame_end = 1
+    else:
+        scene.frame_end = max(2, int(round(float(duration_sec) * int(fps))))
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGB"
 
@@ -1349,6 +1353,72 @@ def check_vertical_framing(
     sc.frame_set(1)
     bpy.context.view_layer.update()
     return issues
+
+
+def check_clay_budget(
+    scene: Optional[bpy.types.Scene] = None,
+    max_meshes: int = 25,
+    max_verts: int = 15000,
+) -> Dict[str, object]:
+    """
+    Validate low-poly whitebox modeling budget so agents do not over-model details
+    that waste tokens or confuse HappyWan video/blocking reference generation.
+    """
+    sc = scene or bpy.context.scene
+    mesh_objs = [o for o in sc.objects if o.type == "MESH" and not o.hide_render]
+    mesh_count = len(mesh_objs)
+    vertex_count = sum(len(o.data.vertices) for o in mesh_objs if getattr(o, "data", None))
+
+    warnings: List[Dict[str, object]] = []
+    if mesh_count > max_meshes:
+        warnings.append({
+            "code": "mesh_count_exceeded",
+            "message": f"场景网格物体数 {mesh_count} 超出白模预算上限 {max_meshes}，请删减非交互背景细碎体块（细节交给 @场景 参考图）。",
+            "actual": mesh_count,
+            "limit": max_meshes,
+        })
+    if vertex_count > max_verts:
+        warnings.append({
+            "code": "vertex_count_exceeded",
+            "message": f"场景总顶点数 {vertex_count} 超出低模预算上限 {max_verts}，请降低分段数或移除高模网格。",
+            "actual": vertex_count,
+            "limit": max_verts,
+        })
+
+    forbidden_mods = []
+    for o in mesh_objs:
+        for mod in getattr(o, "modifiers", []):
+            if mod.type in ("SUBSURF", "MULTIRES", "BOOLEAN"):
+                forbidden_mods.append(f"{o.name}:{mod.type}")
+    if forbidden_mods:
+        warnings.append({
+            "code": "forbidden_highpoly_modifier",
+            "message": f"检测到禁止的高模/布尔修改器: {', '.join(forbidden_mods[:6])}",
+            "items": forbidden_mods,
+        })
+
+    tex_mats = []
+    for mat in bpy.data.materials:
+        if getattr(mat, "use_nodes", False) and getattr(mat, "node_tree", None):
+            for node in mat.node_tree.nodes:
+                if node.type == "TEX_IMAGE":
+                    tex_mats.append(mat.name)
+                    break
+    if tex_mats:
+        warnings.append({
+            "code": "forbidden_image_texture",
+            "message": f"白模禁止使用图片纹理贴图（仅允许纯色材质）: {', '.join(tex_mats[:6])}",
+            "items": tex_mats,
+        })
+
+    return {
+        "ok": len(warnings) == 0,
+        "mesh_count": mesh_count,
+        "vertex_count": vertex_count,
+        "max_meshes": max_meshes,
+        "max_verts": max_verts,
+        "warnings": warnings,
+    }
 
 
 def finalize_and_save(blend_path: str) -> None:

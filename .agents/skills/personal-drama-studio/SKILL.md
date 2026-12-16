@@ -8,7 +8,7 @@ description: >-
   若检测到火山 SeedAudio 1.5 可用则首推 Pre-lay 原声先行模式，并提前确认语速倍率与是否需要原生 BGM）。
   必须优先使用本地 `./pds ... --json` CLI，绝不使用浏览器点击替代后台流水线操作。
 metadata:
-  skill_version: "1.5.0"
+  skill_version: "1.6.0"
 ---
 
 # 拓途短剧工作台 Agent 接管手册（`./pds` CLI）
@@ -345,10 +345,13 @@ metadata:
 # 2. 一键推进到资产定妆卡点（默认安全模式）
 ./pds pipeline run --episode <id> --until assets --json
 
-# 2b. 首推 Pre-lay 白模预演流（需先交互确认语速与是否含 BGM，并通过 Blender --check）
+# 2b. 首推 Pre-lay 白模预演流（需先交互确认语速与是否含 BGM，并通过 Blender --check；严格遵守 blender-clay-render 低模精度预算 ≤25 Mesh）
 ./pds storyboards prelay-audio --episode <id> --speech-rate 1.3 --no-bgm --out-dir clay-previs/ep-<id> --json
 ./pds storyboards upload-clay --episode <id> --shot 1 --file clay-previs/ep-<id>/shot_01.mp4 --blend clay-previs/ep-<id>/shot_01.blend --sheet clay-previs/ep-<id>/shot_01_contact_sheet.png --json
 ./pds episode merge-clay --episode <id> --json
+
+# 2c. 不使用白模视频时：用单帧「白模站位图」（render_blend_previs.py --still）锁定人物站位与空间关系并绑定分镜（供 @白模站位图 引用）
+./pds storyboards upload-blocking --episode <id> --shot 1 --file clay-previs/ep-<id>/shot_01_blocking.png --json
 
 # 3. 资产/白模确认后，推进完分镜、顺序链式视频、质检、剪辑抢救与成片渲染（默认不批量生故事板；需要时加 --with-storyboards）
 ./pds pipeline run --episode <id> --until final --json

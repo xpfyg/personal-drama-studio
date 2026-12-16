@@ -9,7 +9,7 @@ description: >-
   short-drama blocking (accent snap-push + hold, axial punch-in cuts) and uploading/merging
   clay previs into Tuotu Drama Studio via `./pds storyboards upload-clay`.
 metadata:
-  skill_version: "1.3.0"
+  skill_version: "1.4.0"
 ---
 
 # Blender Clay Render · 本地零插件白模预演与 HappyWan 成片工作流（macOS / Windows 跨平台）
@@ -17,6 +17,38 @@ metadata:
 本 Skill 通过命令行无头直连本机 **Blender 5.x**（自动探测 macOS `/Applications/Blender.app`、Windows `C:\Program Files\Blender Foundation\Blender 5.x\blender.exe` 及系统 `PATH`），零插件产出 **真正可双击编辑的 `.blend` 三维工程**、**GPU 渲染有声白模 `.mp4` 视频**与**复查接触表**，并可直接对接本地 **HappyWan（`happywan-prime`）** 或上传绑定「拓途短剧工作台」。
 
 完整 API 参数、Z 轴向上视锥计算与 HappyWan 映射模板见 [blender5-happywan-reference.md](./references/blender5-happywan-reference.md)。
+
+---
+
+## 核心定位：服务 HappyWan 的双参考模式（严禁偏离职责）
+
+白模**绝不是最终美术资产**——真实的人物五官、发丝服装、建筑装修、材质纹理与电影光影全部由 HappyWan 的 **角色图（`@角色名`）+ 场景空镜图（`@场景名`）+ 道具图（`@道具名`）** 提供。白模仅承担以下两种控制职责：
+
+| 交付形态 | 触发方式 | 唯一职责 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **动态「白模视频」（MP4）** | 默认模式 → `@白模预演` / `@视频1` | 提供 **动作、运动轨迹、运镜、切镜、空间关系、声音（Pre-lay 对白+物理拟音）** 等完整时序信息 | 含人物走位/交互、空间运镜、一镜多切、或需咬合 Pre-lay 原声时序的镜头 |
+| **静态「白模站位图」（单帧 PNG）** | `--still` 单帧模式 → `@白模站位图` / `@站位骨架` | **不使用白模视频时**，仅用 1 张白模静帧精准控制画面中的 **人物左右/纵深站位、朝向、坐站高低差与空间遮挡关系** | 定机位对白、静态构图对峙、或只需锁定开场站位而将微表情与自然表演交给 HappyWan 自由生成的镜头 |
+
+---
+
+## 建模精度与 Token 预算铁律（严禁高模自由发挥）
+
+> **核心警告**：过度精细的白模不仅**浪费数千 Token 与大量渲染时间**，多余的几何棱线与装饰体块还会**误导 HappyWan 将粗糙白模结构照搬进实拍画面**。所有 `build_scene.py` 必须严格遵守以下硬上限（`render_blend_previs.py` 会在渲染时自动运行 `ck.check_clay_budget(scene)` 核查）：
+
+1. **代码行数与网格物体数硬上限（Token & Complexity Budget）**：
+   - **静态「白模站位图」脚本**：严格 **`≤ 60 行`** Python 代码（`ck.init_clay_scene(..., still=True)` + 地面 + 1~3 个交互体块 + 角色棋子 + 1 台静机相机，单帧渲染 `< 1 秒`）。
+   - **动态「白模视频」脚本**：常规文戏/对手戏 **`≤ 120 行`**，复杂多切动作戏 **`≤ 180 行`**；严禁编写数百行程序化精细建模代码。
+   - **全场景 Mesh 网格总数上限**：**`≤ 25 个`**（常规镜头 **`8 ~ 15 个`** 足够），全场景总顶点数 **`≤ 15,000`**。
+2. **主体两级精度（强制复用 `clay_kit.py`，严禁手搓人体/五官/服饰）**：
+   - **L1 极简棋子档（默认，覆盖 90% 白模站位图与文戏/走位视频）**：强制调用 `ck.create_drama_blocking_pawn`（或 `ck.create_human_pawn`）——纯色球头 + 宽肩椭柱躯干 + 同色朝向棱，**零四肢、零手指、零五官、零头发服装**（坐姿仅需设置 `pawn["upper"].location.z = -0.34`）。
+   - **L2 关节体块档（仅限核心叙事依赖大幅度肢体交互的动态视频，如挥剑、掌掴、搏斗、机甲/巨兽交锋）**：直接调用 `ck.create_wuxia_fighter_rig`、`ck.create_biped_mech_rig`、`ck.create_quadruped_beast_rig`、`ck.create_vehicle_prop`，**严禁手搓手指指节、五官肌肉或衣褶**。
+3. **场景与道具“仅建交互大体块”铁律（1~3 原语/件）**：
+   - **必建项**：`Z = 0` 地面 + **与人物发生物理遮挡、坐靠、通行、碰撞**的核心体块（桌子 = **1~2 个 Box**；椅子/沙发 = **座垫 + 靠背共 2 个 Box**；门 = **门框 + 门板**；墙/立柱 = **单块 Box / Cylinder**）。
+   - **关键叙事道具**：仅建**被手持、递交、投掷或特写锁定运动轨迹**的道具，每件最多 **`1 ~ 2` 个原语**（合同/黑卡/手机 = **1 个纯色薄 Box**；酒杯/瓶 = **1 个小 Cylinder**），绝不刻画文字或表面纹理。
+   - **严禁建模清单（全部交给 `@场景` 空镜参考图）**：**禁止**用 `for` 循环堆砌栏杆、台阶、砖瓦、百叶窗叶片、书架书本、树叶或人群阵列（楼梯统一用 **1 个斜坡 Box**，围栏用 **1 个半高薄 Box**，远景建筑每栋 **1 个 Box**）；**禁止**建挂画、吊灯造型、花瓶花瓣、窗格雕花与桌面杂物。
+4. **细分与材质红线**：
+   - **严禁**添加 `SUBSURF`（细分曲面）、`MULTIRES`、`BOOLEAN`（布尔挖洞）、雕刻或任何图片/噪波纹理贴图；
+   - 统一使用 `ck.make_clay_material` 纯色材质并沿用 `clay_kit.py` 默认低分段（圆柱 `12~24` 边、球体 `24×16`、倒角 `segments=2`）。
 
 ---
 
@@ -103,6 +135,19 @@ python3 \
 - 追求极速草稿预览可传 `--engine BLENDER_WORKBENCH`；
 - 产出文件：`<name>.blend`（可直接在 Blender 5.3 打开编辑）、`<name>.mp4`（H.264 `yuv420p`）、`<name>_contact_sheet.png`（时间戳复查网格）。
 
+> **模式 B（不使用白模视频，仅出单帧「白模站位图」控制人物站位与空间关系）：**
+> 编写 `≤ 60 行` 极简脚本（`ck.init_clay_scene(..., still=True)`），加 `--still` 一秒直出单帧 PNG + `.blend`（无需 FFmpeg 编码与 Contact Sheet）：
+> ```bash
+> python3 \
+>   ~/.agents/skills/blender-clay-render/scripts/render_blend_previs.py \
+>   --script clay-previs/<project>-v1/build_blocking.py \
+>   --still \
+>   --out-dir clay-previs/<project>-v1 \
+>   --name shot_01 \
+>   --engine BLENDER_EEVEE
+> ```
+> 产出 `shot_01_blocking.png` 与 `shot_01.blend`，立即 `read_file` 复查站位、朝向与 9:16 防裁切后即可绑定工作台或提交 HappyWan。
+
 ### 第三步：多模态视觉复查（必做）
 1. 立即用 `read_file` 查看 `<name>_contact_sheet.png` 与 `<name>.mp4`。
 2. 逐项核查：主体是否出画裁切、落地是否贴合 `Z=0`、有无穿模重叠、动作因果与切镜轴线是否连贯、纯色身份是否一眼可辨。
@@ -116,8 +161,8 @@ python3 \
 >   --out-mp4 clay-previs/<project>-v1/<project>_v1_edited.mp4
 > ```
 
-### 第四步：用白模视频驱动 HappyWan（`happywan-prime`）生成成片
-当用户要求“参考这个白模生成视频”时，采用极简颜色形态映射提示词（`@视频1` 对应白模视频，`@图片1/@图片2/...` 对应资产参考图），调用：
+### 第四步：用白模视频或白模站位图驱动 HappyWan（`happywan-prime`）生成成片
+- **方式 4A（使用动态白模视频）**：采用极简颜色形态映射提示词（`@视频1` 对应白模视频，`@图片1/@图片2/...` 对应资产参考图），调用：
 
 ```bash
 python3 \
@@ -137,6 +182,23 @@ python3 \
   --out clay-previs/<project>-v1/happywan_<project>_v1.mp4
 ```
 
+- **方式 4B（不使用白模视频，使用单帧「白模站位图」控制站位与空间关系）**：用 `--clay-blocking` 将白模站位图作为 `@图片1` 传入，并在提示词中明确只沿用站位与空间关系、排除白模几何色块外观：
+
+```bash
+python3 \
+  ~/.agents/skills/blender-clay-render/scripts/submit_happywan.py \
+  --clay-blocking clay-previs/<project>-v1/shot_01_blocking.png \
+  --ref-image /abs/path/to/char_a.jpeg \
+  --ref-image /abs/path/to/char_b.jpeg \
+  --ref-image /abs/path/to/scene.jpeg \
+  --duration 10 \
+  --aspect-ratio 9:16 \
+  --resolution 720P \
+  --model happywan-prime \
+  --prompt "9:16 竖屏电影写实短剧。站位参考 @图片1 白模站位图，仅沿用画面中人物的左右/纵深站位、朝向与空间遮挡关系（图中红色人体对应 @图片2，蓝色人体对应 @图片3），排除白模的纯色几何外观与材质；场景参考 @图片4 沿用环境与光影。随后按正常分镜节奏展开角色自然表演、运镜与对白。" \
+  --out clay-previs/<project>-v1/happywan_shot_01.mp4
+```
+
 - `submit_happywan.py` 会自动把本地白模 MP4 暂存至 `data/static/videos/`（触发本地后端阿里云 OSS 中转），仅提交一次任务并轮询至成片下载落盘；
 - 生成完成后务必用 `read_file` 终审成片 MP4，再向用户交付成片与 `.blend` 工程链接。
 
@@ -151,6 +213,10 @@ python3 \
   --sheet clay-previs/<project>-v1/<shot>_contact_sheet.png --json
 
 ~/.tuotu-drama/bin/pds episode merge-clay --episode <epId> --json
+
+# 若不使用白模视频，仅上传单帧「白模站位图」绑定到分镜（供 @白模站位图 引用）：
+~/.tuotu-drama/bin/pds storyboards upload-blocking --episode <epId> --shot <shotNum> \
+  --file clay-previs/<project>-v1/<shot>_blocking.png --json
 ```
 ```powershell
 # Windows PowerShell（源码目录可用 .\pds.cmd；桌面版全局用 pds.ps1 或 pds.cmd）
@@ -160,4 +226,8 @@ python3 \
   --sheet clay-previs/<project>-v1/<shot>_contact_sheet.png --json
 
 & "$env:USERPROFILE\.tuotu-drama\bin\pds.ps1" episode merge-clay --episode <epId> --json
+
+# 单帧「白模站位图」上传绑定：
+& "$env:USERPROFILE\.tuotu-drama\bin\pds.ps1" storyboards upload-blocking --episode <epId> --shot <shotNum> `
+  --file clay-previs/<project>-v1/<shot>_blocking.png --json
 ```

@@ -37,11 +37,53 @@ function getRawFs(): typeof fs {
 const RELEASE_REPO = process.env.TUOTU_RELEASE_REPO || 'xpfyg/tuotu-drama-releases'
 const RELEASE_LATEST_PAGE = `https://github.com/${RELEASE_REPO}/releases/latest`
 const CUSTOM_FEED = process.env.TUOTU_UPDATE_FEED || process.env.HUOBAO_UPDATE_FEED
+const CUSTOM_UPDATE_MIRROR = (process.env.TUOTU_UPDATE_MIRROR || process.env.TUOTU_MIRROR_BASE || '').trim()
+const DOMESTIC_GH_PROXIES = [
+  'https://gh-proxy.com/',
+  'https://hk.gh-proxy.com/',
+  'https://ghfast.top/',
+  'https://ghproxy.net/',
+]
+
+function expandDomesticGitHubUrls(rawUrl: string): string[] {
+  const urls: string[] = []
+  const pushUnique = (u: string) => {
+    const clean = u.trim()
+    if (clean && !urls.includes(clean)) urls.push(clean)
+  }
+
+  let parsed: URL | null = null
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    pushUnique(rawUrl)
+    return urls
+  }
+
+  if (CUSTOM_UPDATE_MIRROR) {
+    const fileName = parsed.pathname.split('/').pop()
+    if (fileName) {
+      pushUnique(`${CUSTOM_UPDATE_MIRROR.replace(/\/+$/, '')}/${fileName}`)
+    }
+  }
+
+  const host = parsed.hostname.toLowerCase()
+  if (
+    process.env.TUOTU_DISABLE_GH_PROXY !== '1'
+    && (host === 'github.com' || host === 'objects.githubusercontent.com' || host === 'raw.githubusercontent.com')
+  ) {
+    for (const prefix of DOMESTIC_GH_PROXIES) {
+      pushUnique(`${prefix}${rawUrl}`)
+    }
+  }
+
+  pushUnique(rawUrl)
+  return urls
+}
+
 const FEED_URLS = CUSTOM_FEED
   ? [CUSTOM_FEED]
-  : [
-      `https://github.com/${RELEASE_REPO}/releases/latest/download/latest.json`,
-    ]
+  : expandDomesticGitHubUrls(`https://github.com/${RELEASE_REPO}/releases/latest/download/latest.json`)
 
 export interface UpdateState {
   status: 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'downloaded' | 'error'
@@ -149,9 +191,30 @@ async function doDownload(): Promise<UpdateState> {
   if (!asset) throw new Error(`暂未提供 ${platformKey()} 平台的更新包`)
 
   setState({ status: 'downloading', downloadProgress: 0 })
-  // 大文件下载不设整体超时（progress 由流驱动）；网络中断会触发 fetch 异常走 error
-  const res = await fetch(asset.url)
-  if (!res.ok || !res.body) throw new Error(`更新包下载失败（HTTP ${res.status}）`)
+  // 国内加速节点优先，仅限制建立连接超时（15s），连接成功后流式下载不设总超时，并严格校验 sha256
+  const downloadCandidates = expandDomesticGitHubUrls(asset.url)
+  let res: Response | null = null
+  let lastDownloadErr: unknown
+  for (const candidateUrl of downloadCandidates) {
+    const ac = new AbortController()
+    const connectTimer = setTimeout(() => ac.abort(new Error('连接超时')), 15_000)
+    try {
+      const attempt = await fetch(candidateUrl, { redirect: 'follow', signal: ac.signal })
+      clearTimeout(connectTimer)
+      if (attempt.ok && attempt.body) {
+        res = attempt
+        break
+      }
+      lastDownloadErr = new Error(`HTTP ${attempt.status}`)
+      try { await attempt.body?.cancel() } catch { /* ignore */ }
+    } catch (err) {
+      clearTimeout(connectTimer)
+      lastDownloadErr = err
+    }
+  }
+  if (!res || !res.body) {
+    throw new Error(`更新包下载失败（已尝试 ${downloadCandidates.length} 个国内加速与官方源）：${(lastDownloadErr as Error)?.message ?? ''}`)
+  }
 
   const total = asset.size || Number(res.headers.get('content-length')) || 0
   const dir = path.join(app.getPath('temp'), 'huobao-update')

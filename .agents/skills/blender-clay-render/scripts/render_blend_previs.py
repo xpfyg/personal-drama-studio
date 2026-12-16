@@ -248,19 +248,27 @@ def run_blender_build_and_render(
     blend_path: Path,
     frames_dir: Path,
     engine_override: str | None,
+    still_mode: bool = False,
+    still_frame: int = 1,
+    still_out_png: Path | None = None,
 ) -> dict:
     frames_dir.mkdir(parents=True, exist_ok=True)
     meta_json = frames_dir / "_render_meta.json"
+    still_out_str = str(still_out_png) if still_out_png else None
 
     driver_code = f"""
 import json, os, sys, bpy
 sys.path.insert(0, {str(SKILL_SCRIPTS_DIR)!r})
+import clay_kit as ck
 
 script_path = {str(script_path) if script_path else None!r}
 blend_path = {str(blend_path)!r}
 frames_dir = {str(frames_dir)!r}
 engine_override = {engine_override!r}
 meta_json = {str(meta_json)!r}
+still_mode = {bool(still_mode)!r}
+still_frame = {int(still_frame)!r}
+still_out_png = {still_out_str!r}
 
 if script_path:
     import runpy
@@ -276,8 +284,17 @@ if engine_override:
     s.render.engine = engine_override
 s.render.image_settings.file_format = "PNG"
 s.render.image_settings.color_mode = "RGB"
-s.render.filepath = os.path.join(frames_dir, "frame_")
-bpy.ops.render.render(animation=True)
+
+budget = ck.check_clay_budget(s)
+
+if still_mode:
+    os.makedirs(os.path.dirname(os.path.abspath(still_out_png)), exist_ok=True)
+    s.frame_set(max(1, int(still_frame)))
+    s.render.filepath = still_out_png
+    bpy.ops.render.render(write_still=True)
+else:
+    s.render.filepath = os.path.join(frames_dir, "frame_")
+    bpy.ops.render.render(animation=True)
 
 meta = {{
     "width": s.render.resolution_x,
@@ -286,9 +303,12 @@ meta = {{
     "frame_start": s.frame_start,
     "frame_end": s.frame_end,
     "engine": s.render.engine,
+    "still_mode": still_mode,
+    "still_frame": int(still_frame) if still_mode else None,
+    "budget": budget,
 }}
 with open(meta_json, "w", encoding="utf-8") as f:
-    json.dump(meta, f)
+    json.dump(meta, f, ensure_ascii=False)
 """
     driver_file = frames_dir / "_driver.py"
     driver_file.write_text(driver_code, encoding="utf-8")
@@ -399,6 +419,9 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (used with --script)")
     parser.add_argument("--name", type=str, default="clay_previs", help="Base output filename (used with --script)")
     parser.add_argument("--out-mp4", type=Path, default=None, help="Explicit output MP4 path")
+    parser.add_argument("--still", action="store_true", help="Render a single-frame whitebox blocking image (PNG) instead of an MP4 video")
+    parser.add_argument("--still-frame", type=int, default=None, help="Frame number to render in --still mode (implies --still, default 1)")
+    parser.add_argument("--out-png", type=Path, default=None, help="Explicit output blocking PNG path (used with --still)")
     parser.add_argument("--audio", type=Path, default=None, help="Optional SeedAudio master WAV/MP3 to mux losslessly (zero atempo) into output MP4")
     parser.add_argument("--contact-sheet", type=Path, default=None, help="Explicit output contact sheet PNG path")
     parser.add_argument("--engine", type=str, default=None, choices=["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"])
@@ -412,6 +435,9 @@ def main() -> None:
     if not args.script and not args.blend:
         parser.error("Must specify --check, --script, or --blend")
 
+    still_mode = bool(args.still or args.still_frame is not None)
+    still_frame = max(1, int(args.still_frame)) if args.still_frame is not None else 1
+
     blender_bin, blender_err = resolve_blender_bin()
     if not blender_bin:
         if blender_err:
@@ -420,7 +446,7 @@ def main() -> None:
         sys.exit(1)
 
     ffmpeg_bin = resolve_ffmpeg_bin()
-    if not ffmpeg_bin:
+    if not still_mode and not ffmpeg_bin:
         os_key = detect_os_key()
         hint = "winget install -e --id Gyan.FFmpeg" if os_key == "windows" else "brew install ffmpeg"
         print(f"FFmpeg binary not found in PATH. Install via: {hint}", file=sys.stderr)
@@ -431,10 +457,12 @@ def main() -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
         blend_path = args.blend.resolve() if args.blend else (out_dir / f"{args.name}.blend")
         out_mp4 = args.out_mp4.resolve() if args.out_mp4 else (out_dir / f"{args.name}.mp4")
+        out_png = args.out_png.resolve() if args.out_png else (out_dir / f"{args.name}_blocking.png")
         sheet_path = args.contact_sheet.resolve() if args.contact_sheet else (out_dir / f"{args.name}_contact_sheet.png")
     else:
         blend_path = args.blend.resolve()
         out_mp4 = args.out_mp4.resolve() if args.out_mp4 else blend_path.with_suffix(".mp4")
+        out_png = args.out_png.resolve() if args.out_png else blend_path.with_name(f"{blend_path.stem}_blocking.png")
         sheet_path = args.contact_sheet.resolve() if args.contact_sheet else blend_path.with_name(f"{blend_path.stem}_contact_sheet.png")
 
     tmp_frames = Path(tempfile.mkdtemp(prefix="blender_clay_frames_"))
@@ -445,7 +473,34 @@ def main() -> None:
             blend_path,
             tmp_frames,
             args.engine,
+            still_mode=still_mode,
+            still_frame=still_frame,
+            still_out_png=out_png if still_mode else None,
         )
+        budget = meta.get("budget") or {}
+        for w in budget.get("warnings") or []:
+            print(f"[CLAY BUDGET WARNING] {w.get('code')}: {w.get('message')}", file=sys.stderr)
+
+        if still_mode:
+            if not out_png.is_file():
+                print(f"Blocking PNG was not generated: {out_png}", file=sys.stderr)
+                sys.exit(1)
+            result = {
+                "ok": True,
+                "mode": "still",
+                "os": detect_os_key(),
+                "blender_bin": blender_bin,
+                "blend_path": str(blend_path),
+                "png_path": str(out_png),
+                "frame": still_frame,
+                "width": meta["width"],
+                "height": meta["height"],
+                "engine": meta["engine"],
+                "budget": budget,
+            }
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+
         frame_files = sorted(tmp_frames.glob("frame_*.png"))
         if not frame_files:
             print("No rendered PNG frames found!", file=sys.stderr)
@@ -460,6 +515,7 @@ def main() -> None:
 
         result = {
             "ok": True,
+            "mode": "video",
             "os": detect_os_key(),
             "blender_bin": blender_bin,
             "blend_path": str(blend_path),
@@ -473,6 +529,7 @@ def main() -> None:
             "has_audio": bool(audio_path),
             "audio_path": str(audio_path) if audio_path else None,
             "engine": meta["engine"],
+            "budget": budget,
         }
         print(json.dumps(result, ensure_ascii=False, indent=2))
     finally:

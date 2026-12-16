@@ -158,7 +158,7 @@ export async function assembleStoryboardVideoPayload(
     pushRef(ctx.storyboard.composedImage, ['故事板', 'Storyboard'])
   }
   if (ctx.storyboard.blockingImage) {
-    pushRef(ctx.storyboard.blockingImage, ['站位骨架', 'Blocking'])
+    pushRef(ctx.storyboard.blockingImage, ['站位骨架', '白模站位图', '白模站位', 'Blocking', 'ClayBlocking'])
   }
   const referenceVideoUrls: string[] = []
   const clayVideoUrl = String(ctx.storyboard.clayVideoUrl || '').trim()

@@ -81,9 +81,10 @@ def http_json(method: str, path: str, body=None):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Submit Blender whitebox MP4 to HappyWan (happywan-prime)")
-    parser.add_argument("--clay-video", type=Path, required=True, help="Path to rendered whitebox MP4")
-    parser.add_argument("--ref-image", type=Path, action="append", default=[], help="Reference image(s) mapped to @图片1, @图片2...")
+    parser = argparse.ArgumentParser(description="Submit Blender whitebox MP4 or still blocking PNG to HappyWan (happywan-prime)")
+    parser.add_argument("--clay-video", type=Path, default=None, help="Optional path to rendered whitebox MP4 (controls motion/camera/cuts/timing)")
+    parser.add_argument("--clay-blocking", type=Path, default=None, help="Optional single-frame whitebox blocking PNG (placed as @图片1 when not using a clay video)")
+    parser.add_argument("--ref-image", type=Path, action="append", default=[], help="Reference image(s) mapped to @图片1, @图片2... (or after --clay-blocking)")
     parser.add_argument("--prompt", type=str, default=None, help="HappyWan video prompt")
     parser.add_argument("--prompt-file", type=Path, default=None, help="UTF-8 text file containing HappyWan prompt")
     parser.add_argument("--duration", type=int, default=12, help="Video duration in seconds (2-30)")
@@ -101,9 +102,14 @@ def main() -> None:
         prompt_text = args.prompt_file.read_text(encoding="utf-8").strip()
     if not prompt_text:
         parser.error("Provide --prompt or --prompt-file")
+    if not args.clay_video and not args.clay_blocking and not args.ref_image:
+        parser.error("Provide --clay-video, --clay-blocking, or --ref-image")
 
-    staged_video = stage_into_static(args.clay_video, "videos")
-    staged_images = [stage_into_static(p, "images") for p in args.ref_image]
+    staged_video = stage_into_static(args.clay_video, "videos") if args.clay_video else None
+    staged_images: list[str] = []
+    if args.clay_blocking:
+        staged_images.append(stage_into_static(args.clay_blocking, "images"))
+    staged_images.extend(stage_into_static(p, "images") for p in args.ref_image)
 
     payload = {
         "type": "video",
@@ -115,9 +121,10 @@ def main() -> None:
         "generate_audio": not args.no_audio,
         "watermark": False,
         "reference_image_urls": staged_images,
-        "reference_video_urls": [staged_video],
         "prompt": prompt_text,
     }
+    if staged_video:
+        payload["reference_video_urls"] = [staged_video]
 
     res = http_json("POST", "/tasks", payload)
     task = res.get("data") or res
@@ -125,7 +132,11 @@ def main() -> None:
     if not task_id:
         print("Task submission failed:", json.dumps(res, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)
-    print(f"SUBMITTED task_id={task_id} model={args.model} staged_video={staged_video}", flush=True)
+    print(
+        f"SUBMITTED task_id={task_id} model={args.model} "
+        f"staged_video={staged_video or 'none'} ref_images={len(staged_images)}",
+        flush=True,
+    )
 
     deadline = time.time() + float(args.timeout_min) * 60.0
     last_stage = None

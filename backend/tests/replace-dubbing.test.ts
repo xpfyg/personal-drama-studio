@@ -220,7 +220,14 @@ test('standalone video_translate project: auto SeedAudio dubbing (no custom_subt
   const dub = dubJson.data.dub
   assert.equal(dub.status, 'completed')
   assert.equal(dub.target_language, 'en')
+  assert.equal(dub.subtitle_mode, 'target_only')
+  assert.equal(dub.subtitle_preset, 'comic_cinema')
+  assert.equal(dub.subtitle_scale, 0.85)
+  assert.equal(dub.margin_v_pct, 15.5)
   assert.equal(dub.cues.length, 2)
+  // 字幕擦除为纯可选工作流：自动翻配不应擅自开启擦除
+  const [epAfterDub] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, episodeId))
+  assert.equal(epAfterDub.subtitleEraseJson, null)
   assert.equal(dub.cues[0].sourceText, '林渊，你回来了！')
   assert.equal(dub.cues[0].targetText, 'Lin Yuan, you came back!')
   assert.ok(dub.dubbed_audio_path && fs.existsSync(path.join(tmpRoot, dub.dubbed_audio_path)))
@@ -283,6 +290,52 @@ test('standalone video_translate project: auto SeedAudio dubbing (no custom_subt
   assert.equal(outProbe.height, 360)
   assert.equal(outProbe.hasAudio, true)
   assert.ok(outProbe.durationSec >= 1.8 && outProbe.durationSec <= 2.3)
+
+  // 5b. 校验导出接口原子选项：勾选「擦除原片硬字幕 + 对齐擦除区域」与「自定义底部安全边距」二选一互斥生效
+  const setBoxRes = await replaceRoutes.request(`/${projectId}/episodes/${episodeId}/subtitle-erase`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'smart_stroke',
+      align_new_subtitle: true,
+      box: { xPct: 10, yPct: 70, wPct: 80, hPct: 10 }, // bottom=20%, lift=1.2% -> aligned=21.2% -> MarginV=round(360*0.212)=76
+    }),
+  })
+  assert.equal(setBoxRes.status, 200)
+
+  const expAlignedRes = await replaceRoutes.request(`/${projectId}/dubs/${dub.id}/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sync: true,
+      subtitle_mode: 'target_only',
+      erase_mode: 'smart_stroke',
+      align_new_subtitle: true,
+      margin_v_pct: 10, // 开启对齐时必须忽略自定义 10%，按擦除框 21.2% (76px) 对齐
+    }),
+  })
+  assert.equal(expAlignedRes.status, 200)
+  const assAlignedRes = await replaceRoutes.request(`/${projectId}/dubs/${dub.id}/subtitle-file?format=ass&track=target`)
+  assert.equal(assAlignedRes.status, 200)
+  const assAlignedText = await assAlignedRes.text()
+  assert.match(assAlignedText, /Style: Default,[^,\n]+,\d+,[^,\n]+,[^,\n]+,[^,\n]+,[^,\n]+,\d+,\d+,\d+,\d+,100,100,[^,\n]+,0,1,[^,\n]+,[^,\n]+,2,36,36,76,1/)
+
+  const expCustomMarginRes = await replaceRoutes.request(`/${projectId}/dubs/${dub.id}/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sync: true,
+      subtitle_mode: 'target_only',
+      erase_mode: 'off',
+      align_new_subtitle: false,
+      margin_v_pct: 20, // 关闭对齐时按自定义 20% (round(360*0.20)=72px) 烧录
+    }),
+  })
+  assert.equal(expCustomMarginRes.status, 200)
+  const assCustomRes = await replaceRoutes.request(`/${projectId}/dubs/${dub.id}/subtitle-file?format=ass&track=target`)
+  assert.equal(assCustomRes.status, 200)
+  const assCustomText = await assCustomRes.text()
+  assert.match(assCustomText, /Style: Default,[^,\n]+,\d+,[^,\n]+,[^,\n]+,[^,\n]+,[^,\n]+,\d+,\d+,\d+,\d+,100,100,[^,\n]+,0,1,[^,\n]+,[^,\n]+,2,36,36,72,1/)
 
   // 6. 校验项目列表返回 project_type 与 dub_languages
   const listRes = await replaceRoutes.request('/')
@@ -644,18 +697,35 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
     const eraseOut = await runPds([
       'translate', 'set-erase',
       '--project', String(projectId),
-      '--mode', 'frosted_bar',
+      '--mode', 'smart_stroke',
       '--only-during-cues', 'true',
       '--x', '5', '--y', '78', '--w', '90', '--h', '14',
     ])
     assert.equal(eraseOut.ok, true)
-    assert.equal(eraseOut.data.subtitle_erase.mode, 'frosted_bar')
+    assert.equal(eraseOut.data.subtitle_erase.mode, 'smart_stroke')
     assert.equal(eraseOut.data.subtitle_erase.onlyDuringCues, true)
+
+    const previewCopiedMp4 = path.join(sampleDir, 'cli_preview_after.mp4')
+    const previewOut = await runPds([
+      'translate', 'preview-erase',
+      '--project', String(projectId),
+      '--mode', 'smart_stroke',
+      '--time', '1.0',
+      '--duration', '1.5',
+      '--out', previewCopiedMp4,
+    ])
+    assert.equal(previewOut.ok, true)
+    assert.equal(previewOut.data.mode, 'smart_stroke')
+    assert.ok(previewOut.data.before_video_abs_path && fs.existsSync(previewOut.data.before_video_abs_path))
+    assert.ok(previewOut.data.after_video_abs_path && fs.existsSync(previewOut.data.after_video_abs_path))
+    assert.ok(previewOut.data.before_frame_abs_path && fs.existsSync(previewOut.data.before_frame_abs_path))
+    assert.ok(previewOut.data.after_frame_abs_path && fs.existsSync(previewOut.data.after_frame_abs_path))
+    assert.ok(fs.existsSync(previewCopiedMp4))
 
     const getOut = await runPds(['translate', 'get', '--project', String(projectId)])
     assert.equal(getOut.ok, true)
     assert.equal(getOut.data.project.id, projectId)
-    assert.equal(getOut.data.active_episode.subtitle_erase.mode, 'frosted_bar')
+    assert.equal(getOut.data.active_episode.subtitle_erase.mode, 'smart_stroke')
 
     const listOut = await runPds(['translate', 'list'])
     assert.equal(listOut.ok, true)
@@ -663,6 +733,260 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
   } finally {
     await new Promise<void>(resolve => apiServer.close(() => resolve()))
   }
+})
+
+test('domestic GitHub mirror candidate URL ordering and standalone zero-Python plugin archive install + SHA-256 verification', async () => {
+  const crypto = await import('node:crypto')
+  const { execFile } = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const execFileAsync = promisify(execFile)
+  const { buildDomesticGitHubCandidateUrls } = await import('../src/utils/domestic-mirror.js')
+  const {
+    getCurrentPluginPlatformKey,
+    getSubtitleEraserStatus,
+    startSubtitleEraserInstall,
+  } = await import('../src/services/replace/subtitle-eraser-env.js')
+
+  // 1. 校验国内加速源排序：自定义国内 CDN > gh-proxy.com > hk.gh-proxy.com > ghfast.top > ghproxy.net > GitHub 官方源
+  const ghUrl = 'https://github.com/xpfyg/tuotu-drama-releases/releases/download/plugin-subtitle-eraser-v1/subtitle-eraser-manifest.json'
+  const withCustom = buildDomesticGitHubCandidateUrls(ghUrl, {
+    customMirrorBase: 'https://installer.firemux.site/tuotu-drama/plugins/v1',
+    assetRelativePath: 'subtitle-eraser-manifest.json',
+  })
+  assert.equal(withCustom[0].url, 'https://installer.firemux.site/tuotu-drama/plugins/v1/subtitle-eraser-manifest.json')
+  assert.ok(withCustom[1].url.startsWith('https://gh-proxy.com/https://github.com/'))
+  assert.ok(withCustom[2].url.startsWith('https://hk.gh-proxy.com/https://github.com/'))
+  assert.ok(withCustom[3].url.startsWith('https://ghfast.top/https://github.com/'))
+  assert.ok(withCustom[4].url.startsWith('https://ghproxy.net/https://github.com/'))
+  assert.equal(withCustom.at(-1)!.url, ghUrl)
+
+  // 非 GitHub 地址（如本地 mock 或私网）原样直连，不包裹代理
+  const localCands = buildDomesticGitHubCandidateUrls('http://127.0.0.1:9999/manifest.json')
+  assert.equal(localCands.length, 1)
+  assert.equal(localCands[0].url, 'http://127.0.0.1:9999/manifest.json')
+
+  // 2. 构建一个真实的模拟绿色插件包 .tar.gz（含伪可执行文件 + 两个 ONNX 占位文件），验证免 Python 一键下载/校验/解压/自检
+  const mockPkgWork = path.join(tmpRoot, 'mock-standalone-pkg')
+  const mockBundleDir = path.join(mockPkgWork, 'subtitle-eraser')
+  const mockModelsDir = path.join(mockBundleDir, 'models')
+  await fsp.mkdir(mockModelsDir, { recursive: true })
+  await fsp.writeFile(path.join(mockModelsDir, 'ch_PP-OCRv4_det_infer.onnx'), Buffer.alloc(64, 1))
+  await fsp.writeFile(path.join(mockModelsDir, 'sttn_win12.onnx'), Buffer.alloc(64, 2))
+  const mockBinPath = path.join(mockBundleDir, 'subtitle-eraser')
+  await fsp.writeFile(
+    mockBinPath,
+    '#!/bin/sh\necho \'{"ok":true,"engine":"standalone_onnx","version":"1.2.0","device":"coreml","providers":["CoreMLExecutionProvider","CPUExecutionProvider"],"onnxruntime_version":"1.20.0"}\'\n',
+    'utf8',
+  )
+  await fsp.chmod(mockBinPath, 0o755)
+
+  const platformKey = getCurrentPluginPlatformKey()
+  const archiveName = `subtitle-eraser-${platformKey}.tar.gz`
+  const archivePath = path.join(mockPkgWork, archiveName)
+  await execFileAsync('tar', ['-czf', archivePath, '-C', mockPkgWork, 'subtitle-eraser'])
+  const archiveBuf = await fsp.readFile(archivePath)
+  const archiveSha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex')
+
+  // 启动本地临时插件源 HTTP 服务
+  let pluginServerOrigin = ''
+  const pluginServer = http.createServer((req, res) => {
+    if (req.url === '/subtitle-eraser-manifest.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        schema_version: 1,
+        plugin: 'subtitle-eraser',
+        engine: 'standalone_onnx',
+        version: '1.2.0',
+        platforms: {
+          [platformKey]: {
+            filename: archiveName,
+            url: `${pluginServerOrigin}/${archiveName}`,
+            size: archiveBuf.length,
+            sha256: archiveSha256,
+          },
+        },
+      }))
+      return
+    }
+    if (req.url === `/${archiveName}`) {
+      res.writeHead(200, {
+        'Content-Type': 'application/gzip',
+        'Content-Length': String(archiveBuf.length),
+      })
+      res.end(archiveBuf)
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise<void>(resolve => pluginServer.listen(0, '127.0.0.1', resolve))
+  pluginServerOrigin = `http://127.0.0.1:${(pluginServer.address() as any).port}`
+
+  const prevManifestUrl = process.env.TUOTU_SUBTITLE_ERASER_MANIFEST_URL
+  const prevInstallDir = process.env.TUOTU_SUBTITLE_ERASER_DIR
+  const isolatedInstallDir = path.join(tmpRoot, 'standalone-eraser-install')
+  process.env.TUOTU_SUBTITLE_ERASER_MANIFEST_URL = `${pluginServerOrigin}/subtitle-eraser-manifest.json`
+  process.env.TUOTU_SUBTITLE_ERASER_DIR = isolatedInstallDir
+
+  try {
+    const beforeStatus = await getSubtitleEraserStatus()
+    assert.equal(beforeStatus.route_b.installed, false)
+    assert.equal(beforeStatus.route_b.python_required, false)
+    assert.equal(beforeStatus.route_b.can_install, true)
+
+    const afterStatus = await startSubtitleEraserInstall({ sync: true })
+    assert.equal(afterStatus.route_b.installed, true)
+    assert.equal(afterStatus.route_b.engine_type, 'standalone_onnx')
+    assert.equal(afterStatus.route_b.device, 'coreml')
+    assert.equal(afterStatus.route_b.models.ppocr_det.present, true)
+    assert.equal(afterStatus.route_b.models.sttn.present, true)
+    assert.equal(afterStatus.route_b.models.sttn.filename, 'sttn_win12.onnx')
+  } finally {
+    if (prevManifestUrl === undefined) delete process.env.TUOTU_SUBTITLE_ERASER_MANIFEST_URL
+    else process.env.TUOTU_SUBTITLE_ERASER_MANIFEST_URL = prevManifestUrl
+    if (prevInstallDir === undefined) delete process.env.TUOTU_SUBTITLE_ERASER_DIR
+    else process.env.TUOTU_SUBTITLE_ERASER_DIR = prevInstallDir
+    await new Promise<void>(resolve => pluginServer.close(() => resolve()))
+  }
+})
+
+test('auto-relocates mispositioned erase box (y=44% -> y=66%) and actually erases hard subtitle pixels on export', async () => {
+  const { execFile } = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const execFileAsync = promisify(execFile)
+  const { ensureValidSubtitleEraseBox } = await import('../src/services/replace/stroke-inpaint.js')
+  const { ffmpegPath } = await import('../src/utils/ffmpeg.js')
+  assert.ok(ffmpegPath, 'ffmpeg must be available')
+
+  // 1. 生成 1.6s 竖屏测试片（360×640，中灰背景 + y=67% 处模拟白字黑边硬字幕条纹）
+  const hardSubVideoAbs = path.join(tmpRoot, 'hard_sub_ep1_regression.mp4')
+  const strokeBoxes = [
+    // 黑色外描边 + 内部高亮白色笔画块（6 个模拟汉字笔画块，位于 y=428..448 即 66.9%~70.0%）
+    ...Array.from({ length: 6 }, (_, i) => {
+      const bx = 92 + i * 30
+      return [
+        `drawbox=x=${bx - 2}:y=426:w=22:h=24:color=black:t=fill`,
+        `drawbox=x=${bx}:y=428:w=18:h=4:color=white:t=fill`,
+        `drawbox=x=${bx + 7}:y=428:w=4:h=20:color=white:t=fill`,
+        `drawbox=x=${bx}:y=444:w=18:h=4:color=white:t=fill`,
+      ].join(',')
+    }),
+  ].join(',')
+
+  await execFileAsync(ffmpegPath!, [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'color=c=0x384250:s=360x640:d=1.6:r=24',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.6',
+    '-vf', strokeBoxes,
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-shortest',
+    hardSubVideoAbs,
+  ])
+
+  // 2. 验证 ensureValidSubtitleEraseBox 能把误标在 y=44.4% 的擦除框自动纠偏到 y≈66.9%~70.0%
+  const check = await ensureValidSubtitleEraseBox({
+    absVideoPath: hardSubVideoAbs,
+    videoW: 360,
+    videoH: 640,
+    durationSec: 1.6,
+    currentBox: { xPct: 24.5, yPct: 44.4, wPct: 51, hPct: 5 },
+  })
+  assert.equal(check.corrected, true, `expected auto-correction, got reason=${check.reason}`)
+  assert.ok(check.box.yPct <= 66.9 && check.box.yPct + check.box.hPct >= 70.0, `corrected box ${JSON.stringify(check.box)} must cover 66.9%..70.0%`)
+
+  // 3. 端到端走导出接口：写入错误旧框 y=44.4%，调用 /export 开启 smart_stroke 擦除，验证导出成片像素真被擦干净
+  const createRes = await replaceRoutes.request('/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '回归测试 · 自动纠偏并擦除', project_type: 'video_translate' }),
+  })
+  const projectId = (await createRes.json() as any).data.id
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.projectId, projectId))
+  const relVid = path.relative(tmpRoot, hardSubVideoAbs).replace(/\\/g, '/')
+  await db.update(schema.replaceEpisodes)
+    .set({
+      sourcePath: relVid,
+      durationSec: 1.6,
+      fps: 24,
+      width: 360,
+      height: 640,
+      aspectRatio: '9:16',
+      hasAudio: true,
+      subtitleEraseJson: JSON.stringify({
+        detectStatus: 'detected',
+        hasHardSubtitles: true,
+        mode: 'smart_stroke',
+        lastActiveMode: 'smart_stroke',
+        alignNewSubtitle: true,
+        onlyDuringCues: true,
+        box: { xPct: 24.5, yPct: 44.4, wPct: 51, hPct: 5 },
+      }),
+      updatedAt: nowIso,
+    })
+    .where(eq(schema.replaceEpisodes.id, ep.id))
+
+  // 复用已有 dub 音轨（或直接用原片音频导出）
+  const dubAudioAbs = path.join(tmpRoot, 'hard_sub_ep1_audio.m4a')
+  await execFileAsync(ffmpegPath!, [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'sine=frequency=520:duration=1.6',
+    '-c:a', 'aac', dubAudioAbs,
+  ])
+  const [insertedDub] = await db.insert(schema.replaceDubs).values({
+    projectId,
+    episodeId: ep.id,
+    targetLanguage: 'en',
+    languageLabel: 'English（英语）',
+    status: 'completed',
+    dubbedAudioPath: path.relative(tmpRoot, dubAudioAbs).replace(/\\/g, '/'),
+    subtitleMode: 'off',
+    subtitlePreset: 'comic_cinema',
+    subtitleScale: 0.85,
+    marginVPct: 15.5,
+    cuesJson: JSON.stringify([{ index: 1, startSec: 0.2, endSec: 1.4, sourceText: '测试字幕', targetText: 'Test sub' }]),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  }).returning()
+
+  const expRes = await replaceRoutes.request(`/${projectId}/dubs/${insertedDub.id}/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sync: true, subtitle_mode: 'off', erase_mode: 'smart_stroke', align_new_subtitle: true }),
+  })
+  assert.equal(expRes.status, 200)
+  const expJson = await expRes.json() as any
+  const outAbs = path.join(tmpRoot, expJson.data.dubbed_video_path)
+  assert.ok(fs.existsSync(outAbs))
+
+  // 校验数据库里的擦除框已被自动纠偏持久化
+  const [epAfter] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, ep.id))
+  const savedErase = JSON.parse(epAfter.subtitleEraseJson || '{}')
+  assert.ok(savedErase.box.yPct >= 58 && savedErase.box.yPct <= 66.9, `persisted box should be relocated, got ${JSON.stringify(savedErase.box)}`)
+
+  // 抽帧比对：原片 y=428..448 有大量亮白像素（Y>220），导出成片对应区域应全部被擦除（Y>200 像素为 0）
+  const countBrightPixels = async (vidAbs: string): Promise<number> => {
+    const rawBuf = await new Promise<Buffer>((resolve, reject) => {
+      const p = execFileAsync(ffmpegPath!, [
+        '-hide_banner', '-loglevel', 'error',
+        '-ss', '0.8', '-i', vidAbs,
+        '-frames:v', '1',
+        '-vf', 'crop=190:24:88:426',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+      ], { encoding: 'buffer', maxBuffer: 5 * 1024 * 1024 })
+      p.then(r => resolve(r.stdout as unknown as Buffer)).catch(reject)
+    })
+    let bright = 0
+    for (let i = 0; i + 2 < rawBuf.length; i += 3) {
+      const y = (77 * rawBuf[i] + 150 * rawBuf[i + 1] + 29 * rawBuf[i + 2]) >> 8
+      if (y > 200) bright++
+    }
+    return bright
+  }
+
+  const beforeBright = await countBrightPixels(hardSubVideoAbs)
+  const afterBright = await countBrightPixels(outAbs)
+  assert.ok(beforeBright > 500, `source should have bright subtitle pixels, got ${beforeBright}`)
+  assert.ok(afterBright < beforeBright * 0.05, `exported video should erase >=95% of bright subtitle pixels (before=${beforeBright}, after=${afterBright})`)
 })
 
 test.after(async () => {

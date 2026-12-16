@@ -25,10 +25,10 @@ import {
 const DEFAULT_SEED_AUDIO_MODEL = 'doubao-seed-audio-1-5-261128'
 import { parseConfigModels } from './estimate.js'
 import { setProjectJobIfActive, startProjectJobToken } from './job-control.js'
-import { detectEpisodeHardSubtitles } from './subtitle-erase.js'
 import {
+  DEFAULT_DUB_MARGIN_V_PCT,
+  DEFAULT_DUB_SUBTITLE_SCALE,
   parseReplaceSettings,
-  parseSubtitleEraseConfig,
   resolveDubLanguageOption,
   type ReplaceDialogueEnhancement,
   type ReplaceDubCue,
@@ -530,34 +530,11 @@ export async function runEpisodeVideoDubbing(opts: {
     const alignedCues = alignSourceAndTargetSubtitles(mergedSourceCues, mergedTargetCues)
     const subtitleMode = normalizeSubtitleMode(dub.subtitleMode)
     const subtitlePreset = normalizeSubtitlePreset(dub.subtitlePreset)
-    const subtitleScale = Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : 1.0
-    let effectiveMarginVPct: number | null = dub.marginVPct ?? null
-
-    // 自动用视觉模型抽帧预检原片是否自带硬字幕（仅首次未检测时运行；未配视觉模型时静默跳过，绝不阻断配音）
-    const isPortrait = Number(ep.height || project.height || 720) > Number(ep.width || project.width || 1280)
-    const curErase = parseSubtitleEraseConfig(ep.subtitleEraseJson, isPortrait)
-    if (curErase.detectStatus === 'unchecked' && ep.sourcePath && fs.existsSync(toAbsPath(ep.sourcePath))) {
-      await setProjectJobIfActive(opts.projectId, ctl.token, {
-        type: 'dub',
-        status: 'running',
-        progress: 90,
-        episodeId: ep.id,
-        message: '正在用视觉模型抽帧检测原片是否存在硬字幕…',
-        updatedAt: now(),
-      })
-      try {
-        const det = await detectEpisodeHardSubtitles({
-          projectId: opts.projectId,
-          episodeId: ep.id,
-          cues: alignedCues,
-        })
-        if (det.config.hasHardSubtitles && effectiveMarginVPct == null) {
-          effectiveMarginVPct = det.recommendedMarginVPct
-        }
-      } catch {
-        // 视觉模型未配置或超时时不阻塞主翻配任务
-      }
-    }
+    const subtitleScale = Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : DEFAULT_DUB_SUBTITLE_SCALE
+    const effectiveMarginVPct: number =
+      dub.marginVPct != null && Number.isFinite(Number(dub.marginVPct))
+        ? Number(dub.marginVPct)
+        : DEFAULT_DUB_MARGIN_V_PCT
 
     const subArtifacts = await writeDubSubtitleArtifacts({
       projectId: opts.projectId,

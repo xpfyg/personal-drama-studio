@@ -1,0 +1,222 @@
+name: Build Subtitle Eraser Standalone Plugin (ONNX)
+
+on:
+  push:
+    tags:
+      - 'plugin-subtitle-eraser-*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Target release tag in public release repo (default: plugin-subtitle-eraser-v1)'
+        type: string
+        default: 'plugin-subtitle-eraser-v1'
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_REPO: ${{ vars.RELEASE_REPO || 'xpfyg/tuotu-drama-releases' }}
+  PLUGIN_VERSION: '1.2.0'
+
+jobs:
+  export-onnx:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Export static sttn_win12.onnx & fetch PP-OCRv4_det
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/export-venv
+          /tmp/export-venv/bin/pip install --upgrade pip
+          /tmp/export-venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch
+          /tmp/export-venv/bin/pip install onnx onnxscript onnxruntime opencv-python-headless numpy
+          /tmp/export-venv/bin/python tools/subtitle-eraser-plugin/export_sttn_onnx.py --models-dir build-models
+          ls -lh build-models
+
+      - name: Upload shared ONNX models
+        uses: actions/upload-artifact@v4
+        with:
+          name: subtitle-eraser-onnx-models
+          if-no-files-found: error
+          path: |
+            build-models/ch_PP-OCRv4_det_infer.onnx
+            build-models/sttn_win12.onnx
+
+  build-packages:
+    needs: [export-onnx]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform_key: darwin-arm64
+            os: macos-14
+            arch: arm64
+            ort_pkg: onnxruntime
+          - platform_key: darwin-x64
+            os: macos-15-intel
+            arch: x64
+            ort_pkg: onnxruntime
+          - platform_key: win32-x64
+            os: windows-latest
+            arch: x64
+            ort_pkg: onnxruntime-directml
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+
+      - name: Download shared ONNX models
+        uses: actions/download-artifact@v4
+        with:
+          name: subtitle-eraser-onnx-models
+          path: build-models
+
+      - name: Install clean runtime + PyInstaller (zero PyTorch)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy opencv-python-headless ${{ matrix.ort_pkg }} pyinstaller
+
+      - name: Build standalone portable plugin archive
+        run: |
+          python tools/subtitle-eraser-plugin/build_plugin.py \
+            --models-dir build-models \
+            --output-dir dist-plugin \
+            --platform-key ${{ matrix.platform_key }}
+
+      - name: Upload built platform plugin archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: subtitle-eraser-${{ matrix.platform_key }}
+          if-no-files-found: error
+          path: |
+            dist-plugin/subtitle-eraser-${{ matrix.platform_key }}.tar.gz
+            dist-plugin/subtitle-eraser-${{ matrix.platform_key }}.zip
+            dist-plugin/subtitle-eraser-${{ matrix.platform_key }}.meta.json
+
+  publish-plugin:
+    needs: [build-packages]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform plugin artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: subtitle-eraser-*
+          path: plugin-assets
+          merge-multiple: true
+
+      - name: Generate subtitle-eraser-manifest.json
+        env:
+          TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'plugin-subtitle-eraser-v1' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+          from datetime import datetime, timezone
+
+          repo = os.environ['RELEASE_REPO']
+          tag = os.environ['TAG']
+          version = os.environ['PLUGIN_VERSION']
+          base_url = f'https://github.com/{repo}/releases/download/{tag}'
+
+          platforms = {}
+          for meta_path in sorted(glob.glob('plugin-assets/subtitle-eraser-*.meta.json')):
+              with open(meta_path, 'r', encoding='utf-8') as f:
+                  m = json.load(f)
+              pkey = m['platform']
+              fn = m['filename']
+              platforms[pkey] = {
+                  'filename': fn,
+                  'url': f'{base_url}/{fn}',
+                  'size': m['size'],
+                  'sha256': m['sha256'],
+                  'device_tested': m.get('device_tested', 'cpu'),
+              }
+
+          if not platforms:
+              raise RuntimeError('No platform meta.json files found')
+
+          manifest = {
+              'schema_version': 1,
+              'plugin': 'subtitle-eraser',
+              'engine': 'standalone_onnx',
+              'version': version,
+              'tag': tag,
+              'published_at': datetime.now(timezone.utc).isoformat(),
+              'platforms': platforms,
+          }
+          with open('plugin-assets/subtitle-eraser-manifest.json', 'w', encoding='utf-8') as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write('\n')
+          print(json.dumps(manifest, indent=2, ensure_ascii=False))
+          PY
+          ls -lh plugin-assets
+
+      - name: Publish plugin release to public repo
+        env:
+          RAW_RELEASE_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
+          DEFAULT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'plugin-subtitle-eraser-v1' }}
+        run: |
+          set -euo pipefail
+          CLEAN_TOKEN="$(printf '%s' "${RAW_RELEASE_TOKEN:-}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' -e 's/^[Bb]earer[[:space:]]\+//' -e 's/^[Tt]oken[[:space:]]\+//')"
+          if [[ "${RELEASE_REPO}" != "${GITHUB_REPOSITORY}" ]]; then
+            if [[ -z "${CLEAN_TOKEN}" ]]; then
+              echo "::error::跨仓库发布到 ${RELEASE_REPO} 需要配置 Secret RELEASE_REPO_TOKEN"
+              exit 1
+            fi
+            AUTH_TOKEN="${CLEAN_TOKEN}"
+            TARGET_REF="main"
+          else
+            AUTH_TOKEN="${CLEAN_TOKEN:-${DEFAULT_GITHUB_TOKEN}}"
+            TARGET_REF="${GITHUB_SHA}"
+          fi
+          export GH_TOKEN="${AUTH_TOKEN}"
+
+          cat <<EOF > plugin-notes.md
+          ## 拓途短剧工作台 · 路线 B AI 去字幕独立绿色引擎包 (${PLUGIN_VERSION})
+
+          免装 Python、免装 PyTorch，开箱即用：
+          - **macOS (Apple Silicon)**：\`subtitle-eraser-darwin-arm64.tar.gz\`（CoreML 硬件加速）
+          - **macOS (Intel)**：\`subtitle-eraser-darwin-x64.tar.gz\`
+          - **Windows (64-bit)**：\`subtitle-eraser-win32-x64.zip\`（DirectML NVIDIA/AMD/Intel 全显卡加速）
+
+          > 请在拓途短剧工作台「视频翻译与字幕 → 路线 B AI 高清去字幕」中点击一键下载，系统会自动走国内高速镜像加速拉取并校验 SHA-256。
+          EOF
+
+          if gh release view "${TAG}" --repo "${RELEASE_REPO}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --repo "${RELEASE_REPO}" \
+              --title "AI 去字幕独立绿色引擎包 ${PLUGIN_VERSION}" \
+              --notes-file plugin-notes.md
+          else
+            gh release create "${TAG}" --repo "${RELEASE_REPO}" \
+              --target "${TARGET_REF}" \
+              --title "AI 去字幕独立绿色引擎包 ${PLUGIN_VERSION}" \
+              --notes-file plugin-notes.md
+          fi
+
+          shopt -s nullglob
+          FILES=()
+          for f in plugin-assets/subtitle-eraser-*.tar.gz plugin-assets/subtitle-eraser-*.zip; do
+            FILES+=("$f")
+          done
+          if [[ "${#FILES[@]}" -gt 0 ]]; then
+            gh release upload "${TAG}" "${FILES[@]}" --repo "${RELEASE_REPO}" --clobber
+          fi
+          gh release upload "${TAG}" plugin-assets/subtitle-eraser-manifest.json --repo "${RELEASE_REPO}" --clobber
+          echo "✓ 已发布路线 B 独立绿色引擎包至 https://github.com/${RELEASE_REPO}/releases/tag/${TAG}"
