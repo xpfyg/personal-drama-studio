@@ -1010,6 +1010,7 @@ export interface ClayPrelayAudioResult {
   has_bgm: boolean
   bgm_style?: string
   duration_sec: number
+  synced_storyboard_duration?: number
   first_speech_sec: number
   last_speech_sec: number
   audio_url: string
@@ -1021,6 +1022,50 @@ export interface ClayPrelayAudioResult {
   subtitles_jsonl?: string
   fallback_reason?: string
   activation_url?: string
+}
+
+export interface PrelayShotPromptSpec {
+  prompt?: string
+  reference_characters?: string[]
+  ref_chars?: string[]
+  tail_pad_sec?: number
+}
+
+async function persistPrelayAudioToStoryboard(
+  storyboardId: number,
+  info: {
+    audioUrl: string
+    durationSec: number
+    syncDuration?: boolean
+    tailPadSec?: number
+    existingClaySceneJson?: string | null
+  },
+): Promise<number | undefined> {
+  let meta: Record<string, any> = {}
+  if (info.existingClaySceneJson) {
+    try {
+      const parsed = JSON.parse(info.existingClaySceneJson)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) meta = parsed
+    } catch { /* ignore */ }
+  }
+  const pad = Math.max(0, Number(info.tailPadSec) || 0)
+  meta.prelay_audio_url = info.audioUrl
+  meta.prelay_duration_sec = Math.round(info.durationSec * 1000) / 1000
+  if (pad > 0) meta.prelay_tail_pad_sec = pad
+
+  const updatePayload: Record<string, any> = {
+    claySceneJson: JSON.stringify(meta),
+    updatedAt: now(),
+  }
+  let syncedDuration: number | undefined
+  if (info.syncDuration !== false) {
+    syncedDuration = Math.max(2, Math.ceil(info.durationSec + pad))
+    updatePayload.duration = syncedDuration
+  }
+  await db.update(schema.storyboards)
+    .set(updatePayload)
+    .where(eq(schema.storyboards.id, storyboardId))
+  return syncedDuration
 }
 
 /**
@@ -1171,6 +1216,8 @@ export async function generateStoryboardPrelayAudio(
     speechRate?: number
     includeBgm?: boolean
     bgmStyle?: string
+    syncDuration?: boolean
+    tailPadSec?: number
   } = {},
 ): Promise<ClayPrelayAudioResult> {
   const includeBgm = Boolean(opts.includeBgm)
@@ -1420,10 +1467,18 @@ export async function generateStoryboardPrelayAudio(
 
     const probe = await probeMediaAudioInfo(outAbsPath)
     const durationSec = probe.durationSec > 0 ? probe.durationSec : Math.max(2, Number(sb.duration) || 10)
+    const syncedDuration = await persistPrelayAudioToStoryboard(storyboardId, {
+      audioUrl: outRelUrl,
+      durationSec,
+      syncDuration: opts.syncDuration,
+      tailPadSec: opts.tailPadSec,
+      existingClaySceneJson: sb.claySceneJson,
+    })
     logTaskSuccess('ClayPrelayAudio', engineUsed, {
       storyboardId,
       outRelUrl,
       durationSec,
+      syncedDuration,
       utterances: parsedTiming.utterances.length,
       hasBgm: actualHasBgm,
     })
@@ -1437,6 +1492,7 @@ export async function generateStoryboardPrelayAudio(
       has_bgm: actualHasBgm,
       ...(actualHasBgm ? { bgm_style: bgmStyle || 'auto' } : {}),
       duration_sec: durationSec,
+      ...(syncedDuration !== undefined ? { synced_storyboard_duration: syncedDuration } : {}),
       first_speech_sec: parsedTiming.first_speech_sec,
       last_speech_sec: parsedTiming.last_speech_sec,
       audio_url: outRelUrl,
@@ -1454,6 +1510,40 @@ export async function generateStoryboardPrelayAudio(
   }
 }
 
+export function resolveShotPromptFromMap(
+  shotPrompts: Record<string, PrelayShotPromptSpec | string> | undefined,
+  storyboardNumber: number,
+  storyboardId: number,
+): { customPrompt?: string; referenceCharacterNames?: string[]; tailPadSec?: number } {
+  if (!shotPrompts || typeof shotPrompts !== 'object') return {}
+  const pad2 = String(storyboardNumber).padStart(2, '0')
+  const raw =
+    shotPrompts[String(storyboardNumber)]
+    ?? shotPrompts[`shot_${pad2}`]
+    ?? shotPrompts[`shot_${storyboardNumber}`]
+    ?? shotPrompts[`id:${storyboardId}`]
+  if (!raw) return {}
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed ? { customPrompt: trimmed } : {}
+  }
+  const customPrompt = typeof raw.prompt === 'string' && raw.prompt.trim() ? raw.prompt.trim() : undefined
+  const refList = Array.isArray(raw.reference_characters)
+    ? raw.reference_characters
+    : Array.isArray(raw.ref_chars)
+      ? raw.ref_chars
+      : undefined
+  const referenceCharacterNames = refList?.map((x) => String(x || '').trim()).filter(Boolean)
+  const tailPadSec = raw.tail_pad_sec !== undefined && Number.isFinite(Number(raw.tail_pad_sec))
+    ? Number(raw.tail_pad_sec)
+    : undefined
+  return {
+    ...(customPrompt ? { customPrompt } : {}),
+    ...(referenceCharacterNames?.length ? { referenceCharacterNames } : {}),
+    ...(tailPadSec !== undefined ? { tailPadSec } : {}),
+  }
+}
+
 export async function generateEpisodePrelayAudio(
   episodeId: number,
   opts: {
@@ -1462,6 +1552,9 @@ export async function generateEpisodePrelayAudio(
     speechRate?: number
     includeBgm?: boolean
     bgmStyle?: string
+    shotPrompts?: Record<string, PrelayShotPromptSpec | string>
+    syncDuration?: boolean
+    tailPadSec?: number
   } = {},
 ): Promise<{
   episode_id: number
@@ -1470,6 +1563,8 @@ export async function generateEpisodePrelayAudio(
   speech_rate: number
   has_bgm: boolean
   bgm_style?: string
+  episode_audio_url: string | null
+  abs_episode_audio_path: string | null
   items: ClayPrelayAudioResult[]
   errors: Array<{ storyboard_id: number; storyboard_number: number; error: string }>
 }> {
@@ -1496,12 +1591,23 @@ export async function generateEpisodePrelayAudio(
       const idx = cursor++
       const sb = targets[idx]
       try {
-        logTaskProgress('ClayPrelayAudio', 'episode-shot', { episodeId, storyboardId: sb.id, shot: sb.storyboardNumber, includeBgm })
+        const spec = resolveShotPromptFromMap(opts.shotPrompts, sb.storyboardNumber, sb.id)
+        logTaskProgress('ClayPrelayAudio', 'episode-shot', {
+          episodeId,
+          storyboardId: sb.id,
+          shot: sb.storyboardNumber,
+          includeBgm,
+          hasCustomPrompt: Boolean(spec.customPrompt),
+        })
         const res = await generateStoryboardPrelayAudio(sb.id, {
           mode: opts.mode,
+          customPrompt: spec.customPrompt,
+          referenceCharacterNames: spec.referenceCharacterNames,
           speechRate,
           includeBgm,
           bgmStyle,
+          syncDuration: opts.syncDuration,
+          tailPadSec: spec.tailPadSec ?? opts.tailPadSec,
         })
         items.push(res)
       } catch (err: any) {
@@ -1517,6 +1623,45 @@ export async function generateEpisodePrelayAudio(
   items.sort((a, b) => a.storyboard_number - b.storyboard_number || a.storyboard_id - b.storyboard_id)
   errors.sort((a, b) => a.storyboard_number - b.storyboard_number || a.storyboard_id - b.storyboard_id)
   const totalDurationSec = Math.round(items.reduce((sum, it) => sum + it.duration_sec, 0) * 1000) / 1000
+
+  // 自动拼接整集连播试听版 WAV，方便外部 Agent 与用户一键核听整集节奏
+  let episodeAudioUrl: string | null = null
+  let absEpisodeAudioPath: string | null = null
+  const validWavs = items.map((it) => it.abs_audio_path).filter((p) => p && fs.existsSync(p))
+  if (validWavs.length > 0) {
+    try {
+      const audioDir = path.join(STORAGE_ROOT, 'audio')
+      await fsp.mkdir(audioDir, { recursive: true })
+      const previewName = `prelay-ep${episodeId}-preview-${uuid().slice(0, 8)}.wav`
+      const previewAbs = path.join(audioDir, previewName)
+      if (validWavs.length === 1) {
+        await fsp.copyFile(validWavs[0], previewAbs)
+      } else if (ffmpegPath) {
+        const listTmp = path.join(os.tmpdir(), `prelay-ep${episodeId}-concat-${uuid().slice(0, 8)}.txt`)
+        try {
+          await fsp.writeFile(
+            listTmp,
+            validWavs.map((p) => `file '${p.replace(/'/g, `'\\''`)}'`).join('\n') + '\n',
+            'utf8',
+          )
+          await execFileAsync(ffmpegPath, [
+            '-y', '-f', 'concat', '-safe', '0', '-i', listTmp,
+            '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2',
+            previewAbs,
+          ], { timeout: 90_000 })
+        } finally {
+          await fsp.rm(listTmp, { force: true }).catch(() => {})
+        }
+      }
+      if (fs.existsSync(previewAbs)) {
+        episodeAudioUrl = `static/audio/${previewName}`
+        absEpisodeAudioPath = previewAbs
+      }
+    } catch {
+      // 整集连播预览拼接失败不影响各分镜独立 WAV 交付
+    }
+  }
+
   return {
     episode_id: episodeId,
     count: items.length,
@@ -1524,6 +1669,8 @@ export async function generateEpisodePrelayAudio(
     speech_rate: speechRate,
     has_bgm: items.some(it => it.has_bgm) || includeBgm,
     ...(includeBgm ? { bgm_style: bgmStyle || 'auto' } : {}),
+    episode_audio_url: episodeAudioUrl,
+    abs_episode_audio_path: absEpisodeAudioPath,
     items,
     errors,
   }

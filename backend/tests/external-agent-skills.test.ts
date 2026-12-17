@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -105,11 +106,12 @@ test('runtime manifest writes and reads atomically under TUOTU_HOME_DIR', () => 
 })
 
 test('GET/POST /skills/external detects agents, installs skills + pds CLI, and detects drift updates', async () => {
-  // 1. 初始状态：检测出 4 个外部 Agent，技能均未安装
+  // 1. 初始状态：检测出 4 个外部 Agent，仅包含单一统一技能 personal-drama-studio 且尚未安装
   const statusRes1 = await app.request('/api/v1/skills/external/status')
   assert.equal(statusRes1.status, 200)
   const st1 = (await statusRes1.json() as any).data
-  assert.equal(st1.skills.length >= 4, true)
+  assert.equal(st1.skills.length, 1)
+  assert.equal(st1.skills[0].slug, 'personal-drama-studio')
   assert.equal(st1.skills.every((s: any) => s.status === 'not_installed'), true)
 
   const byId = (arr: any[]) => Object.fromEntries(arr.map((a) => [a.id, a]))
@@ -120,6 +122,29 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   assert.equal(agents1['antigravity'].detected, true)
   assert.equal(agents1['windsurf'].detected, false)
 
+  // 预埋全部 4 个已合并/废弃的历史平级技能目录与软链，验证一键安装会自动清理
+  const deprecatedSlugs = [
+    'happywan-clay-render',
+    'blender-clay-render',
+    'seed-audio-1-5-pe',
+    'video-translate',
+  ]
+  for (const slug of deprecatedSlugs) {
+    const legacyCanonicalDir = path.join(fakeHome, '.agents', 'skills', slug)
+    fs.mkdirSync(legacyCanonicalDir, { recursive: true })
+    fs.writeFileSync(path.join(legacyCanonicalDir, 'SKILL.md'), `legacy-${slug}`, 'utf8')
+    const legacyClaudeDir = path.join(fakeHome, '.claude', 'skills', slug)
+    fs.mkdirSync(path.dirname(legacyClaudeDir), { recursive: true })
+    fs.symlinkSync(legacyCanonicalDir, legacyClaudeDir)
+    const legacyGeminiDir = path.join(fakeHome, '.gemini', 'config', 'skills', slug)
+    fs.mkdirSync(path.dirname(legacyGeminiDir), { recursive: true })
+    // 故意在其中一个目标埋入悬空软链，验证 lstatSync + unlinkSync 不会静默漏删
+    fs.symlinkSync(
+      slug === 'video-translate' ? '/nonexistent/legacy-skill' : legacyCanonicalDir,
+      legacyGeminiDir,
+    )
+  }
+
   // 2. 一键安装（内置版）
   const installRes = await app.request('/api/v1/skills/external/install', {
     method: 'POST',
@@ -129,25 +154,46 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   assert.equal(installRes.status, 200)
   const installed = (await installRes.json() as any).data
   assert.equal(installed.source_used, 'bundled')
-  assert.ok(installed.installed_skills.includes('personal-drama-studio'))
-  assert.ok(installed.installed_skills.includes('blender-clay-render'))
-  assert.ok(installed.installed_skills.includes('video-translate'))
+  assert.deepEqual(installed.installed_skills, ['personal-drama-studio'])
+  const assertNotExistsViaLstat = (p: string) => {
+    assert.throws(() => fs.lstatSync(p), { code: 'ENOENT' }, `expected path/symlink removed: ${p}`)
+  }
+  for (const slug of deprecatedSlugs) {
+    assertNotExistsViaLstat(path.join(fakeHome, '.agents', 'skills', slug))
+    assertNotExistsViaLstat(path.join(fakeHome, '.claude', 'skills', slug))
+    assertNotExistsViaLstat(path.join(fakeHome, '.gemini', 'config', 'skills', slug))
+  }
 
-  // 校验规范目录、各检测到的 Agent 目录及全局 pds CLI
+  // 校验规范目录（含内部 references/ 与 scripts/）、各检测到的 Agent 目录及全局 pds CLI
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
-  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'video-translate', 'SKILL.md')), true)
+  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'video-translate.md')), true)
+  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'clay-3d-modeling.md')), true)
+  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'seed-audio-pe.md')), true)
+  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'scripts', 'clay_kit.py')), true)
+  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'scripts', 'render_blend_previs.py')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
-  assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'skills', 'video-translate', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.cursor', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
-  assert.equal(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'skills', 'video-translate', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeTuotuHome, 'bin', 'pds')), true)
   assert.equal(fs.existsSync(path.join(fakeTuotuHome, 'bin', 'pds.cmd')), true)
+  if (process.platform !== 'win32') {
+    const localBinPds = path.join(fakeHome, '.local', 'bin', 'pds')
+    assert.equal(installed.status.cli.local_bin_symlink, localBinPds)
+    assert.equal(fs.lstatSync(localBinPds).isSymbolicLink(), true)
+    const testEnv = {
+      ...process.env,
+      PATH: `${path.join(fakeHome, '.local', 'bin')}:${path.dirname(process.execPath)}:${process.env.PATH || ''}`,
+    }
+    const directSymHelp = execFileSync(localBinPds, ['help'], { encoding: 'utf8', env: testEnv })
+    assert.match(directSymHelp, /pds|doctor|storyboards/i)
+    const pathLookupHelp = execFileSync('pds', ['help'], { encoding: 'utf8', env: testEnv })
+    assert.match(pathLookupHelp, /pds|doctor|storyboards/i)
+  }
 
-  const vtSkill = installed.status.skills.find((s: any) => s.slug === 'video-translate')
-  assert.equal(vtSkill?.bundled_version, '1.7.0')
-  assert.equal(vtSkill?.installed_version, '1.7.0')
+  const pdsInstalledSkill = installed.status.skills.find((s: any) => s.slug === 'personal-drama-studio')
+  assert.equal(pdsInstalledSkill?.bundled_version, '2.1.1')
+  assert.equal(pdsInstalledSkill?.installed_version, '2.1.1')
   assert.equal(installed.status.skills.every((s: any) => s.status === 'up_to_date'), true)
   assert.equal(installed.status.cli.installed, true)
 
@@ -195,17 +241,17 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   assert.deepEqual(updated.installed_skills, ['personal-drama-studio'])
   assert.equal(updated.status.skills.every((s: any) => s.status === 'up_to_date'), true)
 
-  // 5. 本地版本号高于目标版本（2.0.0 > 1.2.0）→ 保持 up_to_date 且默认绝不降级；仅 force=true 时强制覆盖
+  // 5. 本地版本号高于目标版本（5.0.0 > 2.0.0）→ 保持 up_to_date 且默认绝不降级；仅 force=true 时强制覆盖
   fs.writeFileSync(
     installedSkillMd,
-    originalSkillMd.replace(/skill_version:\s*["']?[\d.]+["']?/, 'skill_version: "2.0.0"'),
+    originalSkillMd.replace(/skill_version:\s*["']?[\d.]+["']?/, 'skill_version: "5.0.0"'),
     'utf8',
   )
 
   const statusHigherRes = await app.request('/api/v1/skills/external/status')
   const stHigher = (await statusHigherRes.json() as any).data
   const pdsHigher = stHigher.skills.find((s: any) => s.slug === 'personal-drama-studio')
-  assert.equal(pdsHigher.installed_version, '2.0.0')
+  assert.equal(pdsHigher.installed_version, '5.0.0')
   assert.equal(pdsHigher.status, 'up_to_date')
 
   const noDowngradeRes = await app.request('/api/v1/skills/external/install', {
@@ -216,7 +262,7 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   const noDowngrade = (await noDowngradeRes.json() as any).data
   assert.equal(noDowngrade.installed_skills.length, 0)
   assert.ok(noDowngrade.skipped_skills.some((s: any) => s.slug === 'personal-drama-studio' && s.reason === 'local_newer'))
-  assert.ok(fs.readFileSync(installedSkillMd, 'utf8').includes('skill_version: "2.0.0"'))
+  assert.ok(fs.readFileSync(installedSkillMd, 'utf8').includes('skill_version: "5.0.0"'))
 
   // force=true 可显式强制重装回内置版本
   const forceRes = await app.request('/api/v1/skills/external/install', {
@@ -231,13 +277,12 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
     pdsSameVer.bundled_version,
   )
 
-  // 6. 模拟远程仓库：仅当本地版本低于远程仓库版本（1.5.0 < 1.6.0）时才标为需要更新并更新该技能
+  // 6. 模拟远程仓库：仅当本地版本低于远程仓库版本时才标为需要更新并更新该技能，升至最新后再次拉取自动跳过
   const fakeRemoteDir = path.join(tmpRoot, 'remote-skills')
   fs.cpSync(path.join(fakeHome, '.agents', 'skills'), fakeRemoteDir, { recursive: true })
   const currentLocalManifest = JSON.parse(
     fs.readFileSync(path.join(fakeHome, '.agents', 'skills', 'manifest.json'), 'utf8'),
   )
-  const blenderCurrentVer = currentLocalManifest.skills['blender-clay-render'].version
   const remotePdsMd = path.join(fakeRemoteDir, 'personal-drama-studio', 'SKILL.md')
   fs.writeFileSync(
     remotePdsMd,
@@ -265,13 +310,9 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
     assert.equal(remoteSt.remote.pack_version, '9.9.0')
 
     const remotePds = remoteSt.skills.find((s: any) => s.slug === 'personal-drama-studio')
-    const remoteBlender = remoteSt.skills.find((s: any) => s.slug === 'blender-clay-render')
     assert.equal(remotePds.remote_version, '9.9.0')
     assert.equal(remotePds.remote_update_available, true)
     assert.equal(remotePds.status, 'update_available')
-    assert.equal(remoteBlender.remote_version, blenderCurrentVer)
-    assert.equal(remoteBlender.remote_update_available, false)
-    assert.equal(remoteBlender.status, 'up_to_date')
 
     const ghInstallRes = await app.request('/api/v1/skills/external/install', {
       method: 'POST',
@@ -280,12 +321,21 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
     })
     const ghInstalled = (await ghInstallRes.json() as any).data
     assert.deepEqual(ghInstalled.installed_skills, ['personal-drama-studio'])
-    assert.ok(ghInstalled.skipped_skills.some((s: any) => s.slug === 'blender-clay-render' && s.reason === 'up_to_date'))
     assert.equal(
       ghInstalled.status.skills.find((s: any) => s.slug === 'personal-drama-studio')?.installed_version,
       '9.9.0',
     )
     assert.equal(ghInstalled.status.skills.every((s: any) => s.status === 'up_to_date'), true)
+
+    // 再次从远程拉取时，已在 9.9.0 应自动跳过并标为 up_to_date
+    const ghSkipRes = await app.request('/api/v1/skills/external/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'github' }),
+    })
+    const ghSkipped = (await ghSkipRes.json() as any).data
+    assert.equal(ghSkipped.installed_skills.length, 0)
+    assert.ok(ghSkipped.skipped_skills.some((s: any) => s.slug === 'personal-drama-studio' && s.reason === 'up_to_date'))
   } finally {
     delete process.env.EXTERNAL_SKILLS_REMOTE_DIR
   }
@@ -306,7 +356,7 @@ test('compareSkillVersions and isTargetSkillNewer enforce strict local < target 
 
 test('extractAgentSkillsFromTarGzBuffer handles >100 byte PAX paths and blocks path traversal', () => {
   const longPath =
-    'tuotu-drama-releases-main/.agents/skills/blender-clay-render/references/very-long-nested-directory-for-pax-header-testing/blender5-happywan-reference-extended.md'
+    'tuotu-drama-releases-main/.agents/skills/personal-drama-studio/references/very-long-nested-directory-for-pax-header-testing/blender5-happywan-reference-extended.md'
   assert.ok(longPath.length > 100)
 
   const gz = makePaxTarGz([
@@ -320,7 +370,7 @@ test('extractAgentSkillsFromTarGzBuffer handles >100 byte PAX paths and blocks p
   assert.equal(files.length, 1)
   assert.equal(
     fs.readFileSync(
-      path.join(outDir, 'blender-clay-render/references/very-long-nested-directory-for-pax-header-testing/blender5-happywan-reference-extended.md'),
+      path.join(outDir, 'personal-drama-studio/references/very-long-nested-directory-for-pax-header-testing/blender5-happywan-reference-extended.md'),
       'utf8',
     ),
     '# PAX Long Path OK\n',

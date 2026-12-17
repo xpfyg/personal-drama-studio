@@ -16,14 +16,23 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
+def _infer_fallback_data_dir() -> Path:
+    env_data = os.environ.get("HUOBAO_DATA_DIR", "").strip()
+    if env_data:
+        return Path(env_data)
+    for start in (Path.cwd().resolve(), Path(__file__).resolve().parent):
+        for cand in (start, *start.parents):
+            if (cand / "pds").is_file() and (cand / "backend").is_dir():
+                return cand / "data"
+    tuotu_home = Path(os.environ.get("TUOTU_HOME_DIR", "").strip() or (Path.home() / ".tuotu-drama"))
+    return tuotu_home / "data"
 
 
 def _resolve_tuotu_runtime() -> tuple[str, Path]:
     env_api = os.environ.get("PDS_API_URL", "").strip()
     env_data = os.environ.get("HUOBAO_DATA_DIR", "").strip()
     if env_api:
-        return env_api.rstrip("/"), (Path(env_data) if env_data else WORKSPACE_ROOT / "data")
+        return env_api.rstrip("/"), (Path(env_data) if env_data else _infer_fallback_data_dir())
 
     tuotu_home = Path(os.environ.get("TUOTU_HOME_DIR", "").strip() or (Path.home() / ".tuotu-drama"))
     manifest_path = tuotu_home / "runtime.json"
@@ -35,11 +44,11 @@ def _resolve_tuotu_runtime() -> tuple[str, Path]:
                 with urllib.request.urlopen(f"{api_url}/health", timeout=1.5) as resp:
                     if resp.status == 200:
                         data_dir_str = env_data or str(manifest.get("dataDir") or "").strip()
-                        return api_url, (Path(data_dir_str) if data_dir_str else WORKSPACE_ROOT / "data")
+                        return api_url, (Path(data_dir_str) if data_dir_str else _infer_fallback_data_dir())
         except Exception:
             pass
 
-    return "http://localhost:5679/api/v1", (Path(env_data) if env_data else WORKSPACE_ROOT / "data")
+    return "http://localhost:5679/api/v1", (Path(env_data) if env_data else _infer_fallback_data_dir())
 
 
 BASE_URL, DATA_DIR = _resolve_tuotu_runtime()
@@ -80,6 +89,34 @@ def http_json(method: str, path: str, body=None):
         raise RuntimeError(f"HTTP {e.code} on {method} {path}: {err_body}") from e
 
 
+def resolve_video_config_id(model_name: str, explicit_id: int | None) -> int | None:
+    if explicit_id is not None:
+        return explicit_id
+    try:
+        res = http_json("GET", "/ai-configs?service_type=video")
+        rows = res.get("data") if isinstance(res, dict) else res
+        if not isinstance(rows, list):
+            return None
+        active_rows = [r for r in rows if isinstance(r, dict) and (r.get("is_active") or r.get("isActive"))]
+        candidates = active_rows or [r for r in rows if isinstance(r, dict)]
+        target = model_name.strip().lower()
+        for cfg in candidates:
+            models = cfg.get("model")
+            if isinstance(models, list):
+                names = [str(m).strip().lower() for m in models]
+            elif isinstance(models, str):
+                names = [s.strip().lower() for s in models.split(",") if s.strip()]
+            else:
+                names = []
+            if target and target in names and cfg.get("id") is not None:
+                return int(cfg["id"])
+        if active_rows and active_rows[0].get("id") is not None:
+            return int(active_rows[0]["id"])
+    except Exception:
+        pass
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Submit Blender whitebox MP4 or still blocking PNG to HappyWan (happywan-prime)")
     parser.add_argument("--clay-video", type=Path, default=None, help="Optional path to rendered whitebox MP4 (controls motion/camera/cuts/timing)")
@@ -91,7 +128,7 @@ def main() -> None:
     parser.add_argument("--aspect-ratio", type=str, default="9:16", choices=["9:16", "16:9", "1:1", "3:4", "4:3"])
     parser.add_argument("--resolution", type=str, default="720P", choices=["480P", "720P", "1080P"])
     parser.add_argument("--model", type=str, default="happywan-prime")
-    parser.add_argument("--config-id", type=int, default=8)
+    parser.add_argument("--config-id", type=int, default=None, help="Optional AI service config ID (auto-discovered from active video configs when omitted)")
     parser.add_argument("--no-audio", action="store_true")
     parser.add_argument("--out", type=Path, default=None, help="Optional destination path to copy completed MP4")
     parser.add_argument("--timeout-min", type=float, default=18.0)
@@ -111,10 +148,10 @@ def main() -> None:
         staged_images.append(stage_into_static(args.clay_blocking, "images"))
     staged_images.extend(stage_into_static(p, "images") for p in args.ref_image)
 
+    resolved_config_id = resolve_video_config_id(args.model, args.config_id)
     payload = {
         "type": "video",
         "model": args.model,
-        "config_id": args.config_id,
         "duration": int(args.duration),
         "aspect_ratio": args.aspect_ratio,
         "resolution": args.resolution,
@@ -123,6 +160,8 @@ def main() -> None:
         "reference_image_urls": staged_images,
         "prompt": prompt_text,
     }
+    if resolved_config_id is not None:
+        payload["config_id"] = resolved_config_id
     if staged_video:
         payload["reference_video_urls"] = [staged_video]
 

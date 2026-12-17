@@ -95,19 +95,28 @@ HappyWan 单条生成素材通常长达 `12–22s` 并包含 `3–5` 个内部�
     {
       "shot_number": 2,
       "in_sec": 0.12,
-      "out_sec": 8.60,
+      "out_sec": 0.58,
       "speed": 1.0,
       "audio_lead_in_sec": 0.28,
       "transition_in": "cut",
+      "video_effect": "shake",
+      "effect_intensity": 0.6,
+      "qa_note": "J-Cut抢拍 + 0.46s拍桌撞击微震窗口（严格 ≤1.0s）"
+    },
+    {
+      "shot_number": 2,
+      "in_sec": 0.58,
+      "out_sec": 8.60,
+      "speed": 1.0,
+      "transition_in": "cut",
+      "video_effect": "none",
       "keyframes": [
         {"offset": 0.00, "scale": 1.00, "x": 0, "y": 0},
         {"offset": 0.50, "scale": 1.00, "x": 0, "y": 0},
         {"offset": 0.65, "scale": 1.26, "x": 0, "y": -4},
         {"offset": 1.00, "scale": 1.26, "x": 0, "y": -4}
       ],
-      "video_effect": "shake",
-      "effect_intensity": 0.6,
-      "qa_note": "J-Cut抢拍 + 后期重音急推定格"
+      "qa_note": "紧接显式恢复 video_effect: none + 后期重音急推定格"
     },
     {
       "shot_number": 6,

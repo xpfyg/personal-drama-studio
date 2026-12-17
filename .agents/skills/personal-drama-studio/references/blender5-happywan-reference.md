@@ -70,14 +70,14 @@
 ---
 
 ## 5. 批量渲染前 9:16 竖屏视锥自动预检脚本（2 秒防出画）
-在启动多集 EEVEE GPU 批量渲染前，先在 CPU 无头跑一次 `world_to_camera_view` 预检，立即定位双人同框被左右裁切的机位：
+`render_blend_previs.py` 渲染单镜时已跨平台自动执行 `ck.check_vertical_framing(scene)`；如需在启动多集 EEVEE GPU 批量渲染前对已有 `.blend` 目录做 CPU 无头批量预检，可将下方 `<BLENDER_BIN>` 替换为本机 Blender 可执行路径（由 `render_blend_previs.py --check` 返回的 `blender_bin`，如 macOS `/Applications/Blender.app/Contents/MacOS/Blender`、Windows `"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"`）：
 
 ```bash
-/Applications/Blender.app/Contents/MacOS/Blender --background --python-expr '
+"<BLENDER_BIN>" --background --python-expr '
 import bpy, glob, os
 from mathutils import Vector
 from bpy_extras.object_utils import world_to_camera_view
-for bpath in sorted(glob.glob("clay-previs/<project>-v1/*.blend")):
+for bpath in sorted(glob.glob("clay-previs/ep-<epId>/*.blend")):
     bpy.ops.wm.open_mainfile(filepath=bpath)
     scene = bpy.context.scene
     pawns = [o for o in bpy.data.objects if o.name.endswith("_Root") and o.type == "EMPTY" and o.parent is None]

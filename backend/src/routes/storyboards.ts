@@ -729,6 +729,11 @@ app.post('/:id/prelay-audio', async (c) => {
   const includeBgm = Boolean(body?.include_bgm ?? body?.includeBgm)
   const rawBgmStyle = body?.bgm_style ?? body?.bgmStyle
   const bgmStyle = typeof rawBgmStyle === 'string' && rawBgmStyle.trim() ? rawBgmStyle.trim() : undefined
+  const syncDuration = body?.sync_duration === false || body?.syncDuration === false ? false : true
+  const rawTailPad = body?.tail_pad_sec ?? body?.tailPadSec
+  const tailPadSec = rawTailPad !== undefined && rawTailPad !== null && rawTailPad !== '' && Number.isFinite(Number(rawTailPad))
+    ? Number(rawTailPad)
+    : undefined
   try {
     const result = await generateStoryboardPrelayAudio(id, {
       mode,
@@ -737,6 +742,8 @@ app.post('/:id/prelay-audio', async (c) => {
       speechRate,
       includeBgm,
       bgmStyle,
+      syncDuration,
+      tailPadSec,
     })
     return success(c, result)
   } catch (err: any) {

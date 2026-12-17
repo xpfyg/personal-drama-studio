@@ -172,12 +172,11 @@ flowchart LR
 如果你的电脑已安装 Node.js，也可以直接通过标准 Agent Skills CLI 从本仓库一键安装或更新：
 
 ```bash
-# 全局一键安装全部工作台技能（自动识别本机 Claude Code / Codex / Cursor / Antigravity 等）
+# 全局一键安装工作台统一技能包（自动识别本机 Claude Code / Codex / Cursor / Antigravity 等）
 npx skills add xpfyg/tuotu-drama-releases -g -y
 
-# 仅安装指定技能（例如工作台全流程接管或出海视频翻译技能）
+# 或显式指定技能名安装
 npx skills add xpfyg/tuotu-drama-releases --skill personal-drama-studio -g -y
-npx skills add xpfyg/tuotu-drama-releases --skill video-translate -g -y
 
 # 后续一键更新至最新版本
 npx skills update -y
@@ -198,17 +197,17 @@ pds models --type video --verify --only-available --json
 pds translate run --file "/path/to/ep1.mp4" --lang en,es --erase off --json
 ```
 
-### 包含技能一览
+### 技能包结构一览（单包渐进式披露）
 
-本仓库 `.agents/skills` 会随每次新版本发布自动同步更新：
+本仓库 `.agents/skills` 采用**单一主技能包 `personal-drama-studio`**，随每次新版本发布自动同步更新；Agent 根据用户意图按需读取内部 `references/` 与 `scripts/`，做原创短剧与做视频翻译互不干扰、零冗余上下文：
 
-| 技能 ID | 用途说明 |
-| --- | --- |
-| `personal-drama-studio` | 全程接管「拓途短剧工作台」短剧生产、资产定妆、角色音色绑定、分镜/视频生成、Contact Sheet 质检、BGM 配乐与 FFmpeg 精剪成片 CLI 工作流 |
-| `video-translate` | 接管「拓途短剧工作台」独立视频翻译与多语种字幕 CLI 工作流（`pds translate`）：SeedAudio 1.5 官方直连/中转站双线路原片直传克隆配音、13 语种出海译制、全剧术语表人名确认、双路线可选硬字幕无痕擦除（路线 A 笔画无痕 / 路线 B 免 Python 独立 ONNX 引擎）与单/双语 MP4 及 SRT/ASS 导出 |
-| `blender-clay-render` | 外部 Agent 专属：先调 SeedAudio 1.5 原声先行（`pds storyboards prelay-audio`），再直连本地 Blender 5.x 无头构建可编辑 `.blend` 3D 白模预演、一步合流有声 MP4 与复查接触表并上传工作台 |
-| `happywan-clay-render` | 面向视频生成的白模预演（Clay Render）色彩编码、空间布局、运动事件与镜头设计规范 |
-| `seed-audio-1-5-pe` | SeedAudio 1.5 音频/配音/音效/分轨提示词优化规范 |
+| 入口 / 内置模块 | 路径 | 用途说明 |
+| --- | --- | --- |
+| **统一主技能入口** | `personal-drama-studio/SKILL.md` | 轻量意图路由与总控编排：自动区分「原创短剧全流程 / 独立视频翻译出海 / 单点专项任务」，两道核心人工审阅卡点（① 资产与分镜定妆 → ② 整集音频 + 3D 规划 + 白模合片 → 实拍成片） |
+| **整集音频提示词规范** | `references/seed-audio-pe.md`（及 `seed-audio-*.md`） | SeedAudio 1.5 整集/分镜音频、对白表演、物理拟音、配乐与分轨提示词优化规范 |
+| **3D 空间规划与本地白模建模** | `references/clay-3d-modeling.md` + `scripts/` | 基于整集音频与分镜输出《全集 3D 空间/站位/运镜规划单》（同场景共享底座、动静智能分流），由本地 Blender 5.x 按低模精度预算（`≤25 Mesh`）输出有声白模视频或 `--still` 单帧白模站位图 |
+| **成片快剪 NLE 规范** | `references/short-drama-fast-edit.md` | 短剧剪辑台极窄气口、J-Cut、情绪 BGM 抽空与结尾钩子保护规范 |
+| **独立视频翻译与多语种字幕** | `references/video-translate.md` | 接管工作台 `pds translate` CLI：SeedAudio 1.5 官方直连/中转站双线路原片直传克隆配音、13 语种出海译制、全剧术语表人名确认、双路线可选硬字幕无痕擦除（路线 A 笔画无痕 / 路线 B 免 Python 独立 ONNX 引擎）与单/双语 MP4 及 SRT/ASS 导出 |
 
 ---
 

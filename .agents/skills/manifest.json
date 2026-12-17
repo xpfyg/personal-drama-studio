@@ -1,26 +1,10 @@
 {
   "schema_version": 1,
-  "pack_version": "1.7.0",
+  "pack_version": "2.1.1",
   "skills": {
-    "blender-clay-render": {
-      "name": "blender-clay-render",
-      "version": "1.4.0"
-    },
-    "happywan-clay-render": {
-      "name": "happywan-clay-render",
-      "version": "0.8.0"
-    },
     "personal-drama-studio": {
       "name": "personal-drama-studio",
-      "version": "1.6.1"
-    },
-    "seed-audio-1-5-pe": {
-      "name": "seed-audio-1-5-pe",
-      "version": "0.0.1"
-    },
-    "video-translate": {
-      "name": "video-translate",
-      "version": "1.7.0"
+      "version": "2.1.1"
     }
   }
 }

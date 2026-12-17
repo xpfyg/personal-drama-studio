@@ -258,6 +258,7 @@ export function isPureTitleCardStoryboard(
 
 function loadClayRenderSkillText(): string {
   const candidates = [
+    path.resolve(__dirname, '../../../.agents/skills/personal-drama-studio/references/clay-3d-modeling.md'),
     path.join(WORKSPACE_DIR, 'skills', 'library', 'happywan-clay-render', 'SKILL.md'),
     path.resolve(__dirname, '../../workspace/skills/library/happywan-clay-render/SKILL.md'),
   ]
@@ -3104,24 +3105,6 @@ export async function mergeEpisodeClayAnimatic(
     .where(and(eq(schema.storyboards.episodeId, episodeId), isNull(schema.storyboards.deletedAt)))
     .orderBy(asc(schema.storyboards.storyboardNumber), asc(schema.storyboards.id))
 
-  const clips: Array<{ absPath: string; duration: number; hasAudio: boolean }> = []
-  for (const row of rows) {
-    const rawUrl = String(row.clayVideoUrl || '').trim()
-    if (!rawUrl) continue
-    const absPath = resolveLocalMediaAbsPath(rawUrl)
-    if (absPath && fs.existsSync(absPath)) {
-      const info = await probeMediaAudioInfo(absPath)
-      clips.push({
-        absPath,
-        duration: info.durationSec > 0 ? info.durationSec : Math.max(1, Number(row.duration) || 8),
-        hasAudio: info.hasAudio,
-      })
-    }
-  }
-  if (!clips.length) {
-    throw new Error('当前集还没有可拼接的 3D 白模预演视频，请先运行「全集白模预演」')
-  }
-
   const outDir = path.join(STORAGE_ROOT, 'videos')
   await fsp.mkdir(outDir, { recursive: true })
   const withBgm = Boolean(options?.withBgm)
@@ -3129,13 +3112,76 @@ export async function mergeEpisodeClayAnimatic(
   const outAbs = path.join(outDir, outFilename)
   const relUrl = `static/videos/${outFilename}`
 
-  const anyHasAudio = clips.some(c => c.hasAudio)
-  const allHaveAudio = clips.every(c => c.hasAudio)
   const tempWorkDir = path.join(os.tmpdir(), `clay-animatic-work-${episodeId}-${uuid().slice(0, 8)}`)
   await fsp.mkdir(tempWorkDir, { recursive: true })
 
   let baseAnimaticAbs = withBgm ? path.join(tempWorkDir, 'base-animatic.mp4') : outAbs
   try {
+    const clips: Array<{ absPath: string; duration: number; hasAudio: boolean }> = []
+    for (const row of rows) {
+      const rawUrl = String(row.clayVideoUrl || '').trim()
+      if (rawUrl) {
+        const absPath = resolveLocalMediaAbsPath(rawUrl)
+        if (absPath && fs.existsSync(absPath)) {
+          const info = await probeMediaAudioInfo(absPath)
+          clips.push({
+            absPath,
+            duration: info.durationSec > 0 ? info.durationSec : Math.max(1, Number(row.duration) || 8),
+            hasAudio: info.hasAudio,
+          })
+          continue
+        }
+      }
+
+      // 动静混排兜底：分镜未绑定动态白模视频、但绑定了单帧「白模站位图」时，用站位图 + 该镜原声合成审片片段
+      const rawBlocking = String(row.blockingImage || '').trim()
+      if (rawBlocking) {
+        const absImg = resolveLocalMediaAbsPath(rawBlocking)
+        if (absImg && fs.existsSync(absImg)) {
+          let metaAudioUrl = ''
+          if (row.claySceneJson) {
+            try {
+              const parsed = JSON.parse(row.claySceneJson)
+              metaAudioUrl = String(parsed?.blocking_audio_url || parsed?.prelay_audio_url || '').trim()
+            } catch { /* ignore */ }
+          }
+          const absAudio = metaAudioUrl ? resolveLocalMediaAbsPath(metaAudioUrl) : null
+          const hasValidAudio = Boolean(absAudio && fs.existsSync(absAudio))
+          let clipDur = Math.max(2, Number(row.duration) || 5)
+          if (hasValidAudio && absAudio) {
+            const aInfo = await probeMediaAudioInfo(absAudio)
+            if (aInfo.durationSec > 0) clipDur = Math.max(aInfo.durationSec, Number(row.duration) || aInfo.durationSec)
+          }
+          const stillMp4 = path.join(tempWorkDir, `blocking-shot-${row.storyboardNumber}-${row.id}.mp4`)
+          if (hasValidAudio && absAudio) {
+            await runFfmpegArgs([
+              '-y', '-loop', '1', '-i', absImg,
+              '-i', absAudio,
+              '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+              '-t', clipDur.toFixed(3),
+              '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-r', '24',
+              '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
+              '-shortest', stillMp4,
+            ])
+          } else {
+            await runFfmpegArgs([
+              '-y', '-loop', '1', '-i', absImg,
+              '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+              '-t', clipDur.toFixed(3),
+              '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-r', '24',
+              '-an', stillMp4,
+            ])
+          }
+          clips.push({ absPath: stillMp4, duration: clipDur, hasAudio: hasValidAudio })
+        }
+      }
+    }
+    if (!clips.length) {
+      throw new Error('当前集还没有可拼接的 3D 白模预演视频或白模站位图，请先制作并上传白模预演')
+    }
+
+    const anyHasAudio = clips.some(c => c.hasAudio)
+    const allHaveAudio = clips.every(c => c.hasAudio)
     const concatPaths: string[] = []
     if (anyHasAudio && !allHaveAudio) {
       // 混合了有声与无声白模：给无声片段补齐 48kHz 立体声静音轨，防止 concat 丢失音轨

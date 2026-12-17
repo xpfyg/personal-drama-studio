@@ -18,6 +18,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export const DEFAULT_RELEASE_SKILLS_REPO = 'xpfyg/tuotu-drama-releases'
 
+/** 已合并/下线的历史外部技能目录：一键安装/更新时自动清理本机遗留副本与软链 */
+export const DEPRECATED_EXTERNAL_SKILL_SLUGS = [
+  'happywan-clay-render',
+  'blender-clay-render',
+  'seed-audio-1-5-pe',
+  'video-translate',
+] as const
+
 export interface ExternalAgentDef {
   id: string
   name: string
@@ -797,6 +805,20 @@ async function fetchRemoteAgentSkillsToTemp(repo: string): Promise<string> {
   }
 }
 
+function removePathOrSymlinkSync(targetPath: string): boolean {
+  try {
+    const st = fs.lstatSync(targetPath)
+    if (st.isSymbolicLink() || st.isFile()) {
+      fs.unlinkSync(targetPath)
+    } else {
+      fs.rmSync(targetPath, { recursive: true, force: true })
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 function copySkillDirClean(srcDir: string, destDir: string): void {
   fs.rmSync(destDir, { recursive: true, force: true })
   fs.mkdirSync(path.dirname(destDir), { recursive: true })
@@ -809,13 +831,8 @@ function copySkillDirClean(srcDir: string, destDir: string): void {
 
 function linkOrCopySkillToAgent(canonicalSkillDir: string, agentSkillDir: string): 'symlink' | 'copy' {
   fs.mkdirSync(path.dirname(agentSkillDir), { recursive: true })
-  try {
-    // 即使目标为悬空软链接，lstatSync 也能识别并清理，防止 EEXIST
-    fs.lstatSync(agentSkillDir)
-    fs.rmSync(agentSkillDir, { recursive: true, force: true })
-  } catch {
-    // not exists
-  }
+  // 即使目标为悬空软链接，removePathOrSymlinkSync 也能通过 lstatSync + unlinkSync 彻底清理，防止 EEXIST
+  removePathOrSymlinkSync(agentSkillDir)
   try {
     if (process.platform === 'win32') {
       fs.symlinkSync(canonicalSkillDir, agentSkillDir, 'junction')
@@ -856,7 +873,14 @@ export function installPdsCliWrapper(): { pdsPath: string; pdsCmdPath: string; b
     const posixScript = [
       '#!/usr/bin/env sh',
       'set -eu',
-      'SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
+      'SOURCE="$0"',
+      'case "$SOURCE" in */*) ;; *) SOURCE="$(command -v -- "$SOURCE" 2>/dev/null || printf \'%s\' "$SOURCE")" ;; esac',
+      'while [ -L "$SOURCE" ]; do',
+      '  SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "$SOURCE")" && pwd)"',
+      '  SOURCE="$(readlink "$SOURCE")"',
+      '  case "$SOURCE" in /*) ;; *) SOURCE="$SCRIPT_DIR/$SOURCE" ;; esac',
+      'done',
+      'SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "$SOURCE")" && pwd)"',
       'PDS_BUNDLE="$SCRIPT_DIR/pds.mjs"',
       'if command -v node >/dev/null 2>&1; then',
       '  exec node "$PDS_BUNDLE" "$@"',
@@ -956,10 +980,7 @@ export function installPdsCliWrapper(): { pdsPath: string; pdsCmdPath: string; b
       const localBinDir = path.join(getExternalSkillsHomeDir(), '.local', 'bin')
       fs.mkdirSync(localBinDir, { recursive: true })
       const linkPath = path.join(localBinDir, 'pds')
-      try {
-        fs.lstatSync(linkPath)
-        fs.rmSync(linkPath, { force: true })
-      } catch { /* ignore */ }
+      removePathOrSymlinkSync(linkPath)
       fs.symlinkSync(pdsPath, linkPath)
       localBinSymlink = linkPath
     } catch {
@@ -1174,6 +1195,7 @@ export async function installExternalAgentSkills(opts: InstallExternalSkillsOpti
     const skippedSkills: SkippedExternalSkillItem[] = []
     let allRelevantSlugs: string[] = []
 
+    let removedDeprecatedCanonical = false
     if (skippedByManifestFastPath) {
       skippedSkills.push(...skippedByManifestFastPath)
       allRelevantSlugs = skippedByManifestFastPath.map((s) => s.slug)
@@ -1212,6 +1234,16 @@ export async function installExternalAgentSkills(opts: InstallExternalSkillsOpti
           })
         }
       }
+    }
+
+    // 1b. 自动清理已合并/废弃的旧技能目录（无论是否命中 fast-path 均清理，避免历史平级目录残留）
+    for (const deprecatedSlug of DEPRECATED_EXTERNAL_SKILL_SLUGS) {
+      const staleCanonical = path.join(canonicalDir, deprecatedSlug)
+      if (removePathOrSymlinkSync(staleCanonical)) {
+        removedDeprecatedCanonical = true
+      }
+    }
+    if (!skippedByManifestFastPath || removedDeprecatedCanonical) {
       writeCanonicalManifest(canonicalDir)
     }
 
@@ -1224,6 +1256,10 @@ export async function installExternalAgentSkills(opts: InstallExternalSkillsOpti
       if (def.isCanonical) {
         syncedAgents.push({ id: def.id, name: def.name, skills_dir: skillsDir, mode: 'canonical' })
         continue
+      }
+      for (const deprecatedSlug of DEPRECATED_EXTERNAL_SKILL_SLUGS) {
+        const staleAgentSkill = path.join(skillsDir, deprecatedSlug)
+        removePathOrSymlinkSync(staleAgentSkill)
       }
       const hasExisting = allRelevantSlugs.some((slug) => fs.existsSync(path.join(skillsDir, slug)))
       const shouldSync = explicitAgents

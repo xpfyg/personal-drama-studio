@@ -2098,12 +2098,12 @@ function printHelp() {
   storyboards rewrite-prompts --episode <id> [--shots 1,3] [--vision-model <m>]
                                                由多模态视觉模型同时读取多格故事板图+资产参考图，重写高密度 video_prompt
   storyboards update <storyboardId> [--image-prompt "..."] [--video-prompt "..."] [--duration 5]
-  storyboards prelay-audio [<storyboardId>] [--episode <epId> [--shot <shotNum>]] [--speech-rate 1.3] [--with-bgm --bgm-style auto|warm|tense|melancholy|kinetic|<自定义>] [--ref-chars "角色A,角色B"] [--prompt-file <txt>] [--out-dir <dir>]
-                                               外部 Agent 原声先行：调用 SeedAudio 1.5 先生成母带 WAV + 字幕时间戳，再驱动本地 Blender 白模
+  storyboards prelay-audio [<storyboardId>] [--episode <epId> [--shot <shotNum>]] [--prompts-file <jsonPath>] [--speech-rate 1.3] [--tail-pad 0.6] [--keep-duration] [--with-bgm --bgm-style auto|warm|tense|melancholy|kinetic|<自定义>] [--ref-chars "角色A,角色B"] [--prompt-file <txt>] [--out-dir <dir>]
+                                               外部 Agent 原声先行：按 references/seed-audio-pe.md 写好整集/单镜提示词并批量生成母带 WAV、整集连播试听版与字幕时间戳，自动反写分镜真实秒数
   storyboards upload-clay [<storyboardId>] --file <mp4Path> [--episode <epId> --shot <shotNum>] [--blend <blendPath>] [--sheet <pngPath>] [--legend '<json>'] [--summary "..."] [--sync-prompt] [--keep-duration]
                                                上传本地外部制作好的 3D 白模预演（MP4 + 可选 .blend 工程）并绑定到指定分镜
-  storyboards upload-blocking [<storyboardId>] --file <pngPath> [--episode <epId> --shot <shotNum>]
-                                               上传本地单帧「白模站位图」（PNG/JPG）并绑定到分镜 blocking_image（供 @白模站位图 引用）
+  storyboards upload-blocking [<storyboardId>] --file <pngPath> [--episode <epId> --shot <shotNum>] [--audio <wavPath>] [--duration <sec>]
+                                               上传本地单帧「白模站位图」（PNG/JPG，可选附带原声 WAV 参与整集预演合片）并绑定到分镜 blocking_image（供 @白模站位图 引用）
   shots generate-storyboards --episode <id> [--shots 1,3] [--no-prev-tail] [--with-blocking] [--rewrite-prompt] [--force] [--wait]
                                                按需生成图1 电影多格叙事故事板（默认自动参考上一镜尾帧+全量绑定多参，不自动覆写视频词）
   shots generate-blocking --episode <id> [--shots 2,5] [--no-prev-tail] [--auto-storyboard] [--wait]
@@ -2418,6 +2418,12 @@ async function main() {
         ? refCharsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
         : undefined
       const speechRate = flagNum(flags, 'speech-rate')
+      const tailPadSec = flagNum(flags, 'tail-pad')
+      const syncDuration = !flagBool(flags, 'keep-duration')
+      const promptsFile = flagStr(flags, 'prompts-file')
+      const shotPrompts = promptsFile
+        ? JSON.parse(fs.readFileSync(path.resolve(promptsFile), 'utf8'))
+        : undefined
       const includeBgm = flagBool(flags, 'with-bgm') && !flagBool(flags, 'no-bgm')
       const bgmStyle = flagStr(flags, 'bgm-style')
       const outDirRaw = flagStr(flags, 'out-dir')
@@ -2461,6 +2467,8 @@ async function main() {
           ...(includeBgm ? { include_bgm: true } : {}),
           ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
           ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+          ...(tailPadSec !== undefined ? { tail_pad_sec: tailPadSec } : {}),
+          sync_duration: syncDuration,
           ...(customPrompt ? { prompt: customPrompt } : {}),
           ...(referenceCharacters?.length ? { reference_characters: referenceCharacters } : {}),
         }, 300_000)
@@ -2476,6 +2484,9 @@ async function main() {
           ...(includeBgm ? { include_bgm: true } : {}),
           ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
           ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+          ...(tailPadSec !== undefined ? { tail_pad_sec: tailPadSec } : {}),
+          sync_duration: syncDuration,
+          ...(shotPrompts !== undefined ? { shot_prompts: shotPrompts } : {}),
         }, 600_000)
         if (outDirRaw && Array.isArray(res?.items)) {
           const outDir = path.resolve(outDirRaw)
@@ -2483,17 +2494,24 @@ async function main() {
             storyboard_id: it.storyboard_id,
             storyboard_number: it.storyboard_number,
             duration_sec: it.duration_sec,
+            synced_storyboard_duration: it.synced_storyboard_duration,
             ...writeItemArtifacts(outDir, it),
           }))
+          let episodePreviewPath: string | null = null
+          if (res.abs_episode_audio_path && fs.existsSync(res.abs_episode_audio_path)) {
+            episodePreviewPath = path.join(outDir, 'episode_audio_preview.wav')
+            fs.copyFileSync(res.abs_episode_audio_path, episodePreviewPath)
+          }
           fs.writeFileSync(path.join(outDir, 'prelay_manifest.json'), JSON.stringify({
             episode_id: epId,
             total_duration_sec: res.total_duration_sec,
             speech_rate: res.speech_rate,
             has_bgm: res.has_bgm,
             bgm_style: res.bgm_style ?? null,
+            episode_audio_preview: episodePreviewPath,
             items: savedItems,
           }, null, 2), 'utf8')
-          output = { ...res, out_dir: outDir, saved_items: savedItems }
+          output = { ...res, out_dir: outDir, episode_audio_preview: episodePreviewPath, saved_items: savedItems }
         } else {
           output = res
         }
@@ -2553,12 +2571,38 @@ async function main() {
       if (!fs.existsSync(absImg)) throw new Error(`白模站位图文件不存在: ${absImg}`)
       const uploaded = await client.uploadMultipartFile<{ url: string; path: string }>('/upload/image', absImg, 'file', 60_000)
       if (!uploaded?.url) throw new Error('上传白模站位图失败：未返回图片 URL')
-      const updated = await client.request<any>('PUT', `/storyboards/${sbId}`, {
+      const updateBody: Record<string, any> = {
         blocking_image: uploaded.url,
-      })
+      }
+      const durationOverride = flagNum(flags, 'duration')
+      if (durationOverride !== undefined && durationOverride > 0) {
+        updateBody.duration = Math.ceil(durationOverride)
+      }
+      const audioRaw = flagStr(flags, 'audio')
+      let uploadedAudioUrl: string | undefined
+      if (audioRaw) {
+        const absAudio = path.resolve(audioRaw)
+        if (!fs.existsSync(absAudio)) throw new Error(`白模站位音频文件不存在: ${absAudio}`)
+        const upAudio = await client.uploadMultipartFile<{ url: string; path: string }>('/upload/audio', absAudio, 'file', 60_000)
+        if (upAudio?.url) {
+          uploadedAudioUrl = upAudio.url
+          let existingMeta: Record<string, any> = {}
+          try {
+            const curSb = await client.request<any>('GET', `/storyboards/${sbId}`)
+            if (curSb?.clay_scene_json) {
+              const parsed = JSON.parse(curSb.clay_scene_json)
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existingMeta = parsed
+            }
+          } catch { /* ignore */ }
+          existingMeta.blocking_audio_url = upAudio.url
+          updateBody.clay_scene_json = JSON.stringify(existingMeta)
+        }
+      }
+      const updated = await client.request<any>('PUT', `/storyboards/${sbId}`, updateBody)
       output = {
         storyboard_id: sbId,
         blocking_image: uploaded.url,
+        ...(uploadedAudioUrl ? { blocking_audio_url: uploadedAudioUrl } : {}),
         storyboard: updated,
       }
     } else if (sub === 'dub-clay') {
@@ -2804,6 +2848,12 @@ async function main() {
         ? refCharsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
         : undefined
       const speechRate = flagNum(flags, 'speech-rate')
+      const tailPadSec = flagNum(flags, 'tail-pad')
+      const syncDuration = !flagBool(flags, 'keep-duration')
+      const promptsFile = flagStr(flags, 'prompts-file')
+      const shotPrompts = promptsFile
+        ? JSON.parse(fs.readFileSync(path.resolve(promptsFile), 'utf8'))
+        : undefined
       const includeBgm = flagBool(flags, 'with-bgm') && !flagBool(flags, 'no-bgm')
       const bgmStyle = flagStr(flags, 'bgm-style')
       const outDirRaw = flagStr(flags, 'out-dir')
@@ -2847,6 +2897,8 @@ async function main() {
           ...(includeBgm ? { include_bgm: true } : {}),
           ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
           ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+          ...(tailPadSec !== undefined ? { tail_pad_sec: tailPadSec } : {}),
+          sync_duration: syncDuration,
           ...(customPrompt ? { prompt: customPrompt } : {}),
           ...(referenceCharacters?.length ? { reference_characters: referenceCharacters } : {}),
         }, 300_000)
@@ -2862,6 +2914,9 @@ async function main() {
           ...(includeBgm ? { include_bgm: true } : {}),
           ...(bgmStyle ? { bgm_style: bgmStyle } : {}),
           ...(speechRate !== undefined ? { speech_rate: speechRate } : {}),
+          ...(tailPadSec !== undefined ? { tail_pad_sec: tailPadSec } : {}),
+          sync_duration: syncDuration,
+          ...(shotPrompts !== undefined ? { shot_prompts: shotPrompts } : {}),
         }, 600_000)
         if (outDirRaw && Array.isArray(res?.items)) {
           const outDir = path.resolve(outDirRaw)
@@ -2869,17 +2924,24 @@ async function main() {
             storyboard_id: it.storyboard_id,
             storyboard_number: it.storyboard_number,
             duration_sec: it.duration_sec,
+            synced_storyboard_duration: it.synced_storyboard_duration,
             ...writeItemArtifacts(outDir, it),
           }))
+          let episodePreviewPath: string | null = null
+          if (res.abs_episode_audio_path && fs.existsSync(res.abs_episode_audio_path)) {
+            episodePreviewPath = path.join(outDir, 'episode_audio_preview.wav')
+            fs.copyFileSync(res.abs_episode_audio_path, episodePreviewPath)
+          }
           fs.writeFileSync(path.join(outDir, 'prelay_manifest.json'), JSON.stringify({
             episode_id: epId,
             total_duration_sec: res.total_duration_sec,
             speech_rate: res.speech_rate,
             has_bgm: res.has_bgm,
             bgm_style: res.bgm_style ?? null,
+            episode_audio_preview: episodePreviewPath,
             items: savedItems,
           }, null, 2), 'utf8')
-          output = { ...res, out_dir: outDir, saved_items: savedItems }
+          output = { ...res, out_dir: outDir, episode_audio_preview: episodePreviewPath, saved_items: savedItems }
         } else {
           output = res
         }
@@ -2939,12 +3001,38 @@ async function main() {
       if (!fs.existsSync(absImg)) throw new Error(`白模站位图文件不存在: ${absImg}`)
       const uploaded = await client.uploadMultipartFile<{ url: string; path: string }>('/upload/image', absImg, 'file', 60_000)
       if (!uploaded?.url) throw new Error('上传白模站位图失败：未返回图片 URL')
-      const updated = await client.request<any>('PUT', `/storyboards/${sbId}`, {
+      const updateBody: Record<string, any> = {
         blocking_image: uploaded.url,
-      })
+      }
+      const durationOverride = flagNum(flags, 'duration')
+      if (durationOverride !== undefined && durationOverride > 0) {
+        updateBody.duration = Math.ceil(durationOverride)
+      }
+      const audioRaw = flagStr(flags, 'audio')
+      let uploadedAudioUrl: string | undefined
+      if (audioRaw) {
+        const absAudio = path.resolve(audioRaw)
+        if (!fs.existsSync(absAudio)) throw new Error(`白模站位音频文件不存在: ${absAudio}`)
+        const upAudio = await client.uploadMultipartFile<{ url: string; path: string }>('/upload/audio', absAudio, 'file', 60_000)
+        if (upAudio?.url) {
+          uploadedAudioUrl = upAudio.url
+          let existingMeta: Record<string, any> = {}
+          try {
+            const curSb = await client.request<any>('GET', `/storyboards/${sbId}`)
+            if (curSb?.clay_scene_json) {
+              const parsed = JSON.parse(curSb.clay_scene_json)
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existingMeta = parsed
+            }
+          } catch { /* ignore */ }
+          existingMeta.blocking_audio_url = upAudio.url
+          updateBody.clay_scene_json = JSON.stringify(existingMeta)
+        }
+      }
+      const updated = await client.request<any>('PUT', `/storyboards/${sbId}`, updateBody)
       output = {
         storyboard_id: sbId,
         blocking_image: uploaded.url,
+        ...(uploadedAudioUrl ? { blocking_audio_url: uploadedAudioUrl } : {}),
         storyboard: updated,
       }
     } else if (sub === 'dub-clay') {

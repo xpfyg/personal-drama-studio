@@ -1,14 +1,3 @@
----
-name: video-translate
-description: >-
-  接管「拓途短剧工作台」(Tuotu Drama Studio) 的独立视频翻译与多语种字幕 CLI 工作流（`./pds translate`）。
-  当用户要求将已有短剧/电商/口播视频翻译配音为其他语种（英/西/日/韩/印尼/泰/越/葡/法/德/阿/俄/中等 13 语种）、
-  短剧出海多语种克隆译制（保留原片 BGM 与环境音效、免传字幕）、按需检测并擦除原片硬字幕、生成单语/双语烧录成片 MP4 或导出外挂 SRT/ASS 字幕时触发。
-  必须优先使用本地 `./pds translate ... --json` CLI，开干前先探测 SeedAudio 1.5 线路，主动向用户确认当前剧集的人名/称谓替换译法并录入「全剧术语表」（`./pds translate glossary`），同时确认剧集是否有硬字幕、是否需要擦除、选路线 A 还是路线 B，以及提醒用户先对比 3 秒擦除预览效果再决定。
-metadata:
-  skill_version: "1.7.0"
----
-
 # 拓途短剧工作台 · 视频翻译与多语种字幕手册（`./pds translate` CLI）
 
 本技能用于接管工作台内独立的 **「视频翻译与多语种字幕」**（`project_type = video_translate`）流水线，底层调用火山 **SeedAudio 1.5 (`doubao-seed-audio-1-5-261128`)** 原生 `dubbing_video` 视频翻配能力，直接输出多语种克隆配音成片 MP4 与高精度 SRT/ASS 字幕。

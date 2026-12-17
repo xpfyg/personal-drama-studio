@@ -326,8 +326,40 @@ app.post('/:id/prelay-audio', async (c) => {
   const storyboardIds = Array.isArray(rawSbIds)
     ? rawSbIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
     : undefined
+  const rawShotPrompts = body?.shot_prompts ?? body?.shotPrompts ?? body?.prompts
+  let shotPrompts: Record<string, any> | undefined
+  if (Array.isArray(rawShotPrompts)) {
+    shotPrompts = {}
+    for (const entry of rawShotPrompts) {
+      if (!entry || typeof entry !== 'object') continue
+      const key = entry.shot != null
+        ? String(entry.shot)
+        : entry.storyboard_number != null
+          ? String(entry.storyboard_number)
+          : entry.storyboard_id != null
+            ? `id:${entry.storyboard_id}`
+            : ''
+      if (key) shotPrompts[key] = entry
+    }
+  } else if (rawShotPrompts && typeof rawShotPrompts === 'object') {
+    shotPrompts = rawShotPrompts
+  }
+  const syncDuration = body?.sync_duration === false || body?.syncDuration === false ? false : true
+  const rawTailPad = body?.tail_pad_sec ?? body?.tailPadSec
+  const tailPadSec = rawTailPad !== undefined && rawTailPad !== null && rawTailPad !== '' && Number.isFinite(Number(rawTailPad))
+    ? Number(rawTailPad)
+    : undefined
   try {
-    const res = await generateEpisodePrelayAudio(id, { storyboardIds, mode, speechRate, includeBgm, bgmStyle })
+    const res = await generateEpisodePrelayAudio(id, {
+      storyboardIds,
+      mode,
+      speechRate,
+      includeBgm,
+      bgmStyle,
+      shotPrompts,
+      syncDuration,
+      tailPadSec,
+    })
     return success(c, res)
   } catch (err: any) {
     return badRequest(c, err?.message || '整集 SeedAudio 原声预录失败')
