@@ -168,6 +168,7 @@
 import { computed } from 'vue'
 import { Loader2 } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps<{
   imageViewer: { open: boolean; src: string; title: string }
@@ -186,7 +187,7 @@ const props = defineProps<{
   formatHistoryTime: (iso: string) => string
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   (e: 'closeImage'): void
   (e: 'closeShotPreview'): void
   (e: 'closeMergePreview'): void
@@ -196,6 +197,32 @@ defineEmits<{
   (e: 'confirmBatchVideos'): void
   (e: 'update:videoRenderMode', mode: 'sequential' | 'concurrent'): void
 }>()
+
+useDismissibleLayer({
+  open: () => Boolean(props.imageViewer?.open && props.imageViewer?.src),
+  priority: LAYER_PRIORITY.LIGHTBOX,
+  onDismiss: () => emit('closeImage'),
+})
+useDismissibleLayer({
+  open: () => Boolean(props.previewShot),
+  priority: LAYER_PRIORITY.LIGHTBOX,
+  onDismiss: () => emit('closeShotPreview'),
+})
+useDismissibleLayer({
+  open: () => Boolean(props.activeMerge),
+  priority: LAYER_PRIORITY.LIGHTBOX,
+  onDismiss: () => emit('closeMergePreview'),
+})
+useDismissibleLayer({
+  open: () => Boolean(props.assetCreate?.open),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!props.assetCreate?.saving) emit('closeAssetCreate') },
+})
+useDismissibleLayer({
+  open: () => Boolean(props.batchVideoConfirm?.open),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => emit('closeBatchConfirm'),
+})
 
 const { t, locale } = useI18n()
 const isZh = computed(() => String(locale.value || '').startsWith('zh'))

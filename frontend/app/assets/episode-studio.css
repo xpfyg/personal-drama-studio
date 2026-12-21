@@ -39,10 +39,13 @@
   justify-content: space-between;
   gap: 16px;
   background: var(--header-bg);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: var(--chrome-blur);
+  -webkit-backdrop-filter: var(--chrome-blur);
   border-bottom: 1px solid var(--border);
   z-index: 30;
+  transition:
+    padding-left var(--dur-3) var(--ease-standard),
+    padding-right var(--dur-3) var(--ease-standard);
 }
 
 /* Left: Back + Emblem + Drama Title + Episode Badge */
@@ -4717,9 +4720,9 @@ button.video-task-metric.on { box-shadow: 0 0 0 2px var(--accent); }
   flex-direction: column;
   background: var(--bg-0);
   border-left: 1px solid var(--border);
-  box-shadow: var(--shadow-panel);
+  box-shadow: var(--elev-3);
   overflow: hidden;
-  animation: taskDrawerIn 0.2s var(--ease-out);
+  animation: taskDrawerIn var(--dur-3) var(--ease-out);
 }
 @keyframes taskDrawerIn {
   from { transform: translateX(24px); opacity: 0; }
@@ -4730,7 +4733,10 @@ button.video-task-metric.on { box-shadow: 0 0 0 2px var(--accent); }
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 16px 20px;
+  padding: 14px 20px;
+  background: var(--header-bg);
+  backdrop-filter: var(--chrome-blur);
+  -webkit-backdrop-filter: var(--chrome-blur);
   border-bottom: 1px solid var(--border);
 }
 .task-drawer-head-actions { display: flex; align-items: center; gap: 6px; }
@@ -5261,4 +5267,51 @@ button.video-task-metric.on { box-shadow: 0 0 0 2px var(--accent); }
   padding: 2px 6px;
   font-size: 11px;
   height: 24px;
+}
+
+/* ===== Desktop Window Chrome Safe Areas (macOS traffic lights & Windows WCO) ===== */
+html[data-desktop] .studio-fullscreen .studio-topbar {
+  min-height: var(--titlebar-h);
+  padding-left: max(20px, calc(var(--safe-left) + var(--chrome-pad-x)));
+  padding-right: max(20px, calc(var(--safe-right) + var(--chrome-pad-x)));
+}
+html[data-desktop][data-ga-docked="true"] .studio-fullscreen .studio-topbar,
+html[data-desktop].assistant-docked .studio-fullscreen .studio-topbar {
+  padding-right: 20px;
+}
+@media (max-width: 1180px) {
+  html[data-desktop] .studio-fullscreen .studio-topbar {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+  html[data-desktop] .studio-fullscreen .studio-topbar-main {
+    padding-left: max(0px, calc(var(--safe-left) + var(--chrome-pad-x) - 20px));
+    padding-right: max(0px, calc(var(--safe-right) + var(--chrome-pad-x) - 20px));
+  }
+  html[data-desktop][data-ga-docked="true"] .studio-fullscreen .studio-topbar-main,
+  html[data-desktop].assistant-docked .studio-fullscreen .studio-topbar-main {
+    padding-right: 0;
+  }
+}
+html[data-desktop] .studio-fullscreen .task-drawer-head {
+  min-height: var(--titlebar-h);
+  padding-top: 8px;
+  padding-bottom: 8px;
+  padding-right: max(20px, calc(var(--safe-right) + 12px));
+}
+html[data-desktop] .studio-fullscreen .gen-task-row.is-pending {
+  position: relative;
+  overflow: hidden;
+}
+html[data-desktop] .studio-fullscreen .gen-task-row.is-pending::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, rgba(79, 70, 229, 0.05) 50%, transparent 100%);
+  animation: taskRowShimmer 1.6s linear infinite;
+}
+@keyframes taskRowShimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
 }

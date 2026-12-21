@@ -27,7 +27,13 @@
       <div class="floating-toolbar">
         <label class="search-pill">
           <Search :size="15" :stroke-width="1.8" class="search-icon" />
-          <input v-model.trim="searchKeyword" class="search-input" :placeholder="t('index.searchPlaceholder')" />
+          <input
+            v-model.trim="searchKeyword"
+            data-global-search
+            class="search-input"
+            :placeholder="t('index.searchPlaceholder')"
+          />
+          <kbd v-if="!searchKeyword" class="kbd-hint" aria-hidden="true">{{ searchShortcutLabel }}</kbd>
         </label>
 
         <div class="filter-pills">
@@ -231,12 +237,21 @@ import { dramaAPI, stylePresetAPI } from '~/composables/useApi'
 import { thumbOf, thumbFallback } from '~/composables/useMedia'
 import BaseSelect from '~/components/BaseSelect.vue'
 import { startTour, autoTour } from '~/composables/useTour'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
+import { formatShortcut } from '~/utils/shortcut'
 
 const { t, locale } = useI18n()
+const searchShortcutLabel = computed(() => formatShortcut('mod+k'))
 
 const dramas = ref([])
 const loading = ref(false)
 const showCreate = ref(false)
+
+useDismissibleLayer({
+  open: showCreate,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { showCreate.value = false },
+})
 const searchKeyword = ref('')
 const statusFilter = ref('all')
 const sortMode = ref('updated')
@@ -539,18 +554,21 @@ onMounted(() => setTimeout(() => autoTour('index', INDEX_TOUR, t), 600))
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 260px;
+  width: 268px;
   height: 36px;
-  padding: 0 12px;
-  border-radius: var(--radius);
+  padding: 0 10px 0 12px;
+  border-radius: var(--button-radius);
   background: var(--bg-0);
   border: 1px solid var(--border);
   flex-shrink: 0;
-  transition: border-color 0.16s, box-shadow 0.16s;
+  transition: border-color var(--dur-1) var(--ease-out), box-shadow var(--dur-1) var(--ease-out);
+}
+.search-pill:hover {
+  border-color: var(--border-hover);
 }
 .search-pill:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-bg);
+  box-shadow: var(--focus-ring);
 }
 .search-icon {
   color: var(--text-3);
@@ -572,7 +590,7 @@ onMounted(() => setTimeout(() => autoTour('index', INDEX_TOUR, t), 600))
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: var(--radius);
+  border-radius: var(--button-radius);
   background: var(--overlay-track);
   overflow-x: auto;
 }
@@ -582,20 +600,24 @@ onMounted(() => setTimeout(() => autoTour('index', INDEX_TOUR, t), 600))
   height: 30px;
   padding: 0 13px;
   border: none;
-  border-radius: calc(var(--radius) - 2px);
+  border-radius: calc(var(--button-radius) - 2px);
   background: transparent;
   color: var(--text-2);
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: 13px;
+  font-weight: var(--fw-medium);
   white-space: nowrap;
-  transition: all 0.16s var(--ease-out);
+  transition:
+    background-color var(--dur-2) var(--ease-standard),
+    color var(--dur-1) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-standard);
 }
 .filter-pill:hover { color: var(--text-0); }
+.filter-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .filter-pill.on {
   background: var(--seg-active-bg);
   color: var(--text-0);
-  font-weight: 650;
-  box-shadow: var(--shadow-xs);
+  font-weight: var(--fw-semibold);
+  box-shadow: var(--elev-1);
 }
 
 .sort-select-wrap {
@@ -617,21 +639,28 @@ onMounted(() => setTimeout(() => autoTour('index', INDEX_TOUR, t), 600))
   border-radius: var(--radius-lg);
   background: var(--surface-raised);
   border: 1px solid var(--border);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--elev-1);
   overflow: hidden;
   cursor: pointer;
-  animation: fadeUp 0.25s var(--ease-out) both;
-  transition: transform 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out), border-color 0.2s var(--ease-out);
+  animation: fadeUp var(--dur-3) var(--ease-out) both;
+  transition:
+    transform var(--dur-2) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-out),
+    border-color var(--dur-2) var(--ease-out);
 }
 .gallery-card:hover {
   transform: translateY(-2px);
   border-color: var(--border-hover);
-  box-shadow: var(--shadow-lift);
+  box-shadow: var(--elev-2);
+}
+.gallery-card:active {
+  transform: translateY(0) scale(0.995);
+  transition-duration: 80ms;
 }
 .gallery-card:focus-visible {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--button-focus);
+  box-shadow: var(--focus-ring);
 }
 
 .gallery-cover {
@@ -765,14 +794,35 @@ onMounted(() => setTimeout(() => autoTour('index', INDEX_TOUR, t), 600))
 .style-dot-label { color: var(--accent-text); font-weight: 600; }
 .caption-sep { color: var(--text-3); }
 
-/* Skeleton */
+/* Skeleton (Subtle 1.6s linear shimmer <= 0.06 alpha) */
 .skeleton-card { border-radius: var(--radius-lg); background: var(--surface-raised); border: 1px solid var(--border); overflow: hidden; }
-.skeleton-cover { aspect-ratio: 16 / 9; background: var(--bg-2); animation: skeleton-pulse 1.4s ease-in-out infinite alternate; }
+.skeleton-cover,
+.skeleton-line {
+  position: relative;
+  overflow: hidden;
+  background: var(--bg-2);
+}
+.skeleton-cover { aspect-ratio: 16 / 9; }
 .skeleton-body { padding: 14px; display: grid; gap: 8px; }
-.skeleton-line { height: 12px; border-radius: 6px; background: var(--bg-2); animation: skeleton-pulse 1.4s ease-in-out infinite alternate; }
+.skeleton-line { height: 12px; border-radius: 6px; }
+.skeleton-cover::after,
+.skeleton-line::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(15, 23, 42, 0.05) 50%, transparent 100%);
+  animation: skeleton-shimmer 1.6s linear infinite;
+}
+:root[data-theme="dark"] .skeleton-cover::after,
+:root[data-theme="dark"] .skeleton-line::after {
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.06) 50%, transparent 100%);
+}
 .skeleton-line.w-60 { width: 60%; }
 .skeleton-line.w-40 { width: 40%; }
-@keyframes skeleton-pulse { to { opacity: 0.5; } }
+@keyframes skeleton-shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
 
 /* Empty State */
 .empty-canvas {

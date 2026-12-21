@@ -23,7 +23,7 @@
       <div class="tr-right">
         <button class="ghost-btn" @click="showGlossaryModal = true">
           <BookOpen :size="14" />
-          全剧术语表 ({{ projectGlossary.length }})
+          本集术语表 ({{ episodeGlossary.length }}/{{ MAX_EPISODE_GLOSSARY }})
         </button>
       </div>
     </header>
@@ -786,11 +786,13 @@
       </aside>
     </div>
 
-    <!-- 全剧共享术语表弹窗 -->
+    <!-- 本集术语表弹窗（单集独立，上限 20 词，默认复用上一集） -->
     <div v-if="showGlossaryModal" class="modal-mask" @click.self="showGlossaryModal = false">
       <div class="modal-box glossary-modal">
-        <h3>全剧共享专有名词 / 人名译名表</h3>
-        <p class="modal-sub">填写剧中人名、公司名或商品品牌的标准外文译名，SeedAudio 1.5 在自动翻译各集时会优先遵循此对照表。</p>
+        <h3>本集人名 / 专有名词术语表（{{ activeEpisode?.title || '当前集' }} · {{ validDraftGlossaryCount }}/{{ MAX_EPISODE_GLOSSARY }}）</h3>
+        <p class="modal-sub">
+          按单集独立生效（SeedAudio 1.5 上限 {{ MAX_EPISODE_GLOSSARY }} 个词条）；新增下一集时默认自动复用上一集术语表，可按本集实际出场角色增删调整。
+        </p>
         <div class="glossary-rows">
           <div v-for="(item, idx) in draftGlossary" :key="idx" class="glossary-row">
             <input v-model.trim="item.source" class="field-input" placeholder="原文（如：林渊）" />
@@ -799,14 +801,29 @@
             <button type="button" class="cue-del" @click="draftGlossary.splice(idx, 1)">×</button>
           </div>
         </div>
-        <button type="button" class="mini-btn" @click="draftGlossary.push({ source: '', target: '' })">
-          <Plus :size="13" />
-          新增词条
-        </button>
+        <div class="glossary-toolbar">
+          <button
+            type="button"
+            class="mini-btn"
+            :disabled="draftGlossary.length >= MAX_EPISODE_GLOSSARY"
+            @click="addGlossaryRow"
+          >
+            <Plus :size="13" />
+            {{ draftGlossary.length >= MAX_EPISODE_GLOSSARY ? `已达单集 ${MAX_EPISODE_GLOSSARY} 词上限` : '新增词条' }}
+          </button>
+          <button
+            v-if="previousEpisode"
+            type="button"
+            class="mini-btn"
+            @click="reusePrevEpisodeGlossary"
+          >
+            复用上一集（{{ previousEpisode.title }}）
+          </button>
+        </div>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" @click="showGlossaryModal = false">取消</button>
-          <button type="button" class="btn btn-primary" :disabled="savingGlossary" @click="saveProjectGlossary">
-            {{ savingGlossary ? '保存中…' : '保存术语表' }}
+          <button type="button" class="btn btn-primary" :disabled="savingGlossary" @click="saveEpisodeGlossary">
+            {{ savingGlossary ? '保存中…' : '保存本集术语表' }}
           </button>
         </div>
       </div>
@@ -1034,6 +1051,7 @@ import {
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import { DUB_LANGUAGE_OPTIONS, formatSec, mediaUrl, replaceAPI } from '~/composables/useReplaceApi'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps<{
   project: any
@@ -1131,6 +1149,22 @@ const localMarginPct = ref(15.5)
 const showGlossaryModal = ref(false)
 const draftGlossary = ref<Array<{ source: string; target: string }>>([])
 
+useDismissibleLayer({
+  open: showGlossaryModal,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!savingGlossary.value) showGlossaryModal.value = false },
+})
+useDismissibleLayer({
+  open: showEraserInstallModal,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => closeEraserInstallModal(),
+})
+useDismissibleLayer({
+  open: () => Boolean(showErasePreviewModal.value && erasePreviewResult.value),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { showErasePreviewModal.value = false },
+})
+
 const isJobRunning = computed(() => props.project?.job?.status === 'running')
 const isPortraitVideo = computed(() => {
   const w = Number(props.activeEpisode?.width || props.project?.width || 1280)
@@ -1158,9 +1192,21 @@ const exportButtonLabel = computed(() => {
   return '导出纯译制配音 MP4'
 })
 
+const MAX_EPISODE_GLOSSARY = 20
 const activeDub = computed(() => props.dubs.find(d => d.id === activeDubId.value) || null)
-const projectGlossary = computed<Array<{ source: string; target: string }>>(
-  () => props.project?.settings?.translationGlossary || [],
+const episodeGlossary = computed<Array<{ source: string; target: string }>>(() => {
+  const list = Array.isArray(props.activeEpisode?.glossary)
+    ? props.activeEpisode.glossary
+    : (props.project?.settings?.translationGlossary || [])
+  return list.slice(0, MAX_EPISODE_GLOSSARY)
+})
+const previousEpisode = computed<any | null>(() => {
+  if (!props.activeEpisode || !props.episodes?.length) return null
+  const idx = props.episodes.findIndex(e => e.id === props.activeEpisode.id)
+  return idx > 0 ? props.episodes[idx - 1] : null
+})
+const validDraftGlossaryCount = computed(() =>
+  draftGlossary.value.filter(g => g.source.trim()).length,
 )
 
 const dubbingConfigs = computed<any[]>(() => {
@@ -1705,8 +1751,8 @@ watch(
 
 watch(showGlossaryModal, (open) => {
   if (open) {
-    draftGlossary.value = projectGlossary.value.length
-      ? projectGlossary.value.map(g => ({ source: g.source, target: g.target }))
+    draftGlossary.value = episodeGlossary.value.length
+      ? episodeGlossary.value.map(g => ({ source: g.source, target: g.target }))
       : [{ source: '', target: '' }]
   }
 })
@@ -1857,7 +1903,7 @@ async function handleStartDub() {
       episode_id: props.activeEpisode.id,
       target_language: selectedTargetLang.value,
       dialogue_enhancement: selectedEnhancement.value,
-      glossaries: projectGlossary.value,
+      glossaries: episodeGlossary.value,
       audio_config_id: selectedAudioConfigId.value,
     })
     if (res?.dub?.id) {
@@ -1975,20 +2021,43 @@ async function handleExportDub() {
   }
 }
 
-async function saveProjectGlossary() {
+function addGlossaryRow() {
+  if (draftGlossary.value.length >= MAX_EPISODE_GLOSSARY) {
+    toast.info(`单集术语表最多支持 ${MAX_EPISODE_GLOSSARY} 个词条`)
+    return
+  }
+  draftGlossary.value.push({ source: '', target: '' })
+}
+
+function reusePrevEpisodeGlossary() {
+  const prev = previousEpisode.value
+  if (!prev) return
+  const prevList = Array.isArray(prev.glossary) ? prev.glossary.slice(0, MAX_EPISODE_GLOSSARY) : []
+  draftGlossary.value = prevList.length
+    ? prevList.map((g: any) => ({ source: String(g?.source || ''), target: String(g?.target || '') }))
+    : [{ source: '', target: '' }]
+  toast.info(`已载入 ${prev.title} 的 ${prevList.length} 条术语，请按本集需要调整后保存`)
+}
+
+async function saveEpisodeGlossary() {
+  if (!props.project?.id || !props.activeEpisode?.id) return
+  const cleaned = draftGlossary.value
+    .filter(g => g.source.trim())
+    .map(g => ({ source: g.source.trim(), target: g.target.trim() }))
+  if (cleaned.length > MAX_EPISODE_GLOSSARY) {
+    toast.error(`本集术语表最多支持 ${MAX_EPISODE_GLOSSARY} 个词条（当前 ${cleaned.length} 条），请删减后再保存`)
+    return
+  }
   savingGlossary.value = true
   try {
-    const cleaned = draftGlossary.value
-      .filter(g => g.source.trim())
-      .map(g => ({ source: g.source.trim(), target: g.target.trim() }))
-    await replaceAPI.patch(props.project.id, {
-      settings: { translationGlossary: cleaned },
+    await replaceAPI.patchEpisode(props.project.id, props.activeEpisode.id, {
+      glossary: cleaned,
     })
     showGlossaryModal.value = false
-    toast.success(`已保存全剧术语表（${cleaned.length} 条）`)
-    emit('reload', props.activeEpisode?.id)
+    toast.success(`已保存${props.activeEpisode.title || '本集'}术语表（${cleaned.length}/${MAX_EPISODE_GLOSSARY} 条）`)
+    emit('reload', props.activeEpisode.id)
   } catch (err: any) {
-    toast.error(err?.message || '保存术语表失败')
+    toast.error(err?.message || '保存本集术语表失败')
   } finally {
     savingGlossary.value = false
   }
@@ -3234,6 +3303,12 @@ async function saveProjectGlossary() {
   flex-direction: column;
   gap: 8px;
   margin-bottom: 10px;
+}
+.glossary-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .glossary-row {
   display: grid;

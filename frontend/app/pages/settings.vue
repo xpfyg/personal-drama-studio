@@ -1570,6 +1570,7 @@ import { providerIconUrl, modelIconUrl } from '~/composables/useProviderIcon'
 import { useFiremuxPricing } from '~/composables/useFiremuxPricing'
 import { startTour, autoTour } from '~/composables/useTour'
 import { UI_LOCALES, setUiLocale } from '~/composables/i18n'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const { t, locale } = useI18n()
 const { ensureFiremuxPricing, isFiremuxConfig, isTokensatuConfig, formatFiremuxUnitBadge } = useFiremuxPricing()
@@ -2784,9 +2785,30 @@ registerAssistantPageState({
   }),
   refresh: () => { loadCfgs(); loadAgents(); loadAllSkills() },
 })
-watch(tab, () => bumpAssistantContext())
+function focusActiveSettingsHeading() {
+  if (typeof document === 'undefined') return
+  nextTick(() => {
+    const heading = document.querySelector('.settings-content .settings-title')
+    if (heading instanceof HTMLElement) {
+      heading.setAttribute('tabindex', '-1')
+      heading.focus({ preventScroll: true })
+    }
+  })
+}
 
-onMounted(() => { loadCfgs(); loadAgents(); loadAllSkills(); loadAgentPrompt(selectedAgent.value); loadStylePresets() })
+watch(tab, () => {
+  bumpAssistantContext()
+  focusActiveSettingsHeading()
+})
+
+onMounted(() => {
+  loadCfgs()
+  loadAgents()
+  loadAllSkills()
+  loadAgentPrompt(selectedAgent.value)
+  loadStylePresets()
+  focusActiveSettingsHeading()
+})
 
 // ===== 应用内引导（设置页）：快捷配置 + 手动模板两步 =====
 const SETTINGS_TOUR = [
@@ -3381,6 +3403,27 @@ async function handleDeleteSfxTrack(s) {
   }
 }
 
+useDismissibleLayer({
+  open: cfgDialog,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { cfgDialog.value = false },
+})
+useDismissibleLayer({
+  open: addSkillDialog,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!creatingSkill.value) addSkillDialog.value = false },
+})
+useDismissibleLayer({
+  open: styleDialog,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { styleDialog.value = false },
+})
+useDismissibleLayer({
+  open: migrateDialog,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!migrating.value) migrateDialog.value = false },
+})
+
 onBeforeUnmount(stopUsagePoll)
 </script>
 
@@ -3717,8 +3760,9 @@ onBeforeUnmount(stopUsagePoll)
 }
 
 /* Service Groups */
+.settings-title:focus { outline: none; }
 .sections { display: flex; flex-direction: column; gap: 18px; }
-.svc-group { overflow: hidden; border-radius: 24px; contain: layout style; }
+.svc-group { overflow: hidden; border-radius: var(--radius-lg); box-shadow: var(--elev-1); contain: layout style; }
 .svc-group-head {
   display: flex;
   align-items: center;
@@ -3729,7 +3773,7 @@ onBeforeUnmount(stopUsagePoll)
 .svc-group-heading { min-width: 0; }
 .svc-group-title { font-size: 14.5px; font-weight: 700; color: var(--text-0); }
 .svc-group-sub { font-size: 12px; color: var(--text-2); margin-top: 2px; }
-.config-row { display: flex; align-items: center; gap: 14px; padding: 14px 22px; }
+.config-row { display: flex; align-items: center; gap: 14px; min-height: 52px; padding: 12px 22px; }
 .config-row + .config-row { border-top: 1px solid var(--border-subtle); }
 .ai-config-row {
   display: flex;

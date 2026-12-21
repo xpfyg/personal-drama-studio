@@ -1,5 +1,5 @@
 <template>
-  <header class="studio-topbar">
+  <header class="studio-topbar app-drag">
     <!-- Left: Back + Studio Emblem + Drama Title + Episode Chip -->
     <div class="studio-topbar-main">
       <button class="topbar-back" :title="t('episode.topbar.back')" @click="$emit('back')">

@@ -142,8 +142,6 @@ function onSearchKeydown(e) {
     if (highlightedIdx.value >= 0 && flatOptions.value[highlightedIdx.value]) {
       pick(flatOptions.value[highlightedIdx.value])
     }
-  } else if (e.key === 'Escape') {
-    isOpen.value = false
   }
 }
 </script>
@@ -171,7 +169,11 @@ function onSearchKeydown(e) {
   border: 1px solid var(--button-border);
   border-radius: var(--button-radius);
   cursor: pointer;
-  transition: all 0.16s var(--ease-out);
+  transition:
+    background-color var(--dur-1) var(--ease-out),
+    border-color var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out),
+    box-shadow var(--dur-1) var(--ease-out);
   white-space: nowrap;
   min-width: 0;
   width: 100%;
@@ -187,13 +189,13 @@ function onSearchKeydown(e) {
 }
 .base-select-trigger.open {
   border-color: var(--action-primary);
-  box-shadow: 0 0 0 3px var(--button-focus), var(--button-shadow-hover);
+  box-shadow: var(--focus-ring);
   background: var(--button-bg-hover);
 }
 .base-select-trigger:focus-visible {
   outline: none;
   border-color: var(--action-primary);
-  box-shadow: 0 0 0 3px var(--button-focus), var(--button-shadow-hover);
+  box-shadow: var(--focus-ring);
 }
 .base-select-trigger .placeholder {
   color: var(--text-3);

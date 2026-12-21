@@ -29,6 +29,13 @@ import {
   renderSubtitleErasePreview,
 } from '../services/replace/ffmpeg-ops.js'
 import {
+  extractAudioTrackFromMedia,
+  getAudioUnderstandingCapabilityStatus,
+  normalizeAudioUnderstandMode,
+  runAudioUnderstandingAndTranslation,
+  SUPPORTED_AUDIO_UNDERSTAND_EXT,
+} from '../services/replace/audio-understand.js'
+import {
   buildAssForDub,
   buildSrtForTrack,
   isDubbingMediaInputReachable,
@@ -51,21 +58,28 @@ import {
 } from '../services/replace/runner.js'
 import { deriveSubShotsFromCuts, planSegments, validateManualCutPoints } from '../services/replace/segment-planner.js'
 import {
+  COPYRIGHT_ERROR_CODE,
+  COPYRIGHT_USER_DECISION_HINT,
   DEFAULT_DUB_MARGIN_V_PCT,
   DEFAULT_DUB_SUBTITLE_MODE,
   DEFAULT_DUB_SUBTITLE_PRESET,
   DEFAULT_DUB_SUBTITLE_SCALE,
   DEFAULT_REPLACE_SETTINGS,
+  isCopyrightRestrictionError,
+  MAX_EPISODE_GLOSSARY_ITEMS,
   normalizeCharacterMode,
   normalizeItemType,
   normalizeOrientation8,
   normalizeProjectType,
   normalizeSubtitleEraseBox,
   normalizeSubtitleEraseMode,
+  parseEpisodeAudioContext,
+  parseEpisodeGlossary,
   parseReplaceSettings,
   parseSubtitleEraseConfig,
   resolveDubLanguageOption,
   type ReplaceDubCue,
+  type ReplaceEpisodeAudioContext,
   type ReplaceGlossaryItem,
   type ReplaceJobState,
   type ReplaceSegmentBinding,
@@ -113,10 +127,36 @@ function parseJsonSafe<T>(raw?: string | null, fallback?: T): T {
   }
 }
 
+function resolveProjectEpisodesGlossaries(
+  orderedEpisodes: Array<typeof schema.replaceEpisodes.$inferSelect>,
+  legacyProjectGlossary: ReplaceGlossaryItem[] = [],
+): Map<number, { glossary: ReplaceGlossaryItem[]; inherited: boolean }> {
+  const result = new Map<number, { glossary: ReplaceGlossaryItem[]; inherited: boolean }>()
+  let carry = (legacyProjectGlossary || []).slice(0, MAX_EPISODE_GLOSSARY_ITEMS)
+  for (const ep of orderedEpisodes) {
+    const own = parseEpisodeGlossary(ep.glossaryJson)
+    if (own !== null) {
+      result.set(ep.id, { glossary: own, inherited: false })
+      carry = own
+    } else {
+      result.set(ep.id, { glossary: carry, inherited: carry.length > 0 })
+    }
+  }
+  return result
+}
+
 function formatEpisode(
   ep: typeof schema.replaceEpisodes.$inferSelect,
-  stats?: { segmentCount?: number; adoptedCount?: number; dubCount?: number; dubLanguages?: string[] },
+  stats?: {
+    segmentCount?: number
+    adoptedCount?: number
+    dubCount?: number
+    dubLanguages?: string[]
+    glossary?: ReplaceGlossaryItem[]
+    glossaryInherited?: boolean
+  },
 ) {
+  const fallbackGlossary = parseEpisodeGlossary(ep.glossaryJson) || []
   return {
     id: ep.id,
     project_id: ep.projectId,
@@ -134,6 +174,9 @@ function formatEpisode(
     export_path: ep.exportPath,
     export_zip_path: ep.exportZipPath,
     subtitle_erase: parseSubtitleEraseConfig(ep.subtitleEraseJson, Number(ep.height || 0) > Number(ep.width || 0)),
+    glossary: stats?.glossary ?? fallbackGlossary,
+    glossary_inherited: Boolean(stats?.glossaryInherited),
+    audio_context: parseEpisodeAudioContext(ep.audioContextJson),
     segment_count: stats?.segmentCount ?? 0,
     adopted_count: stats?.adoptedCount ?? 0,
     dub_count: stats?.dubCount ?? 0,
@@ -169,6 +212,10 @@ function formatDub(row: typeof schema.replaceDubs.$inferSelect) {
     upstream_task_id: row.upstreamTaskId,
     duration_ms: row.durationMs,
     error_msg: row.errorMsg,
+    error_code: row.errorMsg && isCopyrightRestrictionError(row.errorMsg) ? COPYRIGHT_ERROR_CODE : null,
+    is_copyright_error: Boolean(row.errorMsg && isCopyrightRestrictionError(row.errorMsg)),
+    requires_user_decision: Boolean(row.errorMsg && isCopyrightRestrictionError(row.errorMsg)),
+    user_decision_hint: row.errorMsg && isCopyrightRestrictionError(row.errorMsg) ? COPYRIGHT_USER_DECISION_HINT : null,
     created_at: row.createdAt,
     updated_at: row.updatedAt,
   }
@@ -450,6 +497,7 @@ app.get('/library/assets', async (c) => {
 
   const seedAudioConfigs = await listAvailableSeedAudioConfigs()
   const subtitleEraser = await getSubtitleEraserStatus()
+  const audioUnderstanding = await getAudioUnderstandingCapabilityStatus()
   return success(c, {
     characters: chars,
     scenes,
@@ -460,7 +508,106 @@ app.get('/library/assets', async (c) => {
     seed_audio_configs: seedAudioConfigs,
     media_relay_ready: isDubbingMediaInputReachable(),
     subtitle_eraser: subtitleEraser,
+    audio_understanding: audioUnderstanding,
   })
+})
+
+/**
+ * 独立音频文件提取接口（供视频翻译工作流第 1 步或外部 Agent 从视频中抽取标准化 16kHz 单声道 32kbps MP3）
+ */
+app.post('/audio/extract', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const rawFilePath = String(body.file_path ?? body.filePath ?? '').trim()
+  if (!rawFilePath) {
+    return badRequest(c, '请提供 file_path（本地视频或音频文件路径）')
+  }
+  const absPath = path.isAbsolute(rawFilePath) ? rawFilePath : toAbsPath(rawFilePath)
+  if (!fs.existsSync(absPath)) {
+    return badRequest(c, `音视频文件不存在: ${rawFilePath}`)
+  }
+  const ext = path.extname(absPath).toLowerCase()
+  if (!SUPPORTED_AUDIO_UNDERSTAND_EXT.has(ext)) {
+    return badRequest(c, `不支持的文件格式 ${ext || '(无扩展名)'}，支持 mp4/mov/m4v/webm/mkv/mp3/wav/m4a/aac/ogg/flac`)
+  }
+  const rawOut = typeof body.output_path === 'string' && body.output_path.trim()
+    ? path.resolve(body.output_path.trim())
+    : path.join(
+        STORAGE_ROOT,
+        'temp',
+        `${path.basename(absPath, ext).replace(/[^a-zA-Z0-9_\u4e00-\u9fa5.-]/g, '_')}_16k.mp3`,
+      )
+  try {
+    const extracted = await extractAudioTrackFromMedia({
+      filePath: absPath,
+      outputMp3Path: rawOut,
+      startSec: body.start_sec !== undefined ? Number(body.start_sec) : undefined,
+      durationSec: body.duration_sec !== undefined ? Number(body.duration_sec) : undefined,
+      force: body.force === true,
+    })
+    return success(c, extracted)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '提取视频音频失败')
+  }
+})
+
+/**
+ * 独立多模态音频理解与翻译能力（默认 TokenSatu 中转站 coze-2-2-turbo）
+ * 面向不具备原生音频听觉能力的外部 Agent 或独立脚本直接听译本地音视频文件。
+ */
+app.post('/audio/understand', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const rawFilePath = String(body.file_path ?? body.filePath ?? '').trim()
+  if (!rawFilePath) {
+    return badRequest(c, '请提供 file_path（本地视频或音频文件路径）')
+  }
+  const absPath = path.isAbsolute(rawFilePath) ? rawFilePath : toAbsPath(rawFilePath)
+  if (!fs.existsSync(absPath)) {
+    return badRequest(c, `音视频文件不存在: ${rawFilePath}`)
+  }
+  const ext = path.extname(absPath).toLowerCase()
+  if (!SUPPORTED_AUDIO_UNDERSTAND_EXT.has(ext)) {
+    return badRequest(c, `不支持的文件格式 ${ext || '(无扩展名)'}，支持 mp4/mov/m4v/webm/mkv/mp3/wav/m4a/aac/ogg/flac`)
+  }
+
+  const mode = normalizeAudioUnderstandMode(body.mode)
+  const previousGlossary = Array.isArray(body.previous_glossary)
+    ? sanitizeGlossaries(body.previous_glossary)
+    : Array.isArray(body.previousGlossary)
+      ? sanitizeGlossaries(body.previousGlossary)
+      : []
+  const rawPrevCtx = body.previous_context ?? body.previousContext
+  const previousContextText = typeof rawPrevCtx === 'string'
+    ? rawPrevCtx.trim()
+    : rawPrevCtx && typeof rawPrevCtx === 'object'
+      ? JSON.stringify(rawPrevCtx)
+      : undefined
+  const rawAudioFile = String(body.audio_file_path ?? body.extracted_audio_path ?? '').trim()
+  const extractedAudioPath = rawAudioFile
+    ? (path.isAbsolute(rawAudioFile) ? rawAudioFile : toAbsPath(rawAudioFile))
+    : undefined
+
+  try {
+    const result = await runAudioUnderstandingAndTranslation({
+      filePath: absPath,
+      extractedAudioPath,
+      mode,
+      targetLanguage: typeof body.target_language === 'string'
+        ? body.target_language
+        : typeof body.targetLanguage === 'string'
+          ? body.targetLanguage
+          : 'en',
+      previousGlossary,
+      previousContextText,
+      prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
+      startSec: body.start_sec !== undefined ? Number(body.start_sec) : undefined,
+      durationSec: body.duration_sec !== undefined ? Number(body.duration_sec) : undefined,
+      model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
+      configId: body.config_id !== undefined ? Number(body.config_id) : undefined,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '音频理解与翻译失败')
+  }
 })
 
 // ─── 原片硬字幕擦除引擎（路线 A 默认 / 路线 B AI 小模型按需安装）───
@@ -535,7 +682,18 @@ app.post('/', async (c) => {
   const projectType = normalizeProjectType(body.project_type)
   const defaultPrefix = projectType === 'video_translate' ? '视频翻译项目' : '替换项目'
   const title = String(body.title || '').trim() || `${defaultPrefix} ${new Date().toLocaleDateString('zh-CN')}`
+  const rawInitGlossary = Array.isArray(body.glossary)
+    ? body.glossary
+    : (Array.isArray(body.settings?.translationGlossary) ? body.settings.translationGlossary : null)
+  if (rawInitGlossary && countValidGlossaryInputs(rawInitGlossary) > MAX_EPISODE_GLOSSARY_ITEMS) {
+    return badRequest(
+      c,
+      `单集术语表最多支持 ${MAX_EPISODE_GLOSSARY_ITEMS} 个词条（当前提交 ${countValidGlossaryInputs(rawInitGlossary)} 个），请仅保留本集核心人名与专有名词`,
+    )
+  }
+  const initGlossary = rawInitGlossary ? sanitizeGlossaries(rawInitGlossary) : []
   const settings = parseReplaceSettings(body.settings ? JSON.stringify(body.settings) : JSON.stringify(DEFAULT_REPLACE_SETTINGS))
+  settings.translationGlossary = []
   const ts = now()
   const inserted = db.insert(schema.replaceProjects).values({
     title,
@@ -549,6 +707,7 @@ app.post('/', async (c) => {
     projectId: inserted.id,
     episodeNo: 1,
     title: '第 1 集',
+    glossaryJson: initGlossary.length ? JSON.stringify(initGlossary) : null,
     createdAt: ts,
     updatedAt: ts,
   }).returning().get()
@@ -622,10 +781,24 @@ app.get('/:id', async (c) => {
   const segIdSet = new Set(segments.map(s => s.id))
   const takes = allTakes.filter(t => t.episodeId === activeEp.id || segIdSet.has(t.segmentId))
 
+  const legacyProjectGlossary = parseReplaceSettings(project.settingsJson).translationGlossary || []
+  const epGlossaries = resolveProjectEpisodesGlossaries(allEpisodes, legacyProjectGlossary)
+
   return success(c, {
     project: formatProject(project, activeEp, { episodeCount: allEpisodes.length }),
-    episodes: allEpisodes.map(ep => formatEpisode(ep, epStats.get(ep.id))),
-    active_episode: formatEpisode(activeEp, epStats.get(activeEp.id)),
+    episodes: allEpisodes.map((ep) => {
+      const g = epGlossaries.get(ep.id)
+      return formatEpisode(ep, {
+        ...epStats.get(ep.id),
+        glossary: g?.glossary ?? [],
+        glossaryInherited: g?.inherited ?? false,
+      })
+    }),
+    active_episode: formatEpisode(activeEp, {
+      ...epStats.get(activeEp.id),
+      glossary: epGlossaries.get(activeEp.id)?.glossary ?? [],
+      glossaryInherited: epGlossaries.get(activeEp.id)?.inherited ?? false,
+    }),
     segments: segments.map(formatSegment),
     characters: characters.map(formatCharacter),
     scenes: scenes.map(formatScene),
@@ -635,7 +808,7 @@ app.get('/:id', async (c) => {
   })
 })
 
-// ─── 剧集 CRUD（一个替换项目下辖多集，共享角色与场景定妆库）───
+// ─── 剧集 CRUD（一个替换项目下辖多集，共享角色与场景定妆库；术语表按集独立，上限 20 词，默认复用上一集）───
 
 app.post('/:id/episodes', async (c) => {
   const id = Number(c.req.param('id'))
@@ -650,21 +823,45 @@ app.post('/:id/episodes', async (c) => {
   const title = String(body.title || '').trim().slice(0, 60) || `第 ${nextNo} 集`
   const ts = now()
 
+  let nextGlossary: ReplaceGlossaryItem[] = []
+  let inheritedFromPrev = false
+  if (Array.isArray(body.glossary)) {
+    const rawCount = countValidGlossaryInputs(body.glossary)
+    if (rawCount > MAX_EPISODE_GLOSSARY_ITEMS) {
+      return badRequest(
+        c,
+        `单集术语表最多支持 ${MAX_EPISODE_GLOSSARY_ITEMS} 个词条（当前提交 ${rawCount} 个），请仅保留本集核心人名与专有名词`,
+      )
+    }
+    nextGlossary = sanitizeGlossaries(body.glossary)
+  } else {
+    const legacyProjectGlossary = parseReplaceSettings(project.settingsJson).translationGlossary || []
+    const epGlossaries = resolveProjectEpisodesGlossaries(existing, legacyProjectGlossary)
+    const prevEp = existing[existing.length - 1]
+    nextGlossary = prevEp
+      ? (epGlossaries.get(prevEp.id)?.glossary || [])
+      : legacyProjectGlossary.slice(0, MAX_EPISODE_GLOSSARY_ITEMS)
+    inheritedFromPrev = nextGlossary.length > 0
+  }
+
   const inserted = db.insert(schema.replaceEpisodes).values({
     projectId: id,
     episodeNo: nextNo,
     title,
+    glossaryJson: nextGlossary.length ? JSON.stringify(nextGlossary) : null,
     createdAt: ts,
     updatedAt: ts,
   }).returning().get()
 
   await db.update(schema.replaceProjects).set({ updatedAt: ts }).where(eq(schema.replaceProjects.id, id))
-  return created(c, formatEpisode(inserted))
+  return created(c, formatEpisode(inserted, { glossary: nextGlossary, glossaryInherited: inheritedFromPrev }))
 })
 
 app.patch('/:id/episodes/:eid', async (c) => {
   const id = Number(c.req.param('id'))
   const eid = Number(c.req.param('eid'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
   const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
   if (!ep || ep.projectId !== id) return notFound(c, '剧集不存在')
   const body = await c.req.json().catch(() => ({}))
@@ -672,9 +869,290 @@ app.patch('/:id/episodes/:eid', async (c) => {
   if (typeof body.title === 'string' && body.title.trim()) {
     updates.title = body.title.trim().slice(0, 60)
   }
+  if (Array.isArray(body.glossary)) {
+    const rawCount = countValidGlossaryInputs(body.glossary)
+    if (rawCount > MAX_EPISODE_GLOSSARY_ITEMS) {
+      return badRequest(
+        c,
+        `本集术语表最多支持 ${MAX_EPISODE_GLOSSARY_ITEMS} 个词条（当前提交 ${rawCount} 个），请仅保留本集实际出场人物与核心专有名词`,
+      )
+    }
+    const cleanGlossary = sanitizeGlossaries(body.glossary)
+    updates.glossaryJson = JSON.stringify(cleanGlossary)
+    const existingCtx = parseEpisodeAudioContext(ep.audioContextJson)
+    if (existingCtx) {
+      updates.audioContextJson = JSON.stringify({
+        ...existingCtx,
+        glossary: cleanGlossary,
+        updated_at: now(),
+      })
+    }
+  } else if (body.copy_prev_glossary === true) {
+    const allEps = await db.select().from(schema.replaceEpisodes)
+      .where(eq(schema.replaceEpisodes.projectId, id))
+      .orderBy(schema.replaceEpisodes.episodeNo, schema.replaceEpisodes.id)
+    const legacyProjectGlossary = parseReplaceSettings(project.settingsJson).translationGlossary || []
+    const epGlossaries = resolveProjectEpisodesGlossaries(allEps, legacyProjectGlossary)
+    const curIdx = allEps.findIndex(e => e.id === eid)
+    const prevEp = curIdx > 0 ? allEps[curIdx - 1] : null
+    const prevGlossary = prevEp ? (epGlossaries.get(prevEp.id)?.glossary || []) : []
+    updates.glossaryJson = JSON.stringify(prevGlossary)
+  }
   await db.update(schema.replaceEpisodes).set(updates).where(eq(schema.replaceEpisodes.id, eid))
   const [updated] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
-  return success(c, formatEpisode(updated))
+  return success(c, formatEpisode(updated, {
+    glossary: parseEpisodeGlossary(updated.glossaryJson) || [],
+    glossaryInherited: false,
+  }))
+})
+
+/**
+ * 视频翻译工作流第 1 步：提取当前剧集原片的标准化音频文件（16kHz 单声道 32kbps MP3）并持久化到剧集记录
+ */
+app.post('/:id/episodes/:eid/extract-audio', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+  if (!ep || ep.projectId !== id) return notFound(c, '剧集不存在')
+
+  const body = await c.req.json().catch(() => ({}))
+  const rawFilePath = typeof body.file_path === 'string' && body.file_path.trim()
+    ? body.file_path.trim()
+    : ep.sourcePath
+  if (!rawFilePath) {
+    return badRequest(c, '当前剧集尚未上传原片视频，请先上传原片后再提取音频')
+  }
+  const absVideoPath = path.isAbsolute(rawFilePath) ? rawFilePath : toAbsPath(rawFilePath)
+  if (!fs.existsSync(absVideoPath)) {
+    return badRequest(c, `剧集原片文件不存在: ${rawFilePath}`)
+  }
+
+  const destMp3Abs = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${eid}`, 'source_audio_16k.mp3')
+  try {
+    const extracted = await extractAudioTrackFromMedia({
+      filePath: absVideoPath,
+      outputMp3Path: destMp3Abs,
+      force: body.force === true,
+    })
+    const audioRel = toRelPath(destMp3Abs)
+    if (ep.sourceAudioPath !== audioRel) {
+      await db.update(schema.replaceEpisodes)
+        .set({ sourceAudioPath: audioRel, updatedAt: now() })
+        .where(eq(schema.replaceEpisodes.id, eid))
+    }
+    return success(c, {
+      project_id: id,
+      episode_id: eid,
+      episode_no: ep.episodeNo,
+      episode_title: ep.title,
+      audio_path: audioRel,
+      audio_abs_path: extracted.audio_abs_path,
+      duration_sec: extracted.duration_sec,
+      source_duration_sec: extracted.source_duration_sec,
+      size_bytes: extracted.size_bytes,
+      format: extracted.format,
+      sample_rate: extracted.sample_rate,
+      channels: extracted.channels,
+      bitrate_kbps: extracted.bitrate_kbps,
+      cached: extracted.cached,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '提取剧集音频失败')
+  }
+})
+
+/**
+ * 视频翻译工作流第 2 步：剧集绑定多模态音频理解与翻译（默认 TokenSatu 中转站 coze-2-2-turbo）
+ * - 优先复用第 1 步已提取的剧集音频文件（若未提取则自动提取并缓存至 ep.sourceAudioPath）
+ * - 自动携带前序所有已处理剧集的剧情摘要、人物关系人设及累计已定术语表上下文
+ * - 自动将本集理解得到的剧情摘要与人物表持久化至 replace_episodes.audio_context_json，供下一集连续传递
+ * - 若传 apply_glossary: true，则自动把 recommended_glossary（≤20 词）写入本集 replace_episodes.glossary_json
+ */
+app.post('/:id/episodes/:eid/understand-audio', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, id))
+  if (!project) return notFound(c, '替换项目不存在')
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+  if (!ep || ep.projectId !== id) return notFound(c, '剧集不存在')
+
+  const body = await c.req.json().catch(() => ({}))
+  const rawFilePath = typeof body.file_path === 'string' && body.file_path.trim()
+    ? body.file_path.trim()
+    : ep.sourcePath
+  if (!rawFilePath) {
+    return badRequest(c, '当前剧集尚未上传原片视频，请先上传原片或传入 file_path')
+  }
+  const absPath = path.isAbsolute(rawFilePath) ? rawFilePath : toAbsPath(rawFilePath)
+  if (!fs.existsSync(absPath)) {
+    return badRequest(c, `剧集原片文件不存在: ${rawFilePath}`)
+  }
+
+  // 汇聚前序剧集（1 .. curIdx-1）的剧情上下文、人物身份与累计已确立术语译名库
+  const allEps = await db.select().from(schema.replaceEpisodes)
+    .where(eq(schema.replaceEpisodes.projectId, id))
+    .orderBy(schema.replaceEpisodes.episodeNo, schema.replaceEpisodes.id)
+  const legacyProjectGlossary = parseReplaceSettings(project.settingsJson).translationGlossary || []
+  const curIdx = allEps.findIndex(e => e.id === eid)
+  const priorEps = curIdx > 0 ? allEps.slice(0, curIdx) : []
+
+  const previousEpisodesContext: ReplaceEpisodeAudioContext[] = []
+  const cumulativeTerms = new Map<string, ReplaceGlossaryItem>()
+  for (const item of legacyProjectGlossary) {
+    const src = String(item?.source || '').trim()
+    if (src) cumulativeTerms.set(src.toLowerCase(), { source: src, target: String(item?.target || '').trim() })
+  }
+
+  for (const prev of priorEps) {
+    const prevSavedGlossary = parseEpisodeGlossary(prev.glossaryJson)
+    const prevAudioCtx = parseEpisodeAudioContext(prev.audioContextJson)
+    for (const g of (prevSavedGlossary || prevAudioCtx?.glossary || [])) {
+      const src = String(g?.source || '').trim()
+      if (src) cumulativeTerms.set(src.toLowerCase(), { source: src, target: String(g?.target || '').trim() })
+    }
+    if (prevAudioCtx) {
+      // 若用户在第 3 步录入过确认版术语表，以确认版译名刷新该集人物 suggested_translation
+      const confirmedMap = new Map(
+        (prevSavedGlossary || []).map(g => [g.source.toLowerCase(), g.target]),
+      )
+      const syncedChars = (prevAudioCtx.characters || []).map(ch => ({
+        ...ch,
+        suggested_translation: confirmedMap.get(ch.name.toLowerCase()) || ch.suggested_translation,
+      }))
+      previousEpisodesContext.push({
+        ...prevAudioCtx,
+        episode_no: prev.episodeNo,
+        episode_title: prev.title,
+        characters: syncedChars,
+        glossary: prevSavedGlossary || prevAudioCtx.glossary,
+      })
+    } else if (prevSavedGlossary && prevSavedGlossary.length) {
+      previousEpisodesContext.push({
+        episode_no: prev.episodeNo,
+        episode_title: prev.title,
+        episode_summary: `已录入本集确认术语：${prevSavedGlossary.map(g => `${g.source}=>${g.target}`).join('，')}`,
+        characters: [],
+        glossary: prevSavedGlossary,
+        updated_at: prev.updatedAt,
+      })
+    }
+  }
+
+  // 若当前集在开始理解前已有手动新增词条（仅补前序剧集尚未定义的新词，绝不覆盖前序剧集已确认译名）
+  const ownCurGlossary = parseEpisodeGlossary(ep.glossaryJson)
+  if (ownCurGlossary) {
+    for (const g of ownCurGlossary) {
+      const src = String(g?.source || '').trim()
+      if (src && !cumulativeTerms.has(src.toLowerCase())) {
+        cumulativeTerms.set(src.toLowerCase(), { source: src, target: String(g?.target || '').trim() })
+      }
+    }
+  }
+
+  if (Array.isArray(body.previous_glossary)) {
+    for (const g of sanitizeGlossaries(body.previous_glossary)) {
+      cumulativeTerms.set(g.source.toLowerCase(), g)
+    }
+  }
+  const previousGlossary = Array.from(cumulativeTerms.values()).slice(0, 80)
+
+  const rawPrevCtx = body.previous_context ?? body.previousContext
+  const previousContextText = typeof rawPrevCtx === 'string'
+    ? rawPrevCtx.trim()
+    : rawPrevCtx && typeof rawPrevCtx === 'object'
+      ? JSON.stringify(rawPrevCtx)
+      : undefined
+
+  // 优先使用第 1 步已提取的剧集音频文件；若尚未提取且使用的是当前集原片，则顺手提取并缓存
+  let extractedAudioAbs: string | undefined
+  let audioRelPath = ep.sourceAudioPath || null
+  const explicitAudioRaw = typeof body.audio_file_path === 'string' ? body.audio_file_path.trim() : ''
+  if (explicitAudioRaw) {
+    const candidate = path.isAbsolute(explicitAudioRaw) ? explicitAudioRaw : toAbsPath(explicitAudioRaw)
+    if (fs.existsSync(candidate)) extractedAudioAbs = candidate
+  } else if (ep.sourceAudioPath && fs.existsSync(toAbsPath(ep.sourceAudioPath))) {
+    extractedAudioAbs = toAbsPath(ep.sourceAudioPath)
+  } else if (!body.file_path && ep.sourcePath) {
+    const destMp3Abs = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${eid}`, 'source_audio_16k.mp3')
+    const extracted = await extractAudioTrackFromMedia({
+      filePath: absPath,
+      outputMp3Path: destMp3Abs,
+    })
+    extractedAudioAbs = extracted.audio_abs_path
+    audioRelPath = toRelPath(destMp3Abs)
+    await db.update(schema.replaceEpisodes)
+      .set({ sourceAudioPath: audioRelPath, updatedAt: now() })
+      .where(eq(schema.replaceEpisodes.id, eid))
+  }
+
+  const mode = normalizeAudioUnderstandMode(body.mode)
+  try {
+    const result = await runAudioUnderstandingAndTranslation({
+      filePath: absPath,
+      extractedAudioPath: extractedAudioAbs,
+      mode,
+      targetLanguage: typeof body.target_language === 'string'
+        ? body.target_language
+        : typeof body.targetLanguage === 'string'
+          ? body.targetLanguage
+          : 'en',
+      previousGlossary,
+      previousEpisodesContext,
+      previousContextText,
+      prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
+      startSec: body.start_sec !== undefined ? Number(body.start_sec) : undefined,
+      durationSec: body.duration_sec !== undefined ? Number(body.duration_sec) : undefined,
+      model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
+      configId: body.config_id !== undefined ? Number(body.config_id) : undefined,
+    })
+
+    const ts = now()
+    let glossaryApplied = false
+    const epUpdates: Record<string, any> = { updatedAt: ts }
+    const nextRecommended = Array.isArray(result.recommended_glossary)
+      ? sanitizeGlossaries(result.recommended_glossary)
+      : []
+
+    if (mode === 'episode_translate' && (result.episode_summary || (result.characters && result.characters.length) || nextRecommended.length)) {
+      const persistedCtx: ReplaceEpisodeAudioContext = {
+        episode_no: ep.episodeNo,
+        episode_title: ep.title,
+        detected_language: result.detected_language,
+        episode_summary: result.episode_summary || '',
+        characters: result.characters || [],
+        glossary: body.apply_glossary === true ? nextRecommended : (ownCurGlossary || nextRecommended),
+        updated_at: ts,
+      }
+      epUpdates.audioContextJson = JSON.stringify(persistedCtx)
+    }
+
+    if (body.apply_glossary === true && Array.isArray(result.recommended_glossary)) {
+      epUpdates.glossaryJson = JSON.stringify(nextRecommended)
+      glossaryApplied = true
+    }
+
+    if (Object.keys(epUpdates).length > 1) {
+      await db.update(schema.replaceEpisodes)
+        .set(epUpdates)
+        .where(eq(schema.replaceEpisodes.id, eid))
+    }
+
+    return success(c, {
+      ...result,
+      project_id: id,
+      episode_id: eid,
+      episode_no: ep.episodeNo,
+      episode_title: ep.title,
+      audio_path: audioRelPath,
+      previous_context_episodes_count: previousEpisodesContext.length,
+      previous_glossary_count: previousGlossary.length,
+      glossary_applied: glossaryApplied,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '剧集音频理解与翻译失败')
+  }
 })
 
 app.delete('/:id/episodes/:eid', async (c) => {
@@ -861,6 +1339,7 @@ app.post(
       exportPath: null,
       exportZipPath: null,
       subtitleEraseJson: null,
+      audioContextJson: null,
       updatedAt: ts,
     }).where(eq(schema.replaceEpisodes.id, ep.id))
 
@@ -2491,6 +2970,15 @@ app.post('/:id/export', async (c) => {
 
 // ─── 独立「视频翻译与字幕」SeedAudio 1.5 全自动翻配接口 ───
 
+function countValidGlossaryInputs(raw: unknown): number {
+  if (!Array.isArray(raw)) return 0
+  let count = 0
+  for (const g of raw) {
+    if (String((g as any)?.source ?? (g as any)?.src ?? '').trim()) count++
+  }
+  return count
+}
+
 function sanitizeGlossaries(raw: unknown): ReplaceGlossaryItem[] {
   if (!Array.isArray(raw)) return []
   return raw
@@ -2499,27 +2987,7 @@ function sanitizeGlossaries(raw: unknown): ReplaceGlossaryItem[] {
       target: String(g?.target ?? g?.dst ?? '').trim().slice(0, 120),
     }))
     .filter((g: ReplaceGlossaryItem) => Boolean(g.source))
-    .slice(0, 100)
-}
-
-function mergeProjectGlossaries(
-  existing: ReplaceGlossaryItem[],
-  incoming: ReplaceGlossaryItem[],
-): ReplaceGlossaryItem[] {
-  const map = new Map<string, string>()
-  for (const item of existing) {
-    const src = String(item?.source || '').trim().slice(0, 80)
-    if (!src) continue
-    map.set(src, String(item?.target || '').trim().slice(0, 120))
-  }
-  for (const item of incoming) {
-    const src = String(item?.source || '').trim().slice(0, 80)
-    if (!src) continue
-    map.set(src, String(item?.target || '').trim().slice(0, 120))
-  }
-  return Array.from(map.entries())
-    .slice(0, 100)
-    .map(([source, target]) => ({ source, target }))
+    .slice(0, MAX_EPISODE_GLOSSARY_ITEMS)
 }
 
 function sanitizeDubCues(raw: unknown): ReplaceDubCue[] {
@@ -2569,24 +3037,29 @@ app.post('/:id/dubs', async (c) => {
 
   const langOpt = resolveDubLanguageOption(body.target_language || 'en')
   const dialogueEnhancement = normalizeDialogueEnhancement(body.dialogue_enhancement)
+  if (Array.isArray(body.glossaries) && countValidGlossaryInputs(body.glossaries) > MAX_EPISODE_GLOSSARY_ITEMS) {
+    return badRequest(
+      c,
+      `本集术语表最多支持 ${MAX_EPISODE_GLOSSARY_ITEMS} 个词条（当前传入 ${countValidGlossaryInputs(body.glossaries)} 个），请精简后再发起翻配`,
+    )
+  }
   const glossaries = sanitizeGlossaries(body.glossaries)
   const requestedAudioConfigId = Number.isInteger(Number(body.audio_config_id)) && Number(body.audio_config_id) > 0
     ? Number(body.audio_config_id)
     : undefined
   const ts = now()
 
-  // 若传入了术语表或指定了音频模型线路，同步合并沉淀到项目「全剧术语表」供后续集数共享
-  if (Array.isArray(body.glossaries) || requestedAudioConfigId) {
+  // 若传入了术语表，保存到当前剧集（按集独立，上限 20 词，不污染其他剧集）
+  if (Array.isArray(body.glossaries)) {
+    await db.update(schema.replaceEpisodes)
+      .set({ glossaryJson: JSON.stringify(glossaries), updatedAt: ts })
+      .where(eq(schema.replaceEpisodes.id, ep.id))
+  }
+  if (requestedAudioConfigId) {
     const curSettings = parseReplaceSettings(project.settingsJson)
-    const nextGlossary = Array.isArray(body.glossaries)
-      ? (body.replace_glossary === true
-        ? glossaries
-        : mergeProjectGlossaries(curSettings.translationGlossary || [], glossaries))
-      : undefined
     const nextSettings = {
       ...curSettings,
-      ...(nextGlossary !== undefined ? { translationGlossary: nextGlossary } : {}),
-      ...(requestedAudioConfigId ? { audioConfigId: requestedAudioConfigId } : {}),
+      audioConfigId: requestedAudioConfigId,
     }
     await db.update(schema.replaceProjects)
       .set({ settingsJson: JSON.stringify(nextSettings), updatedAt: ts })

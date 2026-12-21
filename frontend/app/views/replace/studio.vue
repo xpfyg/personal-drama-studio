@@ -438,6 +438,7 @@ import ReplaceSubmitConfirmModal from '~/components/replace/ReplaceSubmitConfirm
 import ReplaceTimelineBar from '~/components/replace/ReplaceTimelineBar.vue'
 import ReplaceTranslateWorkspace from '~/components/replace/ReplaceTranslateWorkspace.vue'
 import { formatSec, mediaUrl, replaceAPI } from '~/composables/useReplaceApi'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const route = useRoute()
 const projectId = computed(() => Number(route.params.id))
@@ -478,6 +479,11 @@ const playerTimeSec = ref(0)
 const savingCuts = ref(false)
 const splittingSeg = ref(false)
 const showSettings = ref(false)
+useDismissibleLayer({
+  open: showSettings,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { showSettings.value = false },
+})
 const studioLightboxItem = ref<ReplaceLightboxItem | null>(null)
 const promptPreviewText = ref('')
 const qaRunningId = ref<number | null>(null)

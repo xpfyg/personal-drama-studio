@@ -291,6 +291,7 @@ import { Loader2, Plus, Trash2 } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import CharacterVoice from '~/components/CharacterVoice.vue'
 import { thumbFallback, thumbOf } from '~/composables/useMedia'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = withDefaults(defineProps<{
   assetDetail: { open: boolean; type: string; item: any }
@@ -330,6 +331,18 @@ const { t } = useI18n()
 
 const addingNewCard = ref(false)
 const newCardName = ref('')
+
+useDismissibleLayer({
+  open: () => Boolean(props.assetDetail?.open && props.assetDetail?.item),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => {
+    if (addingNewCard.value) {
+      cancelNewCard()
+      return
+    }
+    if (!props.saving) emit('close')
+  },
+})
 
 watch(() => [props.assetDetail.open, props.assetDetail.item?.id], () => {
   addingNewCard.value = false

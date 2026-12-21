@@ -3,10 +3,11 @@ name: personal-drama-studio
 description: >-
   「拓途短剧工作台」(Tuotu Drama Studio) 唯一统一外部 Agent 技能入口，通过本地 `pds ... --json` CLI 接管全部能力：
   (1) 原创 AI 短剧/漫剧全流程制作（剧本策划、资产定妆、角色音色、分镜拆解、SeedAudio 1.5 整集原声先行、3D 空间站位规划与本地 Blender 白模视频/单帧白模站位图、实拍视频生成、多模态审片与快剪成片）；
-  (2) 独立「视频翻译与多语种字幕」（`pds translate` 13 语种克隆译制、全剧术语表、可选双路线去硬字幕、单/双语 MP4 与 SRT/ASS 导出）；
-  (3) 单点专项协助（SeedAudio 音频提示词润色，或单镜 Blender 白模/站位图渲染）。
+  (2) 独立「视频翻译与多语种字幕」（`pds translate` 严格逐集串行五步流：① 提取当前集音频 → ② 中转站多模态模型带前序剧集上下文理解剧情/人物/术语 → ③ 总结本集 ≤20 词术语表录入对应集数 → ④ 调用工作台视频译制，遇版权问题立即交由用户决定 → ⑤ 一集一集顺序执行，严禁先全局理解或瞎指挥）；
+  (3) 独立「多模态音频提取、理解与翻译」（`pds audio` / `pds translate extract-audio` / `understand-audio`，底层封装中转站 `coze-2-2-turbo`）；
+  (4) 单点专项协助（SeedAudio 音频提示词润色，或单镜 Blender 白模/站位图渲染）。
 metadata:
-  skill_version: "2.1.1"
+  skill_version: "2.4.0"
 ---
 
 # 拓途短剧工作台 · 统一总控路由与导演编排手册（`personal-drama-studio`）
@@ -38,7 +39,8 @@ metadata:
 
 | 意图分支 / 触发场景 | 必读内置手册（`read_file`） | 调用时机与严格边界 |
 | :--- | :--- | :--- |
-| **意图分支 B · 独立视频翻译配音与多语种出海字幕**（已有短剧/成片/电商/口播翻译为英/西/日/韩等 13 语种、全剧术语表、可选双路线去硬字幕、单/双语 MP4 或 SRT/ASS） | [`./references/video-translate.md`](./references/video-translate.md) | **立即跳转只读本手册**并按 `./pds translate` 流程执行；**严禁继续阅读下方原创短剧、SeedAudio 原声写词与 Blender 建模章节/文档**。 |
+| **意图分支 B · 独立视频翻译配音与多语种出海字幕**（已有短剧/成片翻译为英/西/日/韩等 13 语种、按集独立 ≤20 词术语表、单/双语 MP4 或 SRT/ASS） | [`./references/video-translate.md`](./references/video-translate.md)<br>（按需读 [`./references/audio-understand.md`](./references/audio-understand.md)） | **立即跳转只读本手册并直接开干**！严格按单集 `① 提音频 → ② 带前情多模态理解 → ③ 录本集术语表 → ④ 视频译制（遇版权问题停下让用户决定）→ ⑤ 一集一集顺序做` 执行；**严禁先全局扫描所有剧集，严禁跑原创短剧第 0 步探测或阅读下方原创短剧/SeedAudio 写词/Blender 文档**。 |
+| **意图分支 B+ · 独立多模态音频理解与翻译**（外部 Agent 自身无听音能力，需要听懂任意本地视频/音频、逐句转写翻译、自由问答音频或提取本集推荐术语表） | [`./references/audio-understand.md`](./references/audio-understand.md) | 仅需听音/转写/翻译/问答时直接读本手册并调用 `./pds audio ... --json` 或 `./pds translate understand-audio ... --json`。 |
 | **意图分支 A · 原创短剧阶段 2.1：整集/分镜音频提示词精写（SeedAudio 1.5）** | [`./references/seed-audio-pe.md`](./references/seed-audio-pe.md)<br>（按需深读 [`./references/seed-audio-sound-writing-guide.md`](./references/seed-audio-sound-writing-guide.md)、[`./references/seed-audio-api-rules.md`](./references/seed-audio-api-rules.md)、[`./references/seed-audio-troubleshooting.md`](./references/seed-audio-troubleshooting.md)） | 资产与分镜定妆完成后、调用 `prelay-audio` / `dub-clay` 之前**必须先读**，统筹编写全集每镜对白表演 + 物理拟音提示词清单 `episode_audio_prompts.json`。 |
 | **意图分支 A · 原创短剧阶段 2.2~2.3：全集 3D 空间/站位/运镜规划与 Blender 低模建模** | [`./references/clay-3d-modeling.md`](./references/clay-3d-modeling.md)<br>（多切运镜同步读 [`./references/short-drama-camera-choreography.md`](./references/short-drama-camera-choreography.md)，API 参数速查按需读 [`./references/blender5-happywan-reference.md`](./references/blender5-happywan-reference.md)） | 整集音频生成后、编写任何 `env_*.py` 或 `build_shot_*.py` 之前**必须先读**，配合 `./scripts/render_blend_previs.py` 与 `./scripts/clay_kit.py` 先出《全集 3D 空间站位与运镜规划单》与共享环境底座，再按 `≤ 25 Mesh` 低模预算输出动态有声白模视频或 `--still` 单帧白模站位图。 |
 | **意图分支 A · 原创短剧阶段 3.3：成片剪辑台快剪提速与结尾钩子终审** | [`./references/short-drama-fast-edit.md`](./references/short-drama-fast-edit.md) | 实拍分镜视频质检全部通过、执行 `edit analyze` / `edit apply` / `edit render` 之前按需读取。 |

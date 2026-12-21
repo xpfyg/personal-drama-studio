@@ -321,6 +321,7 @@ import {
   formatSec,
   mediaUrl,
 } from '~/composables/useReplaceApi'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps<{
   project: any
@@ -520,12 +521,20 @@ let resizeObs: ResizeObserver | null = null
 onMounted(() => {
   resizeObs = new ResizeObserver(updateMediaRect)
   if (mediaStageRef.value) resizeObs.observe(mediaStageRef.value)
-  window.addEventListener('keydown', onKeyDown)
   nextTick(updateMediaRect)
 })
 onBeforeUnmount(() => {
   resizeObs?.disconnect()
-  window.removeEventListener('keydown', onKeyDown)
+})
+
+useDismissibleLayer({
+  open: () => Boolean(drawMode.value || editingBindingIdx.value !== null || pendingDrawBbox.value),
+  priority: LAYER_PRIORITY.POPOVER,
+  onDismiss: () => {
+    drawMode.value = false
+    editingBindingIdx.value = null
+    cancelDrawPopover()
+  },
 })
 
 watch(() => [mediaStageRef.value, props.segment?.id, props.project?.width], () => {
@@ -543,14 +552,6 @@ watch(() => [mediaStageRef.value, props.segment?.id, props.project?.width], () =
 watch(currentTime, (val) => {
   emit('timeChange', val)
 })
-
-function onKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    drawMode.value = false
-    editingBindingIdx.value = null
-    cancelDrawPopover()
-  }
-}
 
 function toggleDrawMode() {
   drawMode.value = !drawMode.value

@@ -60,6 +60,7 @@ import { toast } from 'vue-sonner'
 import { useI18n } from 'vue-i18n'
 import { episodeAPI } from '~/composables/useApi'
 import { toastError } from '~/composables/useToast'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps<{
   open: boolean
@@ -71,6 +72,12 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'restored'): void
 }>()
+
+useDismissibleLayer({
+  open: () => Boolean(props.open),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => emit('close'),
+})
 
 const { locale } = useI18n()
 const isZh = computed(() => String(locale.value || 'zh').startsWith('zh'))

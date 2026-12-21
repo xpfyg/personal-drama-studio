@@ -569,6 +569,7 @@ import { toastError } from '~/composables/useToast'
 import { useI18n } from 'vue-i18n'
 import { dramaAPI, episodeAPI, characterAPI, sceneAPI, propAPI, uploadAPI } from '~/composables/useApi'
 import BaseSelect from '~/components/BaseSelect.vue'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const { t, locale } = useI18n()
 
@@ -580,6 +581,12 @@ const creatingEpisode = ref(false)
 const newEpisodeTitle = ref('')
 const episodeToDelete = ref(null)
 const deletingEpisode = ref(false)
+
+useDismissibleLayer({
+  open: addDialog,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!creatingEpisode.value) addDialog.value = false },
+})
 
 // 视频分辨率：创建集时固定（持久化到 episodes.resolution），集卡片上可修改
 const resolutionOptions = computed(() => ([
@@ -694,6 +701,11 @@ async function confirmDelEpisode() {
 const activeTab = ref('episodes')
 const assetTab = ref('all')
 const assetViewer = ref({ open: false, src: '', title: '' })
+useDismissibleLayer({
+  open: () => Boolean(assetViewer.value.open),
+  priority: LAYER_PRIORITY.LIGHTBOX,
+  onDismiss: () => closeAssetViewer(),
+})
 const pendingMaterials = ref(new Set())
 const assetTabs = computed(() => ([
   { label: t('index.status.all'), value: 'all' },
@@ -847,6 +859,11 @@ function fmtDate(s) {
 const editDialog = ref(false)
 const editSaving = ref(false)
 const editTarget = ref(null)
+useDismissibleLayer({
+  open: () => Boolean(editDialog.value && editTarget.value),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!editSaving.value) closeEdit() },
+})
 function updateCharacterVoice(id, voice) {
   const patch = { ...voice, voiceAudioUrl: voice.voice_audio_url, voiceAudioName: voice.voice_audio_name }
   const character = drama.value?.characters?.find(item => item.id === id)

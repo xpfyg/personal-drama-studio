@@ -120,10 +120,9 @@ onMounted(() => {
   fill: var(--accent) !important;
 }
 
-/* 全局助手右侧停靠分屏：无损预留右侧空间，方便边看分镜边改提示词 */
+/* 全局助手右侧停靠分屏：无损预留右侧空间，主内容区宽度不做动画避免重排卡顿 */
 html.assistant-docked .shell,
 html.assistant-docked .studio-fullscreen {
   margin-right: var(--assistant-dock-w, 420px);
-  transition: margin-right 0.2s var(--ease-out);
 }
 </style>

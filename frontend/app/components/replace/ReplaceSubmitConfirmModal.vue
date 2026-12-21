@@ -56,16 +56,24 @@
 </template>
 
 <script setup lang="ts">
-defineProps<{
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
+
+const props = defineProps<{
   open: boolean
   estimate: any | null
   submitting: boolean
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   (e: 'close'): void
   (e: 'confirm'): void
 }>()
+
+useDismissibleLayer({
+  open: () => Boolean(props.open && props.estimate),
+  priority: LAYER_PRIORITY.CONFIRM,
+  onDismiss: () => { if (!props.submitting) emit('close') },
+})
 </script>
 
 <style scoped>

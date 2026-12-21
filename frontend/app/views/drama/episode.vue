@@ -2080,6 +2080,7 @@ import EpisodeDialogs from '~/components/episode/EpisodeDialogs.vue'
 import EpisodeRefPickerModal from '~/components/episode/EpisodeRefPickerModal.vue'
 import ShotTakesPanel from '~/components/episode/ShotTakesPanel.vue'
 import StoryboardBlueprintPanel from '~/components/episode/StoryboardBlueprintPanel.vue'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 definePageMeta({ layout: 'studio' })
 
@@ -2782,19 +2783,7 @@ function sceneLightingValue(scene) {
   return scene?.lighting || t('episode.asset.sceneLightTodo')
 }
 
-function handleImageViewerKeydown(event) {
-  if (event.key !== 'Escape') return
-  if (imageViewer.value.open) closeImageViewer()
-  else if (assetDetail.value.open) closeAssetDetail()
-  else if (taskDrawer.value) closeTaskDrawer()
-}
-
-onMounted(() => {
-  window.addEventListener('keydown', handleImageViewerKeydown)
-})
-
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleImageViewerKeydown)
   stopGenTasksPolling()
 })
 
@@ -5232,6 +5221,11 @@ const batchBind = ref({
   charOps: {}, // { [charId]: 'add' | 'remove' }
   propOps: {}, // { [propId]: 'add' | 'remove' }
 })
+useDismissibleLayer({
+  open: () => Boolean(batchBind.value.open),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!batchBind.value.saving) batchBind.value.open = false },
+})
 const batchBindTargetSbs = computed(() => {
   if (selectedVideoSbIds.value.length) {
     return sbs.value.filter(sb => selectedVideoSbIds.value.includes(sb.id))
@@ -5587,6 +5581,11 @@ const clayDubModal = ref({
   customBgmStyle: '',
   speechRate: 1.3,
 })
+useDismissibleLayer({
+  open: () => Boolean(clayDubModal.value.open),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!dubbingEpisodeClay.value) clayDubModal.value.open = false },
+})
 
 const clayDubTargetCount = computed(() => {
   if (clayDubModal.value.scope === 'single') return 1
@@ -5678,6 +5677,11 @@ const clayModal = ref({
   hasBgm: false,
   summary: '',
   colorLegend: [],
+})
+useDismissibleLayer({
+  open: () => Boolean(clayModal.value.open),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!clayUploading.value) clayModal.value.open = false },
 })
 
 function clayArchetypeLabel(arch) {

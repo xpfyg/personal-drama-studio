@@ -62,10 +62,104 @@ export const DEFAULT_DUB_SUBTITLE_MODE: ReplaceSubtitleMode = 'target_only'
 export const DEFAULT_DUB_SUBTITLE_PRESET = 'comic_cinema' as const
 export const DEFAULT_DUB_SUBTITLE_SCALE = 0.85
 export const DEFAULT_DUB_MARGIN_V_PCT = 15.5
+export const MAX_EPISODE_GLOSSARY_ITEMS = 20
 
 export interface ReplaceGlossaryItem {
   source: string
   target: string
+}
+
+export interface ReplaceEpisodeAudioCharacter {
+  name: string
+  suggested_translation?: string
+  gender?: string
+  role_note?: string
+}
+
+export interface ReplaceEpisodeAudioContext {
+  episode_no: number
+  episode_title: string
+  detected_language?: string
+  episode_summary: string
+  characters: ReplaceEpisodeAudioCharacter[]
+  glossary?: ReplaceGlossaryItem[]
+  updated_at: string
+}
+
+export function parseEpisodeAudioContext(raw?: string | null): ReplaceEpisodeAudioContext | null {
+  if (!raw || !String(raw).trim()) return null
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const summary = String(parsed.episode_summary ?? parsed.episodeSummary ?? '').trim()
+    const charsRaw = Array.isArray(parsed.characters) ? parsed.characters : []
+    const characters: ReplaceEpisodeAudioCharacter[] = charsRaw
+      .map((c: any) => ({
+        name: String(c?.name || '').trim(),
+        suggested_translation: String(c?.suggested_translation ?? c?.translation ?? '').trim() || undefined,
+        gender: String(c?.gender || '').trim() || undefined,
+        role_note: String(c?.role_note ?? c?.note ?? '').trim() || undefined,
+      }))
+      .filter((c: ReplaceEpisodeAudioCharacter) => Boolean(c.name))
+    const glossary = Array.isArray(parsed.glossary)
+      ? parsed.glossary
+          .map((g: any) => ({
+            source: String(g?.source ?? g?.src ?? '').trim().slice(0, 80),
+            target: String(g?.target ?? g?.dst ?? '').trim().slice(0, 120),
+          }))
+          .filter((g: ReplaceGlossaryItem) => Boolean(g.source))
+          .slice(0, MAX_EPISODE_GLOSSARY_ITEMS)
+      : undefined
+    if (!summary && !characters.length && !(glossary && glossary.length)) return null
+    return {
+      episode_no: Number.isFinite(Number(parsed.episode_no)) ? Number(parsed.episode_no) : 1,
+      episode_title: String(parsed.episode_title || '').trim() || '剧集',
+      detected_language: String(parsed.detected_language || '').trim() || undefined,
+      episode_summary: summary,
+      characters,
+      ...(glossary ? { glossary } : {}),
+      updated_at: String(parsed.updated_at || '').trim() || '',
+    }
+  } catch {
+    return null
+  }
+}
+
+export const COPYRIGHT_ERROR_CODE = 'COPYRIGHT_RESTRICTED' as const
+export const COPYRIGHT_USER_DECISION_HINT =
+  '当前剧集视频或背景音乐触发版权保护限制。严禁 Agent 擅自重试、更换线路盲试、切分视频或私自剥离背景音轨；请立即暂停当前集并向用户如实说明版权报错详情，由用户决定下一步（如跳过本集继续下一集、替换去版权音乐后的原片再译制，或终止任务）。'
+
+export function isCopyrightRestrictionError(input: unknown): boolean {
+  const text = typeof input === 'string'
+    ? input
+    : input && typeof input === 'object'
+      ? `${(input as any).code || ''} ${(input as any).errorCode || ''} ${(input as any).message || ''}`
+      : String(input ?? '')
+  if (!text.trim()) return false
+  return /copyright|intellectual[\s_-]*property|ip[\s_-]*infring|music[\s_-]*rights|版权|著作权|侵权|受版权保护|音乐版权|音源版权/i.test(text)
+}
+
+/**
+ * 解析单集术语表 JSON：
+ * - 返回 `null` 表示该集尚未单独保存过术语表（应默认复用上一集 / 历史项目术语表）
+ * - 返回 `[]` 表示该集已显式清空术语表
+ * - 严格截断至单集上限 MAX_EPISODE_GLOSSARY_ITEMS (20)
+ */
+export function parseEpisodeGlossary(raw?: string | null): ReplaceGlossaryItem[] | null {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return null
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return null
+    return parsed
+      .map((g: any) => ({
+        source: String(g?.source ?? g?.src ?? '').trim().slice(0, 80),
+        target: String(g?.target ?? g?.dst ?? '').trim().slice(0, 120),
+      }))
+      .filter((g: ReplaceGlossaryItem) => Boolean(g.source))
+      .slice(0, MAX_EPISODE_GLOSSARY_ITEMS)
+  } catch {
+    return null
+  }
 }
 
 export interface ReplaceDubCue {
@@ -305,7 +399,7 @@ export function parseReplaceSettings(raw?: string | null): ReplaceProjectSetting
           target: String(g?.target ?? g?.dst ?? '').trim().slice(0, 120),
         }))
         .filter((g: ReplaceGlossaryItem) => Boolean(g.source))
-        .slice(0, 100)
+        .slice(0, MAX_EPISODE_GLOSSARY_ITEMS)
       : []
     return {
       maxSegmentSec,

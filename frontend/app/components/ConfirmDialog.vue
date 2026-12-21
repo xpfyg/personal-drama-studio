@@ -22,6 +22,8 @@
 <script setup>
 import { Trash2, Loader2 } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
+import { isImeComposing } from '~/utils/shortcut'
 
 const { t } = useI18n()
 
@@ -41,8 +43,14 @@ const effectiveTitle = computed(() => props.title || t('components.confirmDialog
 const effectiveConfirmText = computed(() => props.confirmText || t('common.delete'))
 const effectiveLoadingText = computed(() => props.loadingText || t('common.deleteLoading'))
 
+useDismissibleLayer({
+  open: () => Boolean(props.open),
+  priority: LAYER_PRIORITY.CONFIRM,
+  onDismiss: () => emit('cancel'),
+})
+
 function onKeydown(e) {
-  if (e.key === 'Escape') emit('cancel')
+  if (isImeComposing(e)) return
   if (e.key === 'Enter') emit('confirm')
 }
 

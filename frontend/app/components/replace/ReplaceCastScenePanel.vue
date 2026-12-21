@@ -593,6 +593,7 @@ import { Trash2, ZoomIn } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import ReplaceImageLightbox, { type ReplaceLightboxItem } from './ReplaceImageLightbox.vue'
 import { mediaUrl, replaceAPI } from '~/composables/useReplaceApi'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps<{
   projectId: number
@@ -626,6 +627,12 @@ const pickerOpen = ref(false)
 const pickerKind = ref<'char' | 'scene' | 'item'>('char')
 const pickerTargetId = ref<number>(0)
 const lightboxItem = ref<ReplaceLightboxItem | null>(null)
+
+useDismissibleLayer({
+  open: pickerOpen,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { pickerOpen.value = false },
+})
 
 function charMode(ch: any): 'replace_actor' | 'wardrobe_only' | 'keep' {
   if (ch?.replace_mode === 'wardrobe_only') return 'wardrobe_only'

@@ -82,7 +82,11 @@ export const replaceAPI = {
     dubs: any[]
   }>(episodeId ? `/replace/${id}?episode_id=${episodeId}` : `/replace/${id}`),
   createEpisode: (id: number, title?: string) => api.post<any>(`/replace/${id}/episodes`, title ? { title } : {}),
-  patchEpisode: (id: number, eid: number, payload: { title?: string }) => api.patch<any>(`/replace/${id}/episodes/${eid}`, payload),
+  patchEpisode: (
+    id: number,
+    eid: number,
+    payload: { title?: string; glossary?: Array<{ source: string; target: string }>; copy_prev_glossary?: boolean },
+  ) => api.patch<any>(`/replace/${id}/episodes/${eid}`, payload),
   deleteEpisode: (id: number, eid: number) => api.del(`/replace/${id}/episodes/${eid}`),
   patch: (id: number, data: { title?: string; settings?: Record<string, any> }) => api.patch(`/replace/${id}`, data),
   del: (id: number) => api.del(`/replace/${id}`),

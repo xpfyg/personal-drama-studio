@@ -26,16 +26,23 @@
 <script setup>
 import { Languages } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const { t } = useI18n()
 
-defineProps({
+const props = defineProps({
   open: { type: Boolean, default: false },
   title: { type: String, required: true },
   message: { type: String, required: true },
 })
 
 const emit = defineEmits(['confirm', 'cancel'])
+
+useDismissibleLayer({
+  open: () => Boolean(props.open),
+  priority: LAYER_PRIORITY.CONFIRM,
+  onDismiss: () => emit('cancel'),
+})
 </script>
 
 <style scoped>

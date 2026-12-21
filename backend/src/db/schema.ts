@@ -451,6 +451,8 @@ export const replaceEpisodes = sqliteTable('replace_episodes', {
   exportPath: text('export_path'),
   exportZipPath: text('export_zip_path'),
   subtitleEraseJson: text('subtitle_erase_json'),
+  glossaryJson: text('glossary_json'),
+  audioContextJson: text('audio_context_json'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 })

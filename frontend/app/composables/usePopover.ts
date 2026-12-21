@@ -9,6 +9,7 @@
  * - pointerdown outside → 关闭
  */
 import { ref, watch, nextTick, onBeforeUnmount, type CSSProperties, type Ref } from 'vue'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 export interface PopoverOptions {
   placement?: 'bottom-start' | 'bottom-end' | 'bottom'
@@ -110,11 +111,19 @@ export function usePopover(opts: PopoverOptions = {}): PopoverReturn {
     close()
   }
   function onResize() { close() }
-  function onKeydown(e: KeyboardEvent) {
-    if (e.key !== 'Escape') return
-    close()
-    anchorEl.value?.focus?.()
+  function focusTrigger() {
+    const focusable = anchorEl.value?.querySelector<HTMLElement>('button, [href], input, [tabindex]:not([tabindex="-1"])')
+    ;(focusable ?? anchorEl.value)?.focus?.({ preventScroll: true })
   }
+
+  useDismissibleLayer({
+    open: isOpen,
+    priority: LAYER_PRIORITY.POPOVER,
+    onDismiss: () => {
+      close()
+      focusTrigger()
+    },
+  })
   function onPointerDown(e: PointerEvent) {
     const t = e.target as Node
     if (anchorEl.value?.contains(t) || panelEl.value?.contains(t)) return
@@ -124,7 +133,6 @@ export function usePopover(opts: PopoverOptions = {}): PopoverReturn {
   function detachListeners() {
     document.removeEventListener('scroll', onScroll, true)
     document.removeEventListener('pointerdown', onPointerDown, true)
-    document.removeEventListener('keydown', onKeydown)
     window.removeEventListener('resize', onResize)
   }
 
@@ -133,7 +141,6 @@ export function usePopover(opts: PopoverOptions = {}): PopoverReturn {
       await position()
       document.addEventListener('scroll', onScroll, true)
       document.addEventListener('pointerdown', onPointerDown, true)
-      document.addEventListener('keydown', onKeydown)
       window.addEventListener('resize', onResize)
     } else {
       detachListeners()

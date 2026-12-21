@@ -741,7 +741,15 @@ export async function runVolcengineArkAudioTask(
     if (resp.status === 404 && /ModelNotOpen/i.test(`${errCode} ${errMsg}`)) {
       throw new VolcengineModelNotOpenError(model, errMsg)
     }
-    throw new Error(`火山方舟音频生成失败 (${resp.status}${errCode ? ` ${errCode}` : ''}): ${errMsg}`)
+    const err = new Error(`火山方舟音频生成失败 (${resp.status}${errCode ? ` ${errCode}` : ''}): ${errMsg}`) as Error & {
+      errorCode?: string
+      requiresUserDecision?: boolean
+    }
+    if (/copyright|intellectual[\s_-]*property|版权|著作权|侵权|音乐版权|音源版权/i.test(`${errCode} ${errMsg}`)) {
+      err.errorCode = 'COPYRIGHT_RESTRICTED'
+      err.requiresUserDecision = true
+    }
+    throw err
   }
 
   if (respJson?.error && (respJson.error.code || respJson.error.message)) {
@@ -750,7 +758,15 @@ export async function runVolcengineArkAudioTask(
     if (/ModelNotOpen/i.test(`${errCode} ${errMsg}`)) {
       throw new VolcengineModelNotOpenError(model, errMsg)
     }
-    throw new Error(`火山方舟音频生成错误 (${errCode || 'Error'}): ${errMsg}`)
+    const err = new Error(`火山方舟音频生成错误 (${errCode || 'Error'}): ${errMsg}`) as Error & {
+      errorCode?: string
+      requiresUserDecision?: boolean
+    }
+    if (/copyright|intellectual[\s_-]*property|版权|著作权|侵权|音乐版权|音源版权/i.test(`${errCode} ${errMsg}`)) {
+      err.errorCode = 'COPYRIGHT_RESTRICTED'
+      err.requiresUserDecision = true
+    }
+    throw err
   }
 
   const stems = extractStemsFromArkPayload(respJson)

@@ -1,7 +1,7 @@
 <template>
   <div v-if="open" class="task-drawer-overlay" @click.self="$emit('close')">
     <aside class="task-drawer" role="dialog" aria-modal="true" :aria-label="t('episode.tasks.title')">
-      <header class="task-drawer-head">
+      <header class="task-drawer-head app-drag">
         <div>
           <div class="video-task-title">{{ t('episode.tasks.title') }}</div>
           <div class="video-task-meta">{{ t('episode.tasks.meta', { n: rows.length }) }}</div>
@@ -118,8 +118,9 @@ import { useI18n } from 'vue-i18n'
 import { posterOf, thumbFallback, thumbOf } from '~/composables/useMedia'
 import { formatCostPair } from '~/composables/useFiremuxPricing'
 import { parseErrorDetail } from '~/composables/useToast'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
-defineProps<{
+const props = defineProps<{
   open: boolean
   rows: any[]
   activeCount: number
@@ -128,13 +129,19 @@ defineProps<{
   firemuxCostSummary?: { total_usd: number; total_cny: number; image_usd: number; video_usd: number; task_count: number } | null
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   (e: 'close'): void
   (e: 'refresh'): void
   (e: 'openImage', src: string, title: string): void
   (e: 'recover', taskId: number, storyboardId?: number): void
   (e: 'diagnostics', taskId: number): void
 }>()
+
+useDismissibleLayer({
+  open: () => Boolean(props.open),
+  priority: LAYER_PRIORITY.DRAWER,
+  onDismiss: () => emit('close'),
+})
 
 const { t, locale } = useI18n()
 

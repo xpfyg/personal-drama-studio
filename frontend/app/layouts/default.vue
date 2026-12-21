@@ -1,7 +1,7 @@
 <template>
   <div class="shell">
-    <!-- Unified 56px Top Header -->
-    <header class="topbar">
+    <!-- Unified Top Header (60px Web / 48px Native Desktop Chrome) -->
+    <header class="topbar app-drag" :class="{ 'is-scrolled': contentScrolled }">
       <div class="topbar-left">
         <button class="brand" @click="navigateTo('/')">
           <div class="brand-mark">
@@ -53,7 +53,7 @@
       <NuxtLink to="/settings" class="config-banner-link">{{ t('layout.banner.goSettings') }} →</NuxtLink>
     </div>
 
-    <main class="content">
+    <main ref="contentEl" class="content" @scroll.capture="onContentScroll">
       <slot />
     </main>
   </div>
@@ -74,6 +74,20 @@ const SERVICE_TYPE_LABELS = computed(() => ({
   video: t('common.serviceType.video'),
 }))
 const missingConfigLabels = ref([])
+const contentScrolled = ref(false)
+const contentEl = ref(null)
+
+function onContentScroll(e) {
+  const target = e?.target
+  if (!target || typeof target.scrollTop !== 'number') return
+  // 仅响应主内容区自身或页面级顶层滚动容器，忽略 textarea / 内嵌列表 / 下拉菜单等子容器滚动
+  const isPrimaryScroller =
+    target === contentEl.value
+    || target.parentElement === contentEl.value
+    || Boolean(target.classList?.contains('settings-scroll'))
+  if (!isPrimaryScroller) return
+  contentScrolled.value = target.scrollTop > 4
+}
 
 async function checkAiConfigs() {
   try {
@@ -86,7 +100,10 @@ async function checkAiConfigs() {
 }
 
 onMounted(checkAiConfigs)
-watch(() => route.path, checkAiConfigs)
+watch(() => route.path, () => {
+  contentScrolled.value = false
+  void checkAiConfigs()
+})
 watch(locale, checkAiConfigs)
 </script>
 
@@ -114,10 +131,28 @@ watch(locale, checkAiConfigs)
   align-items: center;
   height: 60px;
   padding: 0 28px;
-  background: var(--bg-0);
+  background: var(--header-bg);
+  backdrop-filter: var(--chrome-blur);
+  -webkit-backdrop-filter: var(--chrome-blur);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   z-index: 20;
+  transition:
+    padding-left var(--dur-3) var(--ease-standard),
+    padding-right var(--dur-3) var(--ease-standard),
+    box-shadow var(--dur-2) var(--ease-out);
+}
+.topbar.is-scrolled {
+  box-shadow: 0 1px 0 var(--border), var(--shadow-xs);
+}
+:root[data-desktop] .topbar {
+  height: var(--titlebar-h);
+  padding-left: max(28px, calc(var(--safe-left) + var(--chrome-pad-x)));
+  padding-right: max(28px, calc(var(--safe-right) + var(--chrome-pad-x)));
+}
+:root[data-desktop][data-ga-docked="true"] .topbar,
+:root[data-desktop].assistant-docked .topbar {
+  padding-right: 28px;
 }
 
 .topbar-left {
@@ -134,9 +169,10 @@ watch(locale, checkAiConfigs)
   border-radius: var(--radius);
   background: transparent;
   cursor: pointer;
-  transition: background 0.16s var(--ease-out);
+  transition: background-color var(--dur-1) var(--ease-out), box-shadow var(--dur-1) var(--ease-out);
 }
 .brand:hover { background: var(--bg-hover); }
+.brand:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .brand-mark {
   width: 28px;
   height: 28px;
@@ -156,7 +192,7 @@ watch(locale, checkAiConfigs)
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: var(--radius);
+  border-radius: var(--button-radius);
   background: var(--overlay-track);
 }
 
@@ -164,21 +200,25 @@ watch(locale, checkAiConfigs)
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 16px;
-  border-radius: calc(var(--radius) - 2px);
+  height: 30px;
+  padding: 0 15px;
+  border-radius: calc(var(--button-radius) - 2px);
   font-size: 13px;
-  font-weight: 550;
+  font-weight: var(--fw-medium);
   color: var(--text-2);
   text-decoration: none;
-  transition: all 0.16s var(--ease-out);
+  transition:
+    background-color var(--dur-2) var(--ease-standard),
+    color var(--dur-1) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-standard);
 }
-.nav-link:hover { color: var(--text-0); }
+.nav-link:hover { color: var(--text-0); background: var(--bg-hover); }
+.nav-link:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .nav-link.active {
   background: var(--seg-active-bg);
   color: var(--text-0);
-  font-weight: 650;
-  box-shadow: var(--shadow-xs);
+  font-weight: var(--fw-semibold);
+  box-shadow: var(--elev-1);
 }
 .nav-dot {
   width: 6px;

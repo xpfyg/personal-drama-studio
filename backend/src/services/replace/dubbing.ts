@@ -28,6 +28,8 @@ import { setProjectJobIfActive, startProjectJobToken } from './job-control.js'
 import {
   DEFAULT_DUB_MARGIN_V_PCT,
   DEFAULT_DUB_SUBTITLE_SCALE,
+  MAX_EPISODE_GLOSSARY_ITEMS,
+  parseEpisodeGlossary,
   parseReplaceSettings,
   resolveDubLanguageOption,
   type ReplaceDialogueEnhancement,
@@ -417,7 +419,7 @@ function mergeGlossaries(
     if (!src) continue
     map.set(src, String(item?.target || '').trim())
   }
-  return Array.from(map.entries()).slice(0, 100).map(([source, target]) => (
+  return Array.from(map.entries()).slice(0, MAX_EPISODE_GLOSSARY_ITEMS).map(([source, target]) => (
     target ? { source, target } : { source }
   ))
 }
@@ -479,7 +481,19 @@ export async function runEpisodeVideoDubbing(opts: {
         // ignore invalid json
       }
     }
-    const glossaries = mergeGlossaries(settings.translationGlossary || [], dubGlossary)
+    // 按剧集解析本集生效术语表（单集上限 20 词；未单独保存过则默认复用上一集 / 历史项目术语表）
+    const projectEpisodes = await db.select().from(schema.replaceEpisodes)
+      .where(eq(schema.replaceEpisodes.projectId, opts.projectId))
+      .orderBy(schema.replaceEpisodes.episodeNo, schema.replaceEpisodes.id)
+    let epGlossary: ReplaceGlossaryItem[] = (settings.translationGlossary || []).slice(0, MAX_EPISODE_GLOSSARY_ITEMS)
+    for (const pe of projectEpisodes) {
+      const own = parseEpisodeGlossary(pe.glossaryJson)
+      if (own !== null) epGlossary = own
+      if (pe.id === ep.id) break
+    }
+    const glossaries = dubGlossary.length
+      ? mergeGlossaries(epGlossary, dubGlossary)
+      : mergeGlossaries([], epGlossary)
     const dialogueEnhancement = normalizeDialogueEnhancement(dub.dialogueEnhancement)
 
     const dubDir = path.join(STORAGE_ROOT, 'replace', String(opts.projectId), `ep_${ep.id}`, 'dubs')

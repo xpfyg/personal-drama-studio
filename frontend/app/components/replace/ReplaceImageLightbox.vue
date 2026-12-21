@@ -97,6 +97,7 @@
 <script setup lang="ts">
 import { Loader2, Play, Scan, X } from 'lucide-vue-next'
 import { mediaUrl, replaceAPI } from '~/composables/useReplaceApi'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 export type ReplaceLightboxItem =
   | { kind: 'character'; character: any }
@@ -210,14 +211,11 @@ function onJumpToPlayer() {
   emit('close')
 }
 
-function onKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.item) {
-    emit('close')
-  }
-}
-
-onMounted(() => window.addEventListener('keydown', onKeyDown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
+useDismissibleLayer({
+  open: () => Boolean(props.item),
+  priority: LAYER_PRIORITY.LIGHTBOX,
+  onDismiss: () => emit('close'),
+})
 </script>
 
 <style scoped>

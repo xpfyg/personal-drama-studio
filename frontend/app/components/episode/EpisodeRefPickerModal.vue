@@ -231,6 +231,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { X, Search, Check, Maximize2, AtSign, Sparkles, Plus, Link2 } from 'lucide-vue-next'
 import { thumbOf, thumbFallback } from '~/composables/useMedia'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -258,6 +259,12 @@ const emit = defineEmits([
 const { t, locale } = useI18n()
 const isZh = computed(() => locale.value.startsWith('zh'))
 
+useDismissibleLayer({
+  open: () => Boolean(props.open),
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => emit('close'),
+})
+
 const activeCategory = ref('all') // 'all' | 'scene' | 'character' | 'prop' | 'bound'
 const searchQuery = ref('')
 const searchInputEl = ref(null)
@@ -269,14 +276,6 @@ watch(() => props.open, (isOpen) => {
     nextTick(() => searchInputEl.value?.focus())
   }
 })
-
-function onKeydown(e) {
-  if (props.open && e.key === 'Escape') {
-    emit('close')
-  }
-}
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 function assetImageSrc(item) {
   const raw = item?.image_url || item?.imageUrl || ''

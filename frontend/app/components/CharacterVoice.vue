@@ -1,5 +1,5 @@
 <template>
-  <section class="character-voice" :aria-label="t('characterVoice.forCharacter', { name: character.name })" @click.stop @keydown.stop>
+  <section class="character-voice" :aria-label="t('characterVoice.forCharacter', { name: character.name })" @click.stop @keydown="onSectionKeydown">
     <div class="voice-heading">
       <div class="voice-label"><AudioLines :size="14" /><span>{{ t('characterVoice.title') }}</span></div>
       <div class="voice-actions">
@@ -48,7 +48,7 @@
               <button type="button" :class="['vp-pill', { on: filterGender === 'child' }]" @click="filterGender = 'child'">{{ isZh ? '少年/童声' : 'Youth' }}</button>
               <button type="button" :class="['vp-pill', { on: filterGender === 'elder' }]" @click="filterGender = 'elder'">{{ isZh ? '长辈' : 'Elder' }}</button>
             </div>
-            <input v-model.trim="searchKw" class="input vp-search" :placeholder="isZh ? '搜音色名 / 标签 / 剧名角色…' : 'Search voices…'" />
+            <input ref="searchInputEl" v-model.trim="searchKw" class="input vp-search" :placeholder="isZh ? '搜音色名 / 标签 / 剧名角色…' : 'Search voices…'" />
             <button type="button" class="btn btn-sm" :disabled="busy" @click="fileInput?.click()">
               <Upload :size="12" /> {{ isZh ? '上传并绑定' : 'Upload' }}
             </button>
@@ -102,6 +102,7 @@ import { useI18n } from 'vue-i18n'
 import { toast } from 'vue-sonner'
 import { characterAPI, voiceLibraryAPI, type CharacterVoice } from '~/composables/useApi'
 import { toastError } from '~/composables/useToast'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps<{
   character: {
@@ -135,6 +136,13 @@ const filterGender = ref('all')
 const searchKw = ref('')
 const previewingId = ref<number | null>(null)
 const pickerAudioEl = ref<HTMLAudioElement | null>(null)
+const searchInputEl = ref<HTMLInputElement | null>(null)
+
+function onSectionKeydown(e: KeyboardEvent) {
+  // 放行 Escape 以便焦点停留在「音色库」触发按钮上时也能冒泡至全局 useLayerStack 关闭弹窗
+  if (e.key === 'Escape') return
+  e.stopPropagation()
+}
 
 const filteredVoices = computed(() => {
   const kw = searchKw.value.trim().toLowerCase()
@@ -165,6 +173,7 @@ function isCurrentVoice(v: any) {
 async function openPicker() {
   pickerOpen.value = true
   loadingVoices.value = true
+  void nextTick(() => searchInputEl.value?.focus({ preventScroll: true }))
   try {
     libraryVoices.value = await voiceLibraryAPI.list()
   } catch (e) {
@@ -179,6 +188,12 @@ function closePicker() {
   previewingId.value = null
   pickerOpen.value = false
 }
+
+useDismissibleLayer({
+  open: pickerOpen,
+  priority: LAYER_PRIORITY.LIGHTBOX,
+  onDismiss: () => closePicker(),
+})
 
 function togglePreview(v: any) {
   const el = pickerAudioEl.value

@@ -167,6 +167,7 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   // 校验规范目录（含内部 references/ 与 scripts/）、各检测到的 Agent 目录及全局 pds CLI
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'video-translate.md')), true)
+  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'audio-understand.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'clay-3d-modeling.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'seed-audio-pe.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'scripts', 'clay_kit.py')), true)
@@ -192,8 +193,15 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   }
 
   const pdsInstalledSkill = installed.status.skills.find((s: any) => s.slug === 'personal-drama-studio')
-  assert.equal(pdsInstalledSkill?.bundled_version, '2.1.1')
-  assert.equal(pdsInstalledSkill?.installed_version, '2.1.1')
+  assert.equal(pdsInstalledSkill?.bundled_version, '2.4.0')
+  assert.equal(pdsInstalledSkill?.installed_version, '2.4.0')
+  const installedVideoTranslateMd = fs.readFileSync(
+    path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'video-translate.md'),
+    'utf8',
+  )
+  assert.match(installedVideoTranslateMd, /translate extract-audio/)
+  assert.match(installedVideoTranslateMd, /COPYRIGHT_RESTRICTED/)
+  assert.match(installedVideoTranslateMd, /严禁先全局理解/)
   assert.equal(installed.status.skills.every((s: any) => s.status === 'up_to_date'), true)
   assert.equal(installed.status.cli.installed, true)
 

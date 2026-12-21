@@ -8,8 +8,8 @@
  * 后端可重启（startBackend）：存储位置迁移 = 停后端 → 搬文件 → 换 currentDataDir →
  * 重启后端（见 migrate.ts）；backendRestarting 期间抑制「异常退出」弹窗。
  */
-import { app, BrowserWindow, dialog, ipcMain, shell, utilityProcess } from 'electron'
-import type { UtilityProcess } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, shell, utilityProcess } from 'electron'
+import type { MenuItemConstructorOptions, UtilityProcess } from 'electron'
 import * as net from 'net'
 import * as fs from 'fs'
 import * as fsp from 'fs/promises'
@@ -18,6 +18,22 @@ import { registerMigrationIpc } from './migrate'
 import { registerUpdater, markQuitting } from './updater'
 import { createStartupLog, redactStartupLog, waitForBackend } from './startup'
 import { isAsciiPath, resolveRuntimeResources } from './runtime-resources'
+import {
+  createWindowStateController,
+  DARK_BG_COLOR,
+  DARK_CHROME_COLOR,
+  DARK_SYMBOL_COLOR,
+  DESKTOP_TITLEBAR_HEIGHT,
+  LIGHT_BG_COLOR,
+  LIGHT_CHROME_COLOR,
+  LIGHT_SYMBOL_COLOR,
+  loadWindowStateFile,
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  resolveInitialWindowState,
+  type DesktopTheme,
+  type DesktopThemeMode,
+} from './window-state'
 
 // 主进程打 CJS 产物，__dirname 天然可用（import.meta.url 在 CJS 下为 undefined）
 declare const __dirname: string
@@ -32,8 +48,11 @@ let runtimeResourcesDir = ''
 /** workspace 模板版本：内置模板更新时递增，触发向用户目录同步内置提示词与核心 Agent 技能 */
 const TEMPLATE_VERSION = '23'
 const STORAGE_CONFIG_FILE = 'storage-config.json'
+const WINDOW_STATE_FILE = 'window-state.json'
 
 let mainWindow: BrowserWindow | null = null
+let windowStateController: ReturnType<typeof createWindowStateController> | null = null
+let activeTheme: DesktopTheme = 'light'
 let backend: UtilityProcess | null = null
 let quitting = false
 let backendRestarting = false
@@ -299,19 +318,228 @@ function startBackend(): void {
   })
 }
 
-// ---- 窗口 ----
+// ---- 窗口与原生菜单 ----
+
+function windowStatePath(): string {
+  return path.join(app.getPath('userData'), WINDOW_STATE_FILE)
+}
+
+function sendMenuCommand(cmd: 'open-settings') {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  showMainWindow()
+  mainWindow.webContents.send?.('huobao:menu-command', cmd)
+}
+
+function getCurrentWindowState() {
+  return {
+    fullscreen: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen?.()),
+    maximized: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized?.()),
+    focused: Boolean(!mainWindow || mainWindow.isDestroyed() ? false : (mainWindow.isFocused?.() ?? true)),
+    platform: process.platform,
+  }
+}
+
+function broadcastWindowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  mainWindow.webContents.send?.('huobao:window-state', getCurrentWindowState())
+}
+
+function applyWindowsTitleBarOverlay(win: BrowserWindow | null, tone: DesktopTheme, explicitColor?: string) {
+  if (process.platform !== 'win32' || !win || win.isDestroyed() || typeof win.setTitleBarOverlay !== 'function') return
+  const symbolColor = tone === 'dark' ? DARK_SYMBOL_COLOR : LIGHT_SYMBOL_COLOR
+  const color = explicitColor || (tone === 'dark' ? DARK_CHROME_COLOR : LIGHT_CHROME_COLOR)
+  try {
+    win.setTitleBarOverlay({
+      color,
+      symbolColor,
+      height: DESKTOP_TITLEBAR_HEIGHT,
+    })
+  } catch { /* 旧平台或测试 mock 忽略 */ }
+}
+
+function setupApplicationMenu() {
+  if (!Menu || typeof Menu.setApplicationMenu !== 'function') return
+  if (process.platform === 'win32') {
+    // Windows 沉浸式标题栏彻底隐藏原生菜单栏，防止 Alt 弹出英文菜单；快捷键由 before-input-event 接管
+    Menu.setApplicationMenu(null)
+    return
+  }
+  if (process.platform !== 'darwin' || typeof Menu.buildFromTemplate !== 'function') return
+
+  const viewSubmenu: MenuItemConstructorOptions[] = [
+    { role: 'resetZoom', label: '实际大小' },
+    { role: 'zoomIn', label: '放大' },
+    { role: 'zoomOut', label: '缩小' },
+    { type: 'separator' },
+    { role: 'togglefullscreen', label: '进入全屏' },
+  ]
+  if (!app.isPackaged) {
+    viewSubmenu.push(
+      { type: 'separator' },
+      { role: 'reload', label: '重新加载' },
+      { role: 'toggleDevTools', label: '开发者工具' },
+    )
+  }
+
+  const template: MenuItemConstructorOptions[] = [
+    {
+      label: '拓途短剧工作台',
+      submenu: [
+        { role: 'about', label: '关于拓途短剧工作台' },
+        { type: 'separator' },
+        {
+          label: '设置…',
+          accelerator: 'CommandOrControl+,',
+          click: () => sendMenuCommand('open-settings'),
+        },
+        { type: 'separator' },
+        { role: 'services', label: '服务' },
+        { type: 'separator' },
+        { role: 'hide', label: '隐藏拓途短剧工作台' },
+        { role: 'hideOthers', label: '隐藏其他' },
+        { role: 'unhide', label: '全部显示' },
+        { type: 'separator' },
+        { role: 'quit', label: '退出拓途短剧工作台' },
+      ],
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo', label: '撤销' },
+        { role: 'redo', label: '重做' },
+        { type: 'separator' },
+        { role: 'cut', label: '剪切' },
+        { role: 'copy', label: '拷贝' },
+        { role: 'paste', label: '粘贴' },
+        { role: 'selectAll', label: '全选' },
+      ],
+    },
+    {
+      label: '显示',
+      submenu: viewSubmenu,
+    },
+    {
+      label: '窗口',
+      submenu: [
+        { role: 'minimize', label: '最小化' },
+        { role: 'zoom', label: '缩放' },
+        { type: 'separator' },
+        { role: 'front', label: '前置全部窗口' },
+      ],
+    },
+  ]
+
+  try {
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+  } catch { /* 测试环境忽略 */ }
+}
+
+function attachWindowsAccelerators(win: BrowserWindow) {
+  if (process.platform !== 'win32' || typeof win.webContents?.on !== 'function') return
+  win.webContents.on('before-input-event', (event, input) => {
+    if (!input || input.type !== 'keyDown') return
+    const key = String(input.key || '')
+    const ctrlOnly = Boolean(input.control && !input.alt && !input.meta)
+
+    if (!input.control && !input.alt && !input.meta && !input.shift && key === 'F11') {
+      if (input.isAutoRepeat) return
+      event.preventDefault()
+      win.setFullScreen?.(!win.isFullScreen?.())
+      return
+    }
+    if (ctrlOnly && !input.shift && key === ',') {
+      if (input.isAutoRepeat) return
+      event.preventDefault()
+      sendMenuCommand('open-settings')
+      return
+    }
+    if (ctrlOnly && !input.shift && key === '0') {
+      event.preventDefault()
+      win.webContents.setZoomLevel?.(0)
+      return
+    }
+    if (ctrlOnly && (key === '=' || key === '+')) {
+      event.preventDefault()
+      const cur = win.webContents.getZoomLevel?.() ?? 0
+      win.webContents.setZoomLevel?.(Math.min(3, cur + 0.5))
+      return
+    }
+    if (ctrlOnly && !input.shift && key === '-') {
+      event.preventDefault()
+      const cur = win.webContents.getZoomLevel?.() ?? 0
+      win.webContents.setZoomLevel?.(Math.max(-3, cur - 0.5))
+      return
+    }
+    if (!app.isPackaged && input.control && input.shift && !input.alt && !input.meta && key.toLowerCase() === 'i') {
+      if (input.isAutoRepeat) return
+      event.preventDefault()
+      win.webContents.toggleDevTools?.()
+    }
+  })
+}
 
 function createWindow(appDistDir = __dirname) {
+  const displays = screen?.getAllDisplays?.() ?? []
+  const primaryWorkArea = screen?.getPrimaryDisplay?.()?.workArea
+  const rawState = loadWindowStateFile(windowStatePath())
+  const initial = resolveInitialWindowState(rawState, displays, primaryWorkArea)
+  windowStateController = createWindowStateController(windowStatePath(), initial)
+
+  if (nativeTheme && initial.themeMode) {
+    try { nativeTheme.themeSource = initial.themeMode } catch { /* ignore */ }
+  }
+  const osTheme: DesktopTheme = nativeTheme?.shouldUseDarkColors ? 'dark' : 'light'
+  activeTheme = initial.themeMode === 'system'
+    ? osTheme
+    : (initial.theme ?? osTheme)
+  const bgColor = activeTheme === 'dark' ? DARK_BG_COLOR : LIGHT_BG_COLOR
+
+  const platformChromeOptions: Electron.BrowserWindowConstructorOptions =
+    process.platform === 'darwin'
+      ? {
+        titleBarStyle: 'hiddenInset',
+        trafficLightPosition: { x: 18, y: 17 },
+      }
+      : process.platform === 'win32'
+        ? {
+          titleBarStyle: 'hidden',
+          autoHideMenuBar: false,
+          titleBarOverlay: {
+            color: activeTheme === 'dark' ? DARK_CHROME_COLOR : LIGHT_CHROME_COLOR,
+            symbolColor: activeTheme === 'dark' ? DARK_SYMBOL_COLOR : LIGHT_SYMBOL_COLOR,
+            height: DESKTOP_TITLEBAR_HEIGHT,
+          },
+        }
+        : {}
+
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    ...(typeof initial.x === 'number' && typeof initial.y === 'number' ? { x: initial.x, y: initial.y } : {}),
+    width: initial.width,
+    height: initial.height,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     title: '拓途短剧工作台',
     show: true,
-    backgroundColor: '#f6f7fb',
+    backgroundColor: bgColor,
+    ...platformChromeOptions,
     webPreferences: {
       preload: path.join(appDistDir, 'preload.js'),
     },
   })
+
+  if (process.platform === 'win32') {
+    mainWindow.setMenuBarVisibility?.(false)
+    attachWindowsAccelerators(mainWindow)
+  }
+  if (initial.maximized) {
+    mainWindow.maximize?.()
+  }
+  windowStateController.attach(mainWindow)
+
+  for (const evt of ['enter-full-screen', 'leave-full-screen', 'maximize', 'unmaximize', 'focus', 'blur'] as const) {
+    mainWindow.on(evt, broadcastWindowState)
+  }
+
   mainWindow.once('ready-to-show', showMainWindow)
   mainWindow.webContents.on('render-process-gone', (_event, details) => failStartup(new Error(`界面进程退出：${details.reason} (${details.exitCode})`)))
   mainWindow.webContents.on('unresponsive', () => startupLog.write('renderer unresponsive'))
@@ -332,6 +560,7 @@ function createWindow(appDistDir = __dirname) {
     e.preventDefault()
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
   })
+  setupApplicationMenu()
   return mainWindow.loadFile(path.join(appDistDir, 'starting.html'))
 }
 
@@ -398,6 +627,36 @@ async function bootstrap() {
     failStartup(err)
   }
 }
+
+// ---- IPC：窗口壳状态与主题同步 ----
+
+ipcMain.handle('huobao:window-state', () => getCurrentWindowState())
+
+ipcMain.handle('huobao:set-chrome', (_event, opts?: {
+  theme?: DesktopTheme
+  mode?: DesktopThemeMode
+  tone?: DesktopTheme
+  color?: string
+}) => {
+  const nextTheme: DesktopTheme = opts?.theme === 'dark' ? 'dark' : 'light'
+  const nextMode: DesktopThemeMode | undefined =
+    opts?.mode === 'dark' || opts?.mode === 'light' || opts?.mode === 'system' ? opts.mode : undefined
+  const effectiveTone: DesktopTheme = opts?.tone === 'dark' || opts?.tone === 'light' ? opts.tone : nextTheme
+
+  activeTheme = nextTheme
+  windowStateController?.setThemePreference(nextTheme, nextMode)
+
+  if (nativeTheme) {
+    try {
+      nativeTheme.themeSource = nextMode ?? nextTheme
+    } catch { /* ignore */ }
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setBackgroundColor?.(nextTheme === 'dark' ? DARK_BG_COLOR : LIGHT_BG_COLOR)
+    applyWindowsTitleBarOverlay(mainWindow, effectiveTone, opts?.color)
+  }
+  return { ok: true }
+})
 
 // ---- IPC：存储位置 ----
 

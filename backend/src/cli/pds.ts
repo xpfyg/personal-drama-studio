@@ -1323,8 +1323,27 @@ function enrichDubPaths(dub: any) {
   }
 }
 
-function parseGlossaryEntriesRaw(rawInput: string | unknown): Array<{ source: string; target: string }> {
+const MAX_EPISODE_GLOSSARY_ITEMS = 20
+const COPYRIGHT_ERROR_CODE = 'COPYRIGHT_RESTRICTED'
+const COPYRIGHT_USER_DECISION_HINT =
+  '当前剧集视频或背景音乐触发版权保护限制。严禁 Agent 擅自重试、更换线路盲试、切分视频或私自剥离背景音轨；请立即暂停当前集并向用户如实说明版权报错详情，由用户决定下一步（如跳过本集继续下一集、替换去版权音乐后的原片再译制，或终止任务）。'
+
+function isCliCopyrightError(input: unknown): boolean {
+  const text = typeof input === 'string'
+    ? input
+    : input && typeof input === 'object'
+      ? `${(input as any).code || ''} ${(input as any).errorCode || ''} ${(input as any).error_code || ''} ${(input as any).message || ''} ${(input as any).error_msg || ''}`
+      : String(input ?? '')
+  if (!text.trim()) return false
+  return /copyright|intellectual[\s_-]*property|ip[\s_-]*infring|music[\s_-]*rights|版权|著作权|侵权|受版权保护|音乐版权|音源版权/i.test(text)
+}
+
+function parseGlossaryEntriesRaw(
+  rawInput: string | unknown,
+  opts?: { allowTruncate?: boolean },
+): Array<{ source: string; target: string }> {
   let raw: unknown = rawInput
+  let list: Array<{ source: string; target: string }>
   if (typeof rawInput === 'string') {
     const trimmed = rawInput.trim()
     if (!trimmed) return []
@@ -1334,13 +1353,23 @@ function parseGlossaryEntriesRaw(rawInput: string | unknown): Array<{ source: st
       } catch (err: any) {
         throw new Error(`术语表 JSON 解析失败：${err?.message || err}`)
       }
+      const arr = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : null)
+      if (!arr) {
+        throw new Error('术语表必须是 JSON 数组（如 [{"source":"林风","target":"Ethan"}]）或 "原名=译名,原名2=译名2" 简写')
+      }
+      list = arr
+        .map((item: any) => ({
+          source: String(item?.source ?? item?.src ?? '').trim().slice(0, 80),
+          target: String(item?.target ?? item?.dst ?? '').trim().slice(0, 120),
+        }))
+        .filter(item => Boolean(item.source))
     } else {
       // 支持简写格式："林风=Ethan,苏晚=Elena" 或 "林风:Lin Feng;苏晚:Su Wan"
       const pairs = trimmed
         .split(/[,，;\n]+/)
         .map(s => s.trim())
         .filter(Boolean)
-      const list: Array<{ source: string; target: string }> = []
+      list = []
       for (const pair of pairs) {
         const m = pair.match(/^([^=:：=>]+?)\s*(?:=>|=|:|：)\s*(.*)$/)
         if (!m) {
@@ -1350,20 +1379,25 @@ function parseGlossaryEntriesRaw(rawInput: string | unknown): Array<{ source: st
         const target = m[2].trim().slice(0, 120)
         if (source) list.push({ source, target })
       }
-      return list.slice(0, 100)
     }
+  } else {
+    const arr = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : null)
+    if (!arr) {
+      throw new Error('术语表必须是 JSON 数组（如 [{"source":"林风","target":"Ethan"}]）或 "原名=译名,原名2=译名2" 简写')
+    }
+    list = arr
+      .map((item: any) => ({
+        source: String(item?.source ?? item?.src ?? '').trim().slice(0, 80),
+        target: String(item?.target ?? item?.dst ?? '').trim().slice(0, 120),
+      }))
+      .filter(item => Boolean(item.source))
   }
-  const arr = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : null)
-  if (!arr) {
-    throw new Error('术语表必须是 JSON 数组（如 [{"source":"林风","target":"Ethan"}]）或 "原名=译名,原名2=译名2" 简写')
+  if (!opts?.allowTruncate && list.length > MAX_EPISODE_GLOSSARY_ITEMS) {
+    throw new Error(
+      `单集术语表上限为 ${MAX_EPISODE_GLOSSARY_ITEMS} 个词条（当前传入 ${list.length} 个）。请先理解当前剧集出场人物与台词，精选 ≤${MAX_EPISODE_GLOSSARY_ITEMS} 个本集核心词条后再用 --set 写入本集术语表。`,
+    )
   }
-  return arr
-    .map((item: any) => ({
-      source: String(item?.source ?? item?.src ?? '').trim().slice(0, 80),
-      target: String(item?.target ?? item?.dst ?? '').trim().slice(0, 120),
-    }))
-    .filter(item => Boolean(item.source))
-    .slice(0, 100)
+  return list.slice(0, MAX_EPISODE_GLOSSARY_ITEMS)
 }
 
 function parseTranslateGlossary(flags: Record<string, string | boolean>): Array<{ source: string; target: string }> | undefined {
@@ -1465,7 +1499,22 @@ async function waitForDubCompletion(
       return enrichDubPaths(row)
     }
     if (status === 'failed') {
-      throw new Error(row.error_msg || `译制轨 #${dubId} (${row.target_language}) 执行失败`)
+      const errMsg = row.error_msg || `译制轨 #${dubId} (${row.target_language}) 执行失败`
+      const err = new Error(errMsg) as Error & {
+        errorCode?: string
+        requiresUserDecision?: boolean
+        actionRequired?: string
+        episodeId?: number
+        projectId?: number
+      }
+      if (row.is_copyright_error || row.error_code === COPYRIGHT_ERROR_CODE || isCliCopyrightError(errMsg)) {
+        err.errorCode = COPYRIGHT_ERROR_CODE
+        err.requiresUserDecision = true
+        err.actionRequired = row.user_decision_hint || COPYRIGHT_USER_DECISION_HINT
+        err.episodeId = episodeId
+        err.projectId = projectId
+      }
+      throw err
     }
     await sleep(3000)
   }
@@ -1488,6 +1537,163 @@ async function copyOrDownloadStorageFile(
   return absDest
 }
 
+async function handleAudioExtractAction(
+  client: StudioClient,
+  flags: Record<string, string | boolean>,
+  positionalArg?: string,
+): Promise<any> {
+  const projectId = flagNum(flags, 'project')
+  const filePathFlag = flagStr(flags, 'file') || (!projectId && positionalArg && !/^\d+$/.test(positionalArg) ? positionalArg : undefined)
+  const outPath = flagStr(flags, 'out')
+  const force = flagBool(flags, 'force')
+  const startSec = flagNum(flags, 'start')
+  const durationSec = flagNum(flags, 'duration')
+
+  if (projectId && Number.isInteger(projectId) && projectId > 0) {
+    const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
+    const payload: Record<string, any> = {}
+    if (filePathFlag) payload.file_path = path.resolve(filePathFlag)
+    if (force) payload.force = true
+    const res = await client.request<any>(
+      'POST',
+      `/replace/${projectId}/episodes/${epId}/extract-audio`,
+      payload,
+      180_000,
+    )
+    let copiedAudioPath: string | null = null
+    if (outPath && res?.audio_path) {
+      copiedAudioPath = await copyOrDownloadStorageFile(client, res.audio_path, outPath)
+    }
+    return {
+      ...res,
+      audio_abs_path: res?.audio_abs_path || resolveLocalDataAbsPath(res?.audio_path),
+      ...(copiedAudioPath ? { copied_audio_path: copiedAudioPath } : {}),
+    }
+  }
+
+  if (!filePathFlag) {
+    throw new Error('请提供 --project <id> [--episode <eid>] 或 --file <视频路径>')
+  }
+  const payload: Record<string, any> = {
+    file_path: path.resolve(filePathFlag),
+  }
+  if (outPath) payload.output_path = path.resolve(outPath)
+  if (force) payload.force = true
+  if (startSec !== undefined) payload.start_sec = startSec
+  if (durationSec !== undefined) payload.duration_sec = durationSec
+  return await client.request<any>('POST', '/replace/audio/extract', payload, 180_000)
+}
+
+async function handleAudioUnderstandAction(
+  client: StudioClient,
+  flags: Record<string, string | boolean>,
+  opts?: { defaultMode?: 'episode_translate' | 'transcribe' | 'ask'; positionalArg?: string },
+): Promise<any> {
+  const projectId = flagNum(flags, 'project')
+  const filePathFlag = flagStr(flags, 'file') || (!projectId && opts?.positionalArg && !/^\d+$/.test(opts.positionalArg) ? opts.positionalArg : undefined)
+  const audioFileFlag = flagStr(flags, 'audio-file')
+  const mode = (flagStr(flags, 'mode') || opts?.defaultMode || 'episode_translate').trim().toLowerCase()
+  const lang = flagStr(flags, 'lang') || 'en'
+  const prompt = flagStr(flags, 'prompt')
+  const startSec = flagNum(flags, 'start')
+  const durationSec = flagNum(flags, 'duration')
+  const model = flagStr(flags, 'model')
+  const configId = flagNum(flags, 'config')
+  const applyGlossary = flagBool(flags, 'apply-glossary')
+  const prevGlossaryRaw = flagStr(flags, 'prev-glossary')
+  const prevGlossary = prevGlossaryRaw ? parseGlossaryEntriesRaw(prevGlossaryRaw, { allowTruncate: true }) : undefined
+  const prevContextFile = flagStr(flags, 'prev-context-file')
+  const prevContextRaw = prevContextFile
+    ? fs.readFileSync(path.resolve(prevContextFile), 'utf8').trim()
+    : flagStr(flags, 'prev-context')?.trim()
+  const outPath = flagStr(flags, 'out')
+
+  const payload: Record<string, any> = {
+    mode,
+    target_language: lang,
+  }
+  if (filePathFlag) payload.file_path = path.resolve(filePathFlag)
+  if (audioFileFlag) payload.audio_file_path = path.resolve(audioFileFlag)
+  if (prompt) payload.prompt = prompt
+  if (startSec !== undefined) payload.start_sec = startSec
+  if (durationSec !== undefined) payload.duration_sec = durationSec
+  if (model) payload.model = model
+  if (configId !== undefined) payload.config_id = configId
+  if (prevGlossary) payload.previous_glossary = prevGlossary
+  if (prevContextRaw) payload.previous_context = prevContextRaw
+  if (applyGlossary) payload.apply_glossary = true
+
+  let result: any
+  if (projectId && Number.isInteger(projectId) && projectId > 0) {
+    const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
+    result = await client.request<any>(
+      'POST',
+      `/replace/${projectId}/episodes/${epId}/understand-audio`,
+      payload,
+      240_000,
+    )
+  } else {
+    if (!payload.file_path) {
+      throw new Error('请提供 --file <音视频路径> 或 --project <id> [--episode <eid>]')
+    }
+    result = await client.request<any>(
+      'POST',
+      '/replace/audio/understand',
+      payload,
+      240_000,
+    )
+  }
+
+  if (outPath) {
+    const absOut = path.resolve(outPath)
+    fs.mkdirSync(path.dirname(absOut), { recursive: true })
+    fs.writeFileSync(absOut, JSON.stringify(result, null, 2), 'utf8')
+    return {
+      ...result,
+      saved_json_path: absOut,
+    }
+  }
+  return result
+}
+
+async function handleAudioCommand(
+  client: StudioClient,
+  sub: string | undefined,
+  arg3: string | undefined,
+  flags: Record<string, string | boolean>,
+): Promise<any> {
+  if (!sub || sub === 'help') {
+    printHelp()
+    return { ok: true }
+  }
+  if (sub === 'status' || sub === 'models') {
+    const assets = await client.request<any>('GET', '/replace/library/assets')
+    return assets?.audio_understanding || { available: false }
+  }
+  if (sub === 'extract' || sub === 'extract-audio') {
+    return await handleAudioExtractAction(client, flags, arg3)
+  }
+  if (sub === 'understand' || sub === 'translate') {
+    return await handleAudioUnderstandAction(client, flags, {
+      defaultMode: 'episode_translate',
+      positionalArg: arg3,
+    })
+  }
+  if (sub === 'transcribe' || sub === 'asr') {
+    return await handleAudioUnderstandAction(client, flags, {
+      defaultMode: 'transcribe',
+      positionalArg: arg3,
+    })
+  }
+  if (sub === 'ask' || sub === 'qa') {
+    return await handleAudioUnderstandAction(client, flags, {
+      defaultMode: 'ask',
+      positionalArg: arg3,
+    })
+  }
+  throw new Error(`未知 audio 子命令: ${sub}（支持 status | extract | understand | translate | transcribe | ask）`)
+}
+
 async function handleTranslateCommand(
   client: StudioClient,
   sub: string | undefined,
@@ -1508,8 +1714,20 @@ async function handleTranslateCommand(
       relay_available: configs.some(c => c?.supports_video_dubbing && c?.channel_type === 'relay'),
       media_relay_ready: Boolean(assets?.media_relay_ready),
       subtitle_eraser: assets?.subtitle_eraser || null,
+      audio_understanding: assets?.audio_understanding || null,
       supported_languages: TRANSLATE_SUPPORTED_LANGUAGES,
     }
+  }
+
+  if (sub === 'extract-audio') {
+    return await handleAudioExtractAction(client, flags, arg3)
+  }
+
+  if (sub === 'understand-audio' || sub === 'understand') {
+    return await handleAudioUnderstandAction(client, flags, {
+      defaultMode: 'episode_translate',
+      positionalArg: arg3,
+    })
   }
 
   if (sub === 'eraser-status') {
@@ -1595,23 +1813,49 @@ async function handleTranslateCommand(
     if (!Number.isInteger(projectId) || projectId <= 0) {
       throw new Error('请通过 --project <id> 指定视频翻译项目 ID')
     }
-    const detail = await client.request<any>('GET', `/replace/${projectId}`)
-    const existingRaw = Array.isArray(detail?.project?.settings?.translationGlossary)
-      ? detail.project.settings.translationGlossary
-      : []
-    const existing = parseGlossaryEntriesRaw(existingRaw)
+    const epId = await resolveTranslateEpisodeId(client, projectId, flagNum(flags, 'episode'))
+    const detail = await client.request<any>('GET', `/replace/${projectId}?episode_id=${epId}`)
+    const activeEp = detail?.active_episode || null
+    const existingRaw = Array.isArray(activeEp?.glossary)
+      ? activeEp.glossary
+      : (Array.isArray(detail?.project?.settings?.translationGlossary) ? detail.project.settings.translationGlossary : [])
+    const existing = parseGlossaryEntriesRaw(existingRaw, { allowTruncate: true })
 
+    const shouldCopyPrev = flagBool(flags, 'copy-prev')
     const shouldClear = flagBool(flags, 'clear')
     const setFile = flagStr(flags, 'set-file')
     const setRaw = flagStr(flags, 'set')
     const addRaw = flagStr(flags, 'add')
     const glossaryFromFlag = parseTranslateGlossary(flags)
 
-    if (!shouldClear && !setFile && !setRaw && !addRaw && !glossaryFromFlag) {
+    if (!shouldCopyPrev && !shouldClear && !setFile && !setRaw && !addRaw && !glossaryFromFlag) {
       return {
         project_id: projectId,
+        episode_id: epId,
+        episode_no: activeEp?.episode_no ?? 1,
+        episode_title: activeEp?.title || null,
+        max_items: MAX_EPISODE_GLOSSARY_ITEMS,
         total: existing.length,
+        glossary_inherited: Boolean(activeEp?.glossary_inherited),
         glossary: existing,
+      }
+    }
+
+    if (shouldCopyPrev) {
+      const updatedEp = await client.request<any>('PATCH', `/replace/${projectId}/episodes/${epId}`, {
+        copy_prev_glossary: true,
+      })
+      const saved = Array.isArray(updatedEp?.glossary) ? updatedEp.glossary : []
+      return {
+        project_id: projectId,
+        episode_id: epId,
+        episode_no: updatedEp?.episode_no ?? activeEp?.episode_no ?? 1,
+        episode_title: updatedEp?.title || activeEp?.title || null,
+        updated: true,
+        copied_from_prev: true,
+        max_items: MAX_EPISODE_GLOSSARY_ITEMS,
+        total: saved.length,
+        glossary: saved,
       }
     }
 
@@ -1626,20 +1870,25 @@ async function handleTranslateCommand(
       const merged = new Map<string, string>()
       for (const item of existing) merged.set(item.source, item.target)
       for (const item of incoming) merged.set(item.source, item.target)
-      nextGlossary = Array.from(merged.entries())
-        .slice(0, 100)
-        .map(([source, target]) => ({ source, target }))
+      if (merged.size > MAX_EPISODE_GLOSSARY_ITEMS) {
+        throw new Error(
+          `合并后本集术语表共 ${merged.size} 个词条，超过单集上限 ${MAX_EPISODE_GLOSSARY_ITEMS} 个。请先理解当前剧集实际出场人物与台词，重新生成 ≤${MAX_EPISODE_GLOSSARY_ITEMS} 个词条并用 --set 覆盖本集术语表。`,
+        )
+      }
+      nextGlossary = Array.from(merged.entries()).map(([source, target]) => ({ source, target }))
     }
 
-    const updated = await client.request<any>('PATCH', `/replace/${projectId}`, {
-      settings: { translationGlossary: nextGlossary },
+    const updatedEp = await client.request<any>('PATCH', `/replace/${projectId}/episodes/${epId}`, {
+      glossary: nextGlossary,
     })
-    const saved = Array.isArray(updated?.settings?.translationGlossary)
-      ? updated.settings.translationGlossary
-      : nextGlossary
+    const saved = Array.isArray(updatedEp?.glossary) ? updatedEp.glossary : nextGlossary
     return {
       project_id: projectId,
+      episode_id: epId,
+      episode_no: updatedEp?.episode_no ?? activeEp?.episode_no ?? 1,
+      episode_title: updatedEp?.title || activeEp?.title || null,
       updated: true,
+      max_items: MAX_EPISODE_GLOSSARY_ITEMS,
       total: saved.length,
       glossary: saved,
     }
@@ -2150,12 +2399,18 @@ function printHelp() {
   skills external-status                       查看外部 Agent（Claude Code/Codex/Cursor/Antigravity 等）安装状态
   skills install-external [--source bundled|github] [--agents a,b]
                                                一键安装或更新工作台 .agents/skills 与全局 pds CLI 到外部 Agent
-  translate models                             查看可用 SeedAudio 1.5 线路（官方直连 / 中转站）与支持的 13 个语种
+  translate models                             查看可用 SeedAudio 1.5 线路、音频理解能力（coze-2-2-turbo）与支持的 13 个语种
+  translate extract-audio --project <id> [--episode <eid>] [--out <mp3Path>] [--force]
+                                               第 1 步：提取当前剧集视频的标准化音频文件（16kHz 单声道 MP3）并缓存供音频理解复用
+  translate understand-audio --project <id> [--episode <eid>] [--lang en] [--prev-context '...'] [--prev-glossary '...'] [--apply-glossary] [--out <json>]
+                                               第 2 步：用中转站 coze-2-2-turbo 理解本集音频（自动携带前序剧集剧情/人物/术语上下文）并提取人物、剧情与术语
+  audio status | extract | understand | translate | transcribe | ask --file <path> [--lang en] [--prev-context '...'] [--prompt '...'] [--out <json>]
+                                               独立多模态音频提取、理解与翻译入口（供无原生听觉能力的外部 Agent 提取音频并听音/转写/翻译）
   translate eraser-status                      查看路线 A（默认免安装）与路线 B（PP-OCRv4 + STTN AI 小模型）安装状态
   translate install-eraser [--wait]            一键安装下载路线 B（PP-OCRv4_det 4.5MB + STTN 63.2MB）独立环境与权重
   translate list | create --title <t> | get --project <id> | delete --project <id> | add-episode --project <id>
-  translate glossary --project <id> [--add '[{"source":"林风","target":"Ethan"}]' | --add "林风=Ethan,苏晚=Elena" | --set '<json>' | --clear]
-                                               查看或录入人名/专有名词到「全剧术语表」，跨集自动复用
+  translate glossary --project <id> [--episode <eid>] [--set '[{"source":"林风","target":"Ethan"}]' | --set "林风=Ethan,苏晚=Elena" | --add '<json>' | --copy-prev | --clear]
+                                               查看或按集生成/设置「本集术语表」（单集上限 20 词；新建集默认复用上一集，外部 Agent 建议按当前集重新 --set）
   translate upload --project <id> [--episode <eid>] --file <mp4Path>
   translate detect-subtitles --project <id> [--episode <eid>]
                                                按 260-3400Hz 人声波段抽说话帧 + 视觉模型检测原片是否有硬字幕（有则默认开路线 A）
@@ -3389,6 +3644,8 @@ async function main() {
     } else {
       throw new Error(`未知 skills 子命令: ${sub}（支持 list | enable | disable | import | read | external-status | install-external）`)
     }
+  } else if (cmd === 'audio') {
+    output = await handleAudioCommand(client, sub, arg3, flags)
   } else if (cmd === 'translate' || cmd === 'video-translate') {
     output = await handleTranslateCommand(client, sub, arg3, flags)
   } else if (cmd === 'pipeline' && sub === 'run') {
@@ -3407,16 +3664,27 @@ async function main() {
 
 main().catch((err: any) => {
   const asJson = process.argv.includes('--json')
-  const payload = {
+  const errText = err?.message || String(err)
+  const isCopyright = err?.errorCode === COPYRIGHT_ERROR_CODE || isCliCopyrightError(errText)
+  const payload: Record<string, any> = {
     ok: false,
-    error: err?.message || String(err),
-    error_code: err?.errorCode || err?.code,
-    activation_url: err?.activationUrl,
+    error: errText,
+    error_code: isCopyright ? COPYRIGHT_ERROR_CODE : (err?.errorCode || err?.code),
+    ...(isCopyright || err?.requiresUserDecision ? {
+      requires_user_decision: true,
+      action_required: err?.actionRequired || COPYRIGHT_USER_DECISION_HINT,
+    } : {}),
+    ...(err?.projectId !== undefined ? { project_id: err.projectId } : {}),
+    ...(err?.episodeId !== undefined ? { episode_id: err.episodeId } : {}),
+    ...(err?.activationUrl ? { activation_url: err.activationUrl } : {}),
   }
   if (asJson) {
     console.error(JSON.stringify(payload, null, 2))
   } else {
     console.error(`❌ ${payload.error}`)
+    if (payload.action_required) {
+      console.error(`⚠️ ${payload.action_required}`)
+    }
   }
   process.exit(1)
 })

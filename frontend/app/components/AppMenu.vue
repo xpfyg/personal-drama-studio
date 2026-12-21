@@ -60,3 +60,18 @@ watch(isOpen, (v) => emit('update:open', v))
 
 const placement = actualPlacement
 </script>
+
+<style>
+.app-menu[data-placement="bottom"] {
+  transform-origin: top center;
+}
+.app-menu[data-placement="top"] {
+  transform-origin: bottom center;
+}
+.app-menu-leave-active {
+  transition: opacity 120ms var(--ease-in);
+}
+.app-menu-leave-to {
+  opacity: 0;
+}
+</style>

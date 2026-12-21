@@ -468,6 +468,8 @@ export const sqliteSchemaStatements = [
     export_path TEXT,
     export_zip_path TEXT,
     subtitle_erase_json TEXT,
+    glossary_json TEXT,
+    audio_context_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
@@ -800,6 +802,12 @@ export function initSqliteSchema(sqlite: Database.Database) {
   const replaceEpColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_episodes)').all() as { name: string }[]).map(c => c.name))
   if (!replaceEpColumns.has('subtitle_erase_json')) {
     sqlite.exec('ALTER TABLE replace_episodes ADD COLUMN subtitle_erase_json TEXT')
+  }
+  if (!replaceEpColumns.has('glossary_json')) {
+    sqlite.exec('ALTER TABLE replace_episodes ADD COLUMN glossary_json TEXT')
+  }
+  if (!replaceEpColumns.has('audio_context_json')) {
+    sqlite.exec('ALTER TABLE replace_episodes ADD COLUMN audio_context_json TEXT')
   }
 
   const replaceDubColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_dubs)').all() as { name: string }[]).map(c => c.name))

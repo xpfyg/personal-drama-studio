@@ -379,6 +379,7 @@
 import { computed, ref, watch } from 'vue'
 import { Loader2, Sparkles } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps<{
   storyboard: any
@@ -419,6 +420,11 @@ const isZh = computed(() => String(locale.value || '').startsWith('zh'))
 const activeTab = ref<'narrative' | 'blocking'>('narrative')
 const includePrevTail = ref(true)
 const canvasOpen = ref(false)
+useDismissibleLayer({
+  open: canvasOpen,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { canvasOpen.value = false },
+})
 const floorRef = ref<HTMLElement | null>(null)
 const newElementName = ref('')
 

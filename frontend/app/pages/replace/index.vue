@@ -147,6 +147,7 @@
 import { Film, Languages, Plus, Sparkles, Trash2 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import { formatSec, mediaUrl, replaceAPI, type ReplaceProjectType } from '~/composables/useReplaceApi'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const loading = ref(true)
 const items = ref<any[]>([])
@@ -155,6 +156,12 @@ const showCreate = ref(false)
 const newProjectType = ref<ReplaceProjectType>('visual_replace')
 const newTitle = ref('')
 const creating = ref(false)
+
+useDismissibleLayer({
+  open: showCreate,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!creating.value) showCreate.value = false },
+})
 
 const filterTabs = computed(() => [
   { value: 'all' as const, label: '全部项目', count: items.value.length },

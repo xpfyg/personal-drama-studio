@@ -71,6 +71,49 @@ const server = http.createServer(async (req, res) => {
   const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
   capturedArkRequests.push({ method: req.method || '', url, body })
 
+  if (req.method === 'POST' && url === '/v1/chat/completions') {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'chatcmpl-coze-audio-001',
+      model: body?.model || 'coze-2-2-turbo',
+      choices: [
+        {
+          index: 0,
+          finish_reason: 'stop',
+          message: {
+            role: 'assistant',
+            reasoning_content: 'Listening to the audio segment and extracting speakers and glossary.',
+            content: JSON.stringify({
+              detected_language: 'zh',
+              episode_summary: '林渊与沈墨在雨夜对峙，决定重启调查。',
+              characters: [
+                { name: '林渊', suggested_translation: 'Lin Yuan', gender: 'male', role_note: '男主' },
+                { name: '沈墨', suggested_translation: 'Marcus', gender: 'male', role_note: '对手' },
+              ],
+              recommended_glossary: [
+                { source: '林渊', target: 'Lin Yuan' },
+                { source: '沈墨', target: 'Marcus' },
+                { source: '青龙会', target: 'Azure Dragon Guild' },
+              ],
+              utterances: [
+                {
+                  index: 1,
+                  start_sec: 0.2,
+                  end_sec: 1.6,
+                  speaker: '林渊',
+                  source_text: '沈墨，青龙会的账我们今晚算清。',
+                  target_text: 'Marcus, we settle the Azure Dragon Guild score tonight.',
+                },
+              ],
+            }),
+          },
+        },
+      ],
+      usage: { prompt_tokens: 180, completion_tokens: 140, total_tokens: 320 },
+    }))
+    return
+  }
+
   if (failFirstRelayWith504 && url === '/v1/audio/speech') {
     relayCallCount += 1
     if (relayCallCount === 1) {
@@ -78,6 +121,17 @@ const server = http.createServer(async (req, res) => {
       res.end('<html><head><title>504 Gateway Time-out</title></head><body><h1>504 Gateway Time-out</h1><hr><center>nginx</center></body></html>')
       return
     }
+  }
+
+  if (body?.dubbing_config?.target_language === 'fr') {
+    res.writeHead(400, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({
+      error: {
+        code: 'InputAudioCopyrightDetected',
+        message: '检测到原视频背景音乐受版权保护，无法执行视频翻配 (music copyright restricted)',
+      },
+    }))
+    return
   }
 
   const reqInclude = Array.isArray(body?.include)
@@ -734,7 +788,7 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
     assert.ok(previewOut.data.after_frame_abs_path && fs.existsSync(previewOut.data.after_frame_abs_path))
     assert.ok(fs.existsSync(previewCopiedMp4))
 
-    // 校验 pds translate glossary 录入/合并/读取「全剧术语表」（支持简写与 src/dst 兼容）
+    // 校验 pds translate glossary 按单集独立管理（上限 20 词、新建集默认复用上一集、独立 --set 不污染上一集）
     const glossAdd1 = await runPds([
       'translate', 'glossary',
       '--project', String(projectId),
@@ -742,6 +796,7 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
     ])
     assert.equal(glossAdd1.ok, true)
     assert.equal(glossAdd1.data.updated, true)
+    assert.equal(glossAdd1.data.max_items, 20)
     assert.equal(glossAdd1.data.total, 2)
 
     const glossAdd2 = await runPds([
@@ -764,11 +819,198 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
     assert.equal(getOut.ok, true)
     assert.equal(getOut.data.project.id, projectId)
     assert.equal(getOut.data.active_episode.subtitle_erase.mode, 'smart_stroke')
-    assert.equal(getOut.data.project.settings.translationGlossary.length, 3)
+    assert.equal(getOut.data.active_episode.glossary.length, 3)
+    const ep1Id = getOut.data.active_episode.id
+
+    // 新增第 2 集：默认自动复用上一集（第 1 集）术语表
+    const ep2Created = await runPds(['translate', 'add-episode', '--project', String(projectId), '--title', '第 2 集'])
+    assert.equal(ep2Created.ok, true)
+    const ep2Id = ep2Created.data.id
+    const ep2Read = await runPds(['translate', 'glossary', '--project', String(projectId), '--episode', String(ep2Id)])
+    assert.equal(ep2Read.ok, true)
+    assert.equal(ep2Read.data.episode_id, ep2Id)
+    assert.equal(ep2Read.data.total, 3)
+
+    // 外部 Agent 按第 2 集内容重新生成并 --set 覆盖第 2 集术语表，第 1 集不受影响
+    const ep2Set = await runPds([
+      'translate', 'glossary',
+      '--project', String(projectId),
+      '--episode', String(ep2Id),
+      '--set', '[{"source":"林渊","target":"Lin Yuan"},{"source":"沈墨","target":"Marcus"}]',
+    ])
+    assert.equal(ep2Set.ok, true)
+    assert.equal(ep2Set.data.total, 2)
+    assert.deepEqual(ep2Set.data.glossary, [
+      { source: '林渊', target: 'Lin Yuan' },
+      { source: '沈墨', target: 'Marcus' },
+    ])
+    const ep1After = await runPds(['translate', 'glossary', '--project', String(projectId), '--episode', String(ep1Id)])
+    assert.equal(ep1After.ok, true)
+    assert.equal(ep1After.data.total, 3)
+
+    // 超过单集 20 个词上限时应拒绝并给出明确提示
+    const twentyOneTerms = Array.from({ length: 21 }, (_, idx) => ({ source: `角色${idx + 1}`, target: `Role${idx + 1}` }))
+    const overLimitRes = await replaceRoutes.request(`/${projectId}/episodes/${ep2Id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ glossary: twentyOneTerms }),
+    })
+    assert.equal(overLimitRes.status, 400)
+    const overLimitJson = await overLimitRes.json() as any
+    assert.match(String(overLimitJson?.message || ''), /20/)
 
     const listOut = await runPds(['translate', 'list'])
     assert.equal(listOut.ok, true)
     assert.ok(listOut.data.items.some((item: any) => item.id === projectId && item.project_type === 'video_translate'))
+
+    // 校验中转站 coze-2-2-turbo 多模态音频理解与翻译能力（独立 pds audio + 剧集绑定 pds translate understand-audio）
+    db.insert(schema.aiServiceConfigs).values({
+      serviceType: 'text',
+      name: '拓途办公 · 文本与多模态 (Mock)',
+      provider: 'openai',
+      baseUrl: mockOrigin,
+      apiKey: 'sk-coze-audio-test',
+      model: JSON.stringify(['coze-2-2-turbo']),
+      priority: 999,
+      isActive: true,
+      isDefault: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }).run()
+
+    const audioStatusOut = await runPds(['audio', 'status'])
+    assert.equal(audioStatusOut.ok, true)
+    assert.equal(audioStatusOut.data.available, true)
+    assert.equal(audioStatusOut.data.model, 'coze-2-2-turbo')
+
+    const modelsWithAudio = await runPds(['translate', 'models'])
+    assert.equal(modelsWithAudio.ok, true)
+    assert.equal(modelsWithAudio.data.audio_understanding?.available, true)
+    assert.equal(modelsWithAudio.data.audio_understanding?.model, 'coze-2-2-turbo')
+
+    const standaloneAudioOut = await runPds([
+      'audio', 'understand',
+      '--file', sampleVideoAbs,
+      '--lang', 'en',
+    ])
+    assert.equal(standaloneAudioOut.ok, true)
+    assert.equal(standaloneAudioOut.data.model, 'coze-2-2-turbo')
+    assert.equal(standaloneAudioOut.data.detected_language, 'zh')
+    assert.equal(standaloneAudioOut.data.recommended_glossary.length, 3)
+    assert.equal(standaloneAudioOut.data.utterances.length, 1)
+
+    const chatReq = capturedArkRequests.filter(r => r.url === '/v1/chat/completions').at(-1)!
+    assert.equal(chatReq.body.model, 'coze-2-2-turbo')
+    assert.ok(Number(chatReq.body.max_tokens) >= 4096)
+    const audioPart = chatReq.body.messages?.[0]?.content?.find((p: any) => p?.type === 'input_audio')
+    assert.ok(audioPart, 'expected input_audio content part')
+    assert.equal(audioPart.input_audio.format, 'mp3')
+    assert.ok(typeof audioPart.input_audio.data === 'string' && audioPart.input_audio.data.length > 100)
+    assert.equal(audioPart.input_audio.data.startsWith('data:'), false)
+
+    // 验证五步严格逐集工作流：
+    // 第 1 集：extract-audio -> understand-audio -> glossary --set
+    const ep1ExtractOut = await runPds([
+      'translate', 'extract-audio',
+      '--project', String(projectId),
+      '--episode', String(ep1Id),
+    ])
+    assert.equal(ep1ExtractOut.ok, true)
+    assert.equal(ep1ExtractOut.data.episode_id, ep1Id)
+    assert.equal(ep1ExtractOut.data.cached, false)
+    assert.ok(ep1ExtractOut.data.audio_abs_path && fs.existsSync(ep1ExtractOut.data.audio_abs_path))
+
+    // 二次调用 extract-audio 命中缓存，零重复 FFmpeg 开销
+    const ep1ExtractCached = await runPds([
+      'translate', 'extract-audio',
+      '--project', String(projectId),
+      '--episode', String(ep1Id),
+    ])
+    assert.equal(ep1ExtractCached.ok, true)
+    assert.equal(ep1ExtractCached.data.cached, true)
+
+    const ep1UnderstandOut = await runPds([
+      'translate', 'understand-audio',
+      '--project', String(projectId),
+      '--episode', String(ep1Id),
+      '--lang', 'en',
+    ])
+    assert.equal(ep1UnderstandOut.ok, true)
+    assert.equal(ep1UnderstandOut.data.previous_context_episodes_count, 0)
+
+    await runPds([
+      'translate', 'glossary',
+      '--project', String(projectId),
+      '--episode', String(ep1Id),
+      '--set', '[{"source":"林渊","target":"Ethan Lin"},{"source":"苏晚","target":"Elena"}]',
+    ])
+
+    // 第 2 集：upload -> extract-audio -> understand-audio（自动携带第 1 集剧情摘要、人物表与确认版术语译名！）
+    const uploadEp2Out = await runPds([
+      'translate', 'upload',
+      '--project', String(projectId),
+      '--episode', String(ep2Id),
+      '--file', sampleVideoAbs,
+    ])
+    assert.equal(uploadEp2Out.ok, true)
+
+    const ep2ExtractOut = await runPds([
+      'translate', 'extract-audio',
+      '--project', String(projectId),
+      '--episode', String(ep2Id),
+    ])
+    assert.equal(ep2ExtractOut.ok, true)
+    assert.ok(ep2ExtractOut.data.audio_path)
+
+    const ep2UnderstandOut = await runPds([
+      'translate', 'understand-audio',
+      '--project', String(projectId),
+      '--episode', String(ep2Id),
+      '--lang', 'en',
+      '--apply-glossary',
+    ])
+    assert.equal(ep2UnderstandOut.ok, true)
+    assert.equal(ep2UnderstandOut.data.episode_id, ep2Id)
+    assert.equal(ep2UnderstandOut.data.previous_context_episodes_count, 1)
+    assert.equal(ep2UnderstandOut.data.glossary_applied, true)
+    assert.equal(ep2UnderstandOut.data.recommended_glossary.length, 3)
+
+    // 断言发往 coze-2-2-turbo 的第 2 集请求 Prompt 中真实携带了第 1 集的剧情梗概、人物与确认后的译名 Ethan Lin / Elena
+    const ep2ChatReq = capturedArkRequests.filter(r => r.url === '/v1/chat/completions').at(-1)!
+    const ep2PromptText = ep2ChatReq.body.messages?.[0]?.content?.find((p: any) => p?.type === 'text')?.text || ''
+    assert.match(ep2PromptText, /前序剧集剧情与人物上下文/)
+    assert.match(ep2PromptText, /林渊与沈墨在雨夜对峙/)
+    assert.match(ep2PromptText, /林渊 => Ethan Lin/)
+    assert.match(ep2PromptText, /苏晚 => Elena/)
+
+    const ep2GlossAfterUnderstand = await runPds([
+      'translate', 'glossary',
+      '--project', String(projectId),
+      '--episode', String(ep2Id),
+    ])
+    assert.equal(ep2GlossAfterUnderstand.ok, true)
+    assert.equal(ep2GlossAfterUnderstand.data.total, 3)
+    assert.deepEqual(ep2GlossAfterUnderstand.data.glossary[2], { source: '青龙会', target: 'Azure Dragon Guild' })
+
+    // 第 4 步版权拦截测试：当上游报版权问题时，pds translate dub --wait 必须返回结构化 COPYRIGHT_RESTRICTED + requires_user_decision=true
+    let copyrightErrPayload: any = null
+    try {
+      const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx')
+      const pdsEntry = path.resolve(process.cwd(), 'src/cli/pds.ts')
+      await execFileAsync(
+        tsxBin,
+        [pdsEntry, 'translate', 'dub', '--project', String(projectId), '--episode', String(ep2Id), '--lang', 'fr', '--wait', '--base-url', apiBase, '--json'],
+        { env: { ...process.env, HUOBAO_DATA_DIR: tmpRoot }, timeout: 30_000 },
+      )
+    } catch (err: any) {
+      copyrightErrPayload = JSON.parse(String(err?.stderr || '{}'))
+    }
+    assert.ok(copyrightErrPayload, 'expected structured JSON error on copyright block')
+    assert.equal(copyrightErrPayload.ok, false)
+    assert.equal(copyrightErrPayload.error_code, 'COPYRIGHT_RESTRICTED')
+    assert.equal(copyrightErrPayload.requires_user_decision, true)
+    assert.equal(copyrightErrPayload.episode_id, ep2Id)
+    assert.match(String(copyrightErrPayload.action_required || ''), /由用户决定/)
   } finally {
     await new Promise<void>(resolve => apiServer.close(() => resolve()))
   }

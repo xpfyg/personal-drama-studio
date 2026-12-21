@@ -140,6 +140,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowUpCircle, Check, Download, ExternalLink, Loader2, RefreshCw, Sparkles, X } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import { useAppUpdater } from '~/composables/useAppUpdater'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const { t } = useI18n()
 const {
@@ -227,21 +228,19 @@ function onDocClick(event: MouseEvent) {
   }
 }
 
-function onKeyDown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && open.value) {
-    open.value = false
-  }
-}
+useDismissibleLayer({
+  open,
+  priority: LAYER_PRIORITY.POPOVER,
+  onDismiss: () => { open.value = false },
+})
 
 onMounted(() => {
   initUpdater()
   document.addEventListener('click', onDocClick)
-  document.addEventListener('keydown', onKeyDown)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocClick)
-  document.removeEventListener('keydown', onKeyDown)
 })
 </script>
 

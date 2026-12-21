@@ -68,7 +68,7 @@
       <!-- 顶部栏（悬浮态可拖拽移动） -->
       <header
         class="ga-header"
-        :class="{ 'is-draggable': !isDocked }"
+        :class="{ 'is-draggable': !isDocked, 'app-drag': isDocked }"
         @pointerdown="onHeaderPointerDown"
       >
         <div class="ga-header-left">
@@ -1003,6 +1003,7 @@ import {
   extractChoicesFromMarkdown,
   renderAssistantMarkdown,
 } from '~/utils/assistant-markdown'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 type AssistantMode = 'advisor' | 'co_producer' | 'autopilot'
 
@@ -1460,6 +1461,8 @@ function syncDockedBodyClass() {
   if (typeof document === 'undefined') return
   const active = isOpen.value && isDocked.value
   document.documentElement.classList.toggle('assistant-docked', active)
+  if (active) document.documentElement.dataset.gaDocked = 'true'
+  else delete document.documentElement.dataset.gaDocked
   document.documentElement.style.setProperty('--assistant-dock-w', active ? '450px' : '0px')
 }
 
@@ -2137,27 +2140,38 @@ onMounted(() => {
 
   window.addEventListener('resize', clampPositions)
   window.addEventListener('click', closeAllDropdowns)
-  window.addEventListener('keydown', onGlobalKeyDown)
   void loadTextModels()
   // 页面刷新后自动检查是否有正在运行的托管会话并无缝重连进度
   void ensureSessionLoaded()
 })
 
-function onGlobalKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && (openDropdown.value || showSessionMenu.value)) {
-    closeAllDropdowns()
-  }
-}
+useDismissibleLayer({
+  open: () => Boolean(previewImageUrl.value),
+  priority: LAYER_PRIORITY.LIGHTBOX,
+  onDismiss: () => { previewImageUrl.value = '' },
+})
+
+useDismissibleLayer({
+  open: () => Boolean(isOpen.value && (openDropdown.value || showSessionMenu.value)),
+  priority: LAYER_PRIORITY.POPOVER,
+  onDismiss: () => closeAllDropdowns(),
+})
+
+useDismissibleLayer({
+  open: () => Boolean(isOpen.value && !isDocked.value),
+  priority: LAYER_PRIORITY.FLOATING_ASSISTANT,
+  onDismiss: () => closePanel(),
+})
 
 onUnmounted(() => {
   closeEventSource()
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', clampPositions)
     window.removeEventListener('click', closeAllDropdowns)
-    window.removeEventListener('keydown', onGlobalKeyDown)
   }
   if (typeof document !== 'undefined') {
     document.documentElement.classList.remove('assistant-docked')
+    delete document.documentElement.dataset.gaDocked
   }
 })
 </script>
@@ -2288,12 +2302,8 @@ onUnmounted(() => {
   background-size: 100% 100%, 220% 220%;
   animation: gaAuraFlow 7s ease infinite;
   backdrop-filter: blur(20px);
-  border-radius: 17px;
-  box-shadow:
-    0 0 0 1px rgba(99, 102, 241, 0.22),
-    0 0 26px rgba(79, 70, 229, 0.24),
-    0 0 56px rgba(6, 182, 212, 0.16),
-    0 24px 62px rgba(15, 23, 42, 0.28);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--elev-4);
   overflow: hidden;
   color: var(--text-0);
 }
@@ -2321,11 +2331,14 @@ onUnmounted(() => {
   border-top: none;
   border-bottom: none;
   border-right: none;
-  border-left: 3px solid transparent;
-  box-shadow:
-    -2px 0 18px rgba(79, 70, 229, 0.24),
-    -12px 0 42px rgba(6, 182, 212, 0.14),
-    -20px 0 56px rgba(15, 23, 42, 0.16);
+  border-left: 1px solid var(--accent-border);
+  background: var(--surface-overlay);
+  box-shadow: var(--elev-3);
+  animation: gaDockSlideIn var(--dur-4) var(--ease-standard);
+}
+@keyframes gaDockSlideIn {
+  from { opacity: 0; transform: translateX(32px); }
+  to { opacity: 1; transform: translateX(0); }
 }
 .ga-aura-top {
   height: 2.5px;
@@ -2351,6 +2364,10 @@ onUnmounted(() => {
     var(--bg-0);
   flex-shrink: 0;
   user-select: none;
+}
+:root[data-desktop] .ga-panel.is-docked .ga-header {
+  min-height: calc(var(--titlebar-h) - 2.5px);
+  padding-right: max(12px, calc(var(--safe-right) + 10px));
 }
 .ga-header.is-draggable { cursor: move; }
 .ga-header-left {
@@ -3801,6 +3818,10 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+}
+:root[data-desktop] .ga-lightbox-close {
+  top: max(18px, calc(var(--titlebar-h) + 12px));
+  right: max(18px, calc(var(--safe-right) + 14px));
 }
 
 /* 拖拽文档遮罩 & 文档附件标签 */

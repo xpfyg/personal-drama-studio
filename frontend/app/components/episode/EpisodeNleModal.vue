@@ -2,7 +2,7 @@
   <Teleport to="body">
     <div v-if="open" ref="studioRootEl" class="jy-studio" tabindex="-1">
       <!-- ==================== 顶栏 ==================== -->
-      <header class="jy-header">
+      <header class="jy-header app-drag">
         <div class="jy-header-left">
           <button type="button" class="jy-btn jy-btn-ghost" @click="requestClose">
             <ArrowLeft :size="14" />
@@ -15,10 +15,10 @@
             <span v-if="dirty" class="jy-dirty-dot" :title="isZh ? '有未保存的更改' : 'Unsaved changes'" />
           </div>
           <div class="jy-history-btns">
-            <button type="button" class="jy-icon-btn" :disabled="!canUndo" :title="isZh ? '撤销 (⌘Z)' : 'Undo'" @click="undo">
+            <button type="button" class="jy-icon-btn" :disabled="!canUndo" :title="undoTooltip" @click="undo">
               <Undo2 :size="14" />
             </button>
-            <button type="button" class="jy-icon-btn" :disabled="!canRedo" :title="isZh ? '重做 (⌘⇧Z)' : 'Redo'" @click="redo">
+            <button type="button" class="jy-icon-btn" :disabled="!canRedo" :title="redoTooltip" @click="redo">
               <Redo2 :size="14" />
             </button>
           </div>
@@ -1026,6 +1026,9 @@ import { timelineAPI } from '~/composables/useApi'
 import { posterOf } from '~/composables/useMedia'
 import { toastError } from '~/composables/useToast'
 import { drawClipWaveform, getCachedWaveformPeaks, loadWaveformPeaks } from '~/composables/useAudioWaveform'
+import { useDesktopChromeTone } from '~/composables/useDesktopBridge'
+import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
+import { formatShortcut, isImeComposing, isMacPlatform } from '~/utils/shortcut'
 
 const TRACK_LABEL_W = 54
 
@@ -1054,6 +1057,25 @@ const emit = defineEmits<{
 const { locale } = useI18n()
 const isZh = computed(() => String(locale.value || 'zh').startsWith('zh'))
 const isEditorRunning = computed(() => Boolean(props.running && props.runningType === 'video_editor'))
+const undoTooltip = computed(() => `${isZh.value ? '撤销' : 'Undo'} (${formatShortcut('mod+z')})`)
+const redoTooltip = computed(() => {
+  const primary = formatShortcut('mod+shift+z')
+  const extra = isMacPlatform() ? '' : ' / Ctrl+Y'
+  return `${isZh.value ? '重做' : 'Redo'} (${primary}${extra})`
+})
+
+useDesktopChromeTone(
+  computed(() => Boolean(props.open)),
+  { tone: 'dark', color: '#141720' },
+)
+
+useDismissibleLayer({
+  open: () => Boolean(props.open),
+  priority: LAYER_PRIORITY.NLE,
+  onDismiss: () => {
+    if (!document.fullscreenElement) requestClose()
+  },
+})
 
 const studioRootEl = ref<HTMLElement | null>(null)
 const monitorStageWrapEl = ref<HTMLElement | null>(null)
@@ -2497,6 +2519,7 @@ function requestClose() {
 // ==================== 全局键盘快捷键 ====================
 function onKeyDown(ev: KeyboardEvent) {
   if (!props.open) return
+  if (isImeComposing(ev)) return
   const tag = (ev.target as HTMLElement)?.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
 
@@ -2521,9 +2544,9 @@ function onKeyDown(ev: KeyboardEvent) {
     ev.preventDefault()
     if (ev.shiftKey) redo()
     else undo()
-  } else if (ev.key === 'Escape' && !document.fullscreenElement) {
+  } else if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === 'y') {
     ev.preventDefault()
-    requestClose()
+    redo()
   }
 }
 
@@ -2582,6 +2605,9 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .jy-studio {
+  --jy-bg: #141720;
+  --jy-line: #242938;
+  --jy-divider: #2a3042;
   position: fixed;
   inset: 0;
   z-index: 9999;
@@ -2589,7 +2615,7 @@ onBeforeUnmount(() => {
   color: #e6e9f2;
   display: flex;
   flex-direction: column;
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif;
+  font-family: var(--font-body);
   user-select: none;
   outline: none;
 }
@@ -2600,16 +2626,21 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 0 14px;
-  background: #141720;
-  border-bottom: 1px solid #242938;
+  background: var(--jy-bg);
+  border-bottom: 1px solid var(--jy-line);
   gap: 12px;
+  transition: padding-left var(--dur-3) var(--ease-standard), padding-right var(--dur-3) var(--ease-standard);
+}
+:root[data-desktop] .jy-header {
+  padding-left: max(14px, calc(var(--safe-left) + var(--chrome-pad-x)));
+  padding-right: max(14px, calc(var(--safe-right) + var(--chrome-pad-x)));
 }
 .jy-header-left, .jy-header-center, .jy-header-right, .jy-brand, .jy-history-btns {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.jy-divider { width: 1px; height: 18px; background: #2a3042; }
+.jy-divider { width: 1px; height: 18px; background: var(--jy-divider); }
 .jy-accent { color: #22d3ee; }
 .jy-dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; }
 .jy-stat-chip {
@@ -2777,7 +2808,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   overflow: hidden;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
-  border: 1px solid #202534;
+  border: 1px solid rgba(255, 255, 255, 0.06);
 }
 .jy-video-layer {
   position: absolute;
@@ -2891,8 +2922,8 @@ onBeforeUnmount(() => {
   border-top: 1px solid #1e2331;
 }
 .jy-transport-left, .jy-transport-center, .jy-transport-right { display: flex; align-items: center; gap: 6px; }
-.jy-tc-now { color: #22d3ee; font-size: 12.5px; font-weight: 600; }
-.jy-tc-sep, .jy-tc-total { color: #64748b; font-size: 11.5px; }
+.jy-tc-now { color: #22d3ee; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.jy-tc-sep, .jy-tc-total { color: #64748b; font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .jy-play-btn {
   width: 34px;
   height: 34px;
