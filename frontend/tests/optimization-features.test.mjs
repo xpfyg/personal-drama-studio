@@ -130,4 +130,7 @@ test('Video Translation Studio exposes multi-model line selector supporting both
   assert.match(replaceApi, /DRAMADUB_SUPPORTED_LANGS/)
   assert.match(replaceApi, /audio_model\?:\s*string\s*\|\s*null/)
   assert.match(settings, /model:\s*\[\s*'doubao-seed-audio-1-5-261128',\s*'dramadub'\s*\]/)
+  assert.match(workspace, /is-portrait-layout/)
+  assert.match(workspace, /new ResizeObserver/)
+  assert.match(workspace, /expandedPreview/)
 })

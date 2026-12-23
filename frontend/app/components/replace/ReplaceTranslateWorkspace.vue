@@ -76,7 +76,13 @@
 
     <!-- 主工作区：左（音画同步实时字幕预览 + 自动字幕校对台） / 右（多语种自动翻配 + 样式 + 导出） -->
     <div class="tr-body">
-      <section class="tr-main">
+      <section
+        class="tr-main"
+        :class="{
+          'is-portrait-layout': Boolean(activeEpisode?.source_path && isPortraitVideo),
+          'is-preview-expanded': expandedPreview,
+        }"
+      >
         <!-- 未上传原片：大上传区 -->
         <div v-if="!activeEpisode?.source_path" class="empty-upload-stage">
           <label class="upload-hero" :class="{ busy: uploading }">
@@ -142,6 +148,17 @@
               </div>
               <div class="toolbar-right">
                 <span class="spec-chip">{{ activeEpisode.width }}×{{ activeEpisode.height }} · {{ activeEpisode.aspect_ratio }}</span>
+                <button
+                  type="button"
+                  class="view-size-chip"
+                  :class="{ active: expandedPreview }"
+                  :title="expandedPreview ? '恢复标准分栏尺寸' : '放大视频预览画面'"
+                  @click="expandedPreview = !expandedPreview"
+                >
+                  <Minimize2 v-if="expandedPreview" :size="13" />
+                  <Maximize2 v-else :size="13" />
+                  <span>{{ expandedPreview ? '标准视图' : '放大画面' }}</span>
+                </button>
                 <label class="reupload-chip" :class="{ busy: uploading }">
                   <UploadCloud :size="13" />
                   {{ uploading ? `${uploadPct}%` : '更换原片' }}
@@ -156,7 +173,11 @@
               </div>
             </div>
 
-            <div class="video-stage">
+            <div
+              ref="videoStageRef"
+              class="video-stage"
+              :class="{ portrait: isPortraitVideo }"
+            >
               <div
                 ref="videoFrameRef"
                 class="video-frame"
@@ -1056,6 +1077,8 @@ import {
   Film,
   Languages,
   Loader2,
+  Maximize2,
+  Minimize2,
   Plus,
   Save,
   ScanSearch,
@@ -1109,10 +1132,29 @@ const selectedEnhancement = ref<'off' | 'low' | 'medium' | 'high'>('medium')
 const previewAudioSource = ref<'exported' | 'seed_video' | 'dub' | 'original'>('dub')
 let pendingRestoreTimeSec: number | null = null
 const exportDirty = ref(false)
+const expandedPreview = ref(false)
+const videoStageRef = ref<HTMLElement | null>(null)
 const videoFrameRef = ref<HTMLElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
 const dubAudioRef = ref<HTMLAudioElement | null>(null)
 const currentTimeSec = ref(0)
+const stageBoxSize = reactive({ width: 0, height: 0 })
+const intrinsicVideoSize = reactive({ width: 0, height: 0 })
+let stageResizeObserver: ResizeObserver | null = null
+
+function measureVideoStage() {
+  const el = videoStageRef.value
+  if (!el || typeof window === 'undefined') return
+  const cs = window.getComputedStyle(el)
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0)
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)
+  const innerW = Math.max(0, el.clientWidth - padX)
+  const innerH = Math.max(0, el.clientHeight - padY)
+  if (innerW > 0 && innerH > 0) {
+    stageBoxSize.width = innerW
+    stageBoxSize.height = innerH
+  }
+}
 
 // 原片硬字幕检测与擦除状态
 const detectingSubtitles = ref(false)
@@ -1189,11 +1231,15 @@ useDismissibleLayer({
 })
 
 const isJobRunning = computed(() => props.project?.job?.status === 'running')
-const isPortraitVideo = computed(() => {
-  const w = Number(props.activeEpisode?.width || props.project?.width || 1280)
-  const h = Number(props.activeEpisode?.height || props.project?.height || 720)
-  return h > w
+const resolvedVideoDimensions = computed(() => {
+  const w = Number(props.activeEpisode?.width || intrinsicVideoSize.width || props.project?.width || 1280)
+  const h = Number(props.activeEpisode?.height || intrinsicVideoSize.height || props.project?.height || 720)
+  return {
+    width: w > 0 ? w : 1280,
+    height: h > 0 ? h : 720,
+  }
 })
+const isPortraitVideo = computed(() => resolvedVideoDimensions.value.height > resolvedVideoDimensions.value.width)
 const defaultMarginPct = computed(() => 15.5)
 const eraseAlignedMarginPct = computed(() => {
   const bottomFromEdge = 100 - (localEraseBox.yPct + localEraseBox.hPct)
@@ -1382,8 +1428,36 @@ const activeSubtitleCue = computed(() =>
   activeCueIndex.value >= 0 ? editingCues.value[activeCueIndex.value] : null,
 )
 
+const computedFrameBox = computed(() => {
+  const { width: vw, height: vh } = resolvedVideoDimensions.value
+  const ratio = vw / vh
+  const sw = stageBoxSize.width
+  const sh = stageBoxSize.height
+  if (sw > 40 && sh > 40) {
+    let frameH = sh
+    let frameW = frameH * ratio
+    if (frameW > sw) {
+      frameW = sw
+      frameH = frameW / ratio
+    }
+    return {
+      width: Math.max(120, Math.floor(frameW)),
+      height: Math.max(120, Math.floor(frameH)),
+      measured: true,
+    }
+  }
+  const fallbackH = vh > vw ? 560 : 420
+  return {
+    width: Math.round(fallbackH * ratio),
+    height: fallbackH,
+    measured: false,
+  }
+})
+
 const subtitleOverlayStyle = computed(() => {
-  const basePx = isPortraitVideo.value ? 17 : 20
+  const frameH = computedFrameBox.value.height || (isPortraitVideo.value ? 560 : 420)
+  const ratioFactor = isPortraitVideo.value ? 0.036 : 0.05
+  const basePx = Math.min(30, Math.max(15, frameH * ratioFactor))
   return {
     bottom: `${effectiveMarginPct.value}%`,
     fontSize: `${Math.round(basePx * localSubtitleScale.value)}px`,
@@ -1401,24 +1475,20 @@ const stageVideoSrc = computed(() => {
 })
 
 const videoFrameAspectStyle = computed(() => {
-  const w = Number(props.activeEpisode?.width || props.project?.width || 0)
-  const h = Number(props.activeEpisode?.height || props.project?.height || 0)
-  if (w > 0 && h > 0) {
-    if (h > w) {
-      return {
-        aspectRatio: `${w} / ${h}`,
-        height: '356px',
-        width: 'auto',
-      }
-    }
+  const { width: vw, height: vh } = resolvedVideoDimensions.value
+  const box = computedFrameBox.value
+  if (box.measured) {
     return {
-      aspectRatio: `${w} / ${h}`,
-      width: '100%',
-      maxWidth: `${Math.round(356 * (w / h))}px`,
-      height: 'auto',
+      width: `${box.width}px`,
+      height: `${box.height}px`,
+      aspectRatio: `${vw} / ${vh}`,
     }
   }
-  return {}
+  return {
+    aspectRatio: `${vw} / ${vh}`,
+    maxWidth: '100%',
+    maxHeight: '100%',
+  }
 })
 
 const activeEpisodeSourceUrl = computed(() =>
@@ -1579,12 +1649,35 @@ watch(
   { immediate: true },
 )
 
+watch(
+  videoStageRef,
+  (el) => {
+    stageResizeObserver?.disconnect()
+    stageResizeObserver = null
+    if (el && typeof ResizeObserver !== 'undefined') {
+      measureVideoStage()
+      stageResizeObserver = new ResizeObserver(() => {
+        measureVideoStage()
+      })
+      stageResizeObserver.observe(el)
+    }
+  },
+  { flush: 'post' },
+)
+
+watch([isPortraitVideo, expandedPreview], () => {
+  nextTick(() => measureVideoStage())
+})
+
 onMounted(() => {
   void refreshEraserStatus()
+  nextTick(() => measureVideoStage())
 })
 
 onBeforeUnmount(() => {
   stopEraserPolling()
+  stageResizeObserver?.disconnect()
+  stageResizeObserver = null
 })
 
 function enterLivePreviewForEdit() {
@@ -1866,6 +1959,9 @@ watch(
     cuesDirty.value = false
     exportDirty.value = false
     currentTimeSec.value = 0
+    intrinsicVideoSize.width = 0
+    intrinsicVideoSize.height = 0
+    nextTick(() => measureVideoStage())
   },
 )
 
@@ -1926,6 +2022,11 @@ function setAudioSource(mode: 'exported' | 'seed_video' | 'dub' | 'original') {
 function onVideoLoadedMetadata() {
   const v = videoRef.value
   if (!v) return
+  if (v.videoWidth > 0 && v.videoHeight > 0) {
+    intrinsicVideoSize.width = v.videoWidth
+    intrinsicVideoSize.height = v.videoHeight
+  }
+  measureVideoStage()
   if (pendingRestoreTimeSec !== null && Number.isFinite(pendingRestoreTimeSec)) {
     const target = Math.min(pendingRestoreTimeSec, Math.max(0, (v.duration || pendingRestoreTimeSec) - 0.05))
     pendingRestoreTimeSec = null
@@ -2439,17 +2540,25 @@ async function saveEpisodeGlossary() {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  height: clamp(340px, 47vh, 540px);
+  transition: height 0.18s var(--ease-standard, ease);
+}
+.tr-main.is-preview-expanded:not(.is-portrait-layout) .player-card {
+  height: clamp(440px, 64vh, 720px);
 }
 .player-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+  flex-shrink: 0;
 }
 .audio-switch {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 2px;
   border-radius: 8px;
@@ -2479,12 +2588,15 @@ async function saveEpisodeGlossary() {
 .toolbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .spec-chip {
   font-size: 11.5px;
   color: var(--text-3);
+  font-variant-numeric: tabular-nums;
 }
+.view-size-chip,
 .reupload-chip {
   display: inline-flex;
   align-items: center;
@@ -2496,27 +2608,73 @@ async function saveEpisodeGlossary() {
   color: var(--text-2);
   font-size: 11.5px;
   cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+.view-size-chip:hover,
+.reupload-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+.view-size-chip.active {
+  border-color: var(--accent);
+  background: rgba(79, 70, 229, 0.1);
+  color: var(--accent);
+  font-weight: 600;
 }
 .video-stage {
-  background: #0b0d12;
+  flex: 1;
+  min-height: 0;
+  background: radial-gradient(circle at 50% 50%, #161b26 0%, #090b10 100%);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 8px;
+  padding: 10px;
+  overflow: hidden;
 }
 .video-frame {
   position: relative;
-  max-height: 356px;
+  max-height: 100%;
   max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  border-radius: 6px;
+  border-radius: 8px;
   background: #000;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
-.video-frame.portrait {
-  height: 356px;
+
+/* 竖屏剧自适应布局：宽屏下左播放器全高 + 右字幕时间轴并排，彻底消除竖屏小画面与两侧大黑边 */
+@media (min-width: 1120px) {
+  .tr-main.is-portrait-layout {
+    display: grid;
+    grid-template-columns: clamp(340px, 31vw, 470px) minmax(330px, 1fr);
+    gap: 14px;
+    align-items: stretch;
+  }
+  .tr-main.is-portrait-layout.is-preview-expanded {
+    grid-template-columns: clamp(420px, 40vw, 580px) minmax(290px, 1fr);
+  }
+  .tr-main.is-portrait-layout .player-card {
+    height: 100%;
+    min-height: 0;
+  }
+  .tr-main.is-portrait-layout .player-toolbar {
+    padding: 7px 10px;
+  }
+  .tr-main.is-portrait-layout .seg-btn {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+  .tr-main.is-portrait-layout .cue-panel {
+    height: 100%;
+    min-height: 0;
+  }
+}
+@media (max-width: 1119px) {
+  .tr-main.is-portrait-layout .player-card {
+    height: clamp(420px, 56vh, 600px);
+  }
 }
 .stage-video {
   width: 100%;
@@ -2873,6 +3031,9 @@ async function saveEpisodeGlossary() {
   object-fit: contain;
   display: block;
 }
+.prev-compare-grid.portrait .prev-media {
+  max-height: 68vh;
+}
 .prev-modal-actions {
   justify-content: space-between;
 }
@@ -3015,7 +3176,7 @@ async function saveEpisodeGlossary() {
 }
 .cue-panel {
   flex: 1;
-  min-height: 0;
+  min-height: 180px;
   background: var(--bg-0);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -3082,7 +3243,7 @@ async function saveEpisodeGlossary() {
 }
 .cue-row {
   display: grid;
-  grid-template-columns: 32px 132px 1fr 24px;
+  grid-template-columns: 28px 126px minmax(0, 1fr) 22px;
   gap: 8px;
   align-items: center;
   padding: 7px 9px;
