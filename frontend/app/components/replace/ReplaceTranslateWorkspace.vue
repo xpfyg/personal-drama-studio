@@ -12,7 +12,7 @@
             <span class="proj-title">{{ project?.title || '视频翻译与字幕' }}</span>
             <span class="mode-pill">
               <Languages :size="12" />
-              视频翻译与字幕 · SeedAudio 1.5
+              视频翻译与字幕 · {{ selectedEngineBadge }}
             </span>
           </div>
           <span v-if="activeEpisode?.duration_sec" class="proj-sub">
@@ -82,7 +82,7 @@
           <label class="upload-hero" :class="{ busy: uploading }">
             <UploadCloud :size="40" :stroke-width="1.6" />
             <h3>{{ uploading ? `正在流式上传原片… ${uploadPct}%` : `上传「${activeEpisode?.title || '第 1 集'}」原片视频` }}</h3>
-            <p>支持 MP4 / MOV / M4V / WebM（单文件最大 2GB），上传后直接调用 SeedAudio 1.5 全自动识别原声、翻译多语种配音并生成字幕。</p>
+            <p>支持 MP4 / MOV / M4V / WebM（单文件最大 2GB），上传后可自由选择 SeedAudio 1.5 或 DramaDub 4090D 译制线路，全自动识别原声、克隆多角色配音并生成字幕。</p>
             <span class="upload-cta">{{ uploading ? `上传进度 ${uploadPct}%` : '选择本地视频文件' }}</span>
             <input
               type="file"
@@ -256,11 +256,11 @@
             </div>
 
             <div v-if="!activeDub" class="cue-empty">
-              请在右侧选择目标语种并点击「✨ AI 自动翻译配音」，SeedAudio 1.5 将自动生成译制配音与对齐字幕。
+              请在右侧选择模型线路与目标语种并点击「✨ AI 自动翻译配音」，{{ selectedEngineBadge }} 将自动生成译制配音与对齐字幕。
             </div>
             <div v-else-if="activeDub.status === 'running' || activeDub.status === 'pending'" class="cue-empty">
               <Loader2 :size="16" class="spin" />
-              正在由 SeedAudio 1.5 自动识别语音并翻译配音中，完成后字幕将自动载入…
+              正在由 {{ selectedEngineBadge }} 自动识别语音并翻译配音中，完成后字幕将自动载入…
             </div>
             <div v-else-if="!editingCues.length" class="cue-empty">
               当前译制轨暂无字幕条目（原片可能无对白或未返回字幕），可点击右上角「新增字幕行」手动补充。
@@ -325,17 +325,17 @@
       <!-- 右侧控制栏 -->
       <aside class="tr-inspector">
         <!-- 环境就绪检测提示 -->
-        <div v-if="!seedAudioReady || !mediaRelayReady" class="warn-card">
+        <div v-if="!seedAudioReady || (requiresMediaRelayForSelected && !mediaRelayReady)" class="warn-card">
           <div class="warn-title">
             <AlertTriangle :size="14" />
             前置配置提醒
           </div>
           <ul class="warn-list">
             <li v-if="!seedAudioReady">
-              未检测到已启用的 <strong>SeedAudio 1.5</strong> 音频模型配置，请前往「设置 → 音频模型」启用拓途办公或火山方舟的 <code>doubao-seed-audio-1-5-261128</code>。
+              未检测到已启用的 <strong>SeedAudio 1.5 / DramaDub</strong> 视频译制线路，请前往「设置 → AI 服务」启用拓途办公（<code>doubao-seed-audio-1-5-261128</code> / <code>dramadub</code>）或火山方舟配置。
             </li>
-            <li v-if="!mediaRelayReady">
-              未检测到公网地址或云存储中转，请前往「设置 → 存储位置」配置云存储中转，以便方舟读取本机原片视频。
+            <li v-if="requiresMediaRelayForSelected && !mediaRelayReady">
+              当前所选 SeedAudio 1.5 线路需要公网地址或云存储中转，请前往「设置 → 存储位置」配置云存储中转，或在下方「模型线路选择」切换为免中转直传的 <code>dramadub</code> 线路。
             </li>
           </ul>
         </div>
@@ -343,7 +343,10 @@
         <!-- 卡片 ①：多语种自动翻译配音 -->
         <div class="insp-card">
           <h4 class="insp-title">① 多语种自动翻译配音</h4>
-          <p class="insp-desc">
+          <p v-if="isSelectedDramaDub" class="insp-desc">
+            调用中转站 DramaDub（4090D 工作流）英语视频配音译制：MelBand-RoFormer 人声伴奏分离、多模态台词精译、多角色音色克隆回听质检并输出中英对齐双语字幕（当前仅支持英语 EN）。
+          </p>
+          <p v-else class="insp-desc">
             调用 SeedAudio 1.5 原生视频翻配，无需上传字幕：自动翻译对白、克隆原说话人音色并保留原片 BGM 与音效。
           </p>
 
@@ -372,13 +375,17 @@
           </div>
 
           <div v-if="dubbingConfigs.length" class="field-group">
-            <label>SeedAudio 1.5 模型线路</label>
+            <label>模型线路选择</label>
             <select
-              v-model.number="selectedAudioConfigId"
+              v-model="selectedDubbingKey"
               class="field-select"
               @change="onChangeAudioConfig"
             >
-              <option v-for="cfg in dubbingConfigs" :key="cfg.id" :value="cfg.id">
+              <option
+                v-for="cfg in dubbingConfigs"
+                :key="buildDubbingOptionKey(cfg)"
+                :value="buildDubbingOptionKey(cfg)"
+              >
                 [{{ cfg.channel_label || (cfg.provider === 'volcengine' ? '官方直连' : '中转站') }}] {{ cfg.name }} · {{ cfg.model }}
               </option>
             </select>
@@ -386,14 +393,19 @@
 
           <div class="field-group">
             <label>目标翻译语种</label>
-            <select v-model="selectedTargetLang" class="field-select">
-              <option v-for="opt in DUB_LANGUAGE_OPTIONS" :key="opt.code" :value="opt.code">
-                {{ opt.label }}
+            <select v-model="selectedTargetLang" class="field-select" :disabled="isSelectedDramaDub">
+              <option
+                v-for="opt in availableLanguageOptions"
+                :key="opt.code"
+                :value="opt.code"
+                :disabled="opt.disabled"
+              >
+                {{ opt.disabled ? `${opt.label}（DramaDub 仅支持英语）` : opt.label }}
               </option>
             </select>
           </div>
 
-          <div class="field-group">
+          <div v-if="!isSelectedDramaDub" class="field-group">
             <label>人声清晰度增强</label>
             <select v-model="selectedEnhancement" class="field-select">
               <option value="medium">适中（推荐）</option>
@@ -401,6 +413,9 @@
               <option value="low">轻微</option>
               <option value="off">关闭</option>
             </select>
+          </div>
+          <div v-else class="engine-feature-note">
+            DramaDub 专线仅支持英语（EN）译制 · 已内置人声伴奏分离与多角色声纹克隆（≤300MB 免公网中转直传）
           </div>
 
           <button
@@ -1050,7 +1065,13 @@ import {
   Volume2,
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
-import { DUB_LANGUAGE_OPTIONS, formatSec, mediaUrl, replaceAPI } from '~/composables/useReplaceApi'
+import {
+  DRAMADUB_SUPPORTED_LANGS,
+  DUB_LANGUAGE_OPTIONS,
+  formatSec,
+  mediaUrl,
+  replaceAPI,
+} from '~/composables/useReplaceApi'
 import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const props = defineProps<{
@@ -1079,7 +1100,9 @@ const savingCues = ref(false)
 const savingGlossary = ref(false)
 
 const activeDubId = ref<number | null>(null)
-const selectedAudioConfigId = ref<number | null>(null)
+const selectedDubbingKey = ref<string>('')
+const manualSelectedProjectId = ref<number | null>(null)
+const manualSelectedKey = ref<string>('')
 const selectedTargetLang = ref('en')
 const selectedEnhancement = ref<'off' | 'low' | 'medium' | 'high'>('medium')
 
@@ -1209,40 +1232,137 @@ const validDraftGlossaryCount = computed(() =>
   draftGlossary.value.filter(g => g.source.trim()).length,
 )
 
+function buildDubbingOptionKey(cfg: any): string {
+  if (!cfg) return ''
+  return String(cfg.option_key || `${cfg.id}::${cfg.model || ''}`)
+}
+
 const dubbingConfigs = computed<any[]>(() => {
   const list = props.libraryAssets?.seed_audio_configs || []
   return list.filter((c: any) => c.supports_video_dubbing)
 })
 const selectedAudioConfig = computed(() =>
-  dubbingConfigs.value.find(c => c.id === selectedAudioConfigId.value) || null,
+  dubbingConfigs.value.find(c => buildDubbingOptionKey(c) === selectedDubbingKey.value) || null,
 )
+const selectedAudioConfigId = computed<number | null>(() =>
+  selectedAudioConfig.value ? Number(selectedAudioConfig.value.id) : null,
+)
+const selectedAudioModel = computed<string | null>(() => {
+  const m = String(selectedAudioConfig.value?.model || '').trim()
+  return m || null
+})
+const isSelectedDramaDub = computed(() => {
+  if (selectedAudioConfig.value?.engine === 'dramadub') return true
+  return /^dramadub(?:[-_:/].+)?$/i.test(String(selectedAudioModel.value || ''))
+})
+const selectedEngineBadge = computed(() => (isSelectedDramaDub.value ? 'DramaDub' : 'SeedAudio 1.5'))
+const requiresMediaRelayForSelected = computed(() => {
+  if (!selectedAudioConfig.value) return true
+  if (typeof selectedAudioConfig.value.requires_media_relay === 'boolean') {
+    return selectedAudioConfig.value.requires_media_relay
+  }
+  return !isSelectedDramaDub.value
+})
+const availableLanguageOptions = computed(() => {
+  if (isSelectedDramaDub.value) {
+    return DUB_LANGUAGE_OPTIONS.map(opt => ({
+      ...opt,
+      disabled: !DRAMADUB_SUPPORTED_LANGS.has(opt.code),
+    }))
+  }
+  return DUB_LANGUAGE_OPTIONS.map(opt => ({ ...opt, disabled: false }))
+})
 const seedAudioReady = computed(() => dubbingConfigs.value.length > 0)
 const mediaRelayReady = computed(() => props.libraryAssets?.media_relay_ready !== false)
 
+function ensureValidLanguageForCurrentEngine() {
+  if (isSelectedDramaDub.value && !DRAMADUB_SUPPORTED_LANGS.has(selectedTargetLang.value)) {
+    selectedTargetLang.value = 'en'
+  } else if (!isSelectedDramaDub.value && !DUB_LANGUAGE_OPTIONS.some(o => o.code === selectedTargetLang.value)) {
+    selectedTargetLang.value = 'en'
+  }
+}
+
 watch(
-  [() => props.project?.settings?.audioConfigId, dubbingConfigs],
-  ([savedId, list]) => {
+  [
+    () => props.project?.id,
+    () => props.project?.settings?.audioConfigId,
+    () => props.project?.settings?.audioModel,
+    dubbingConfigs,
+  ],
+  ([projId, savedId, savedModel, list]) => {
     if (!list.length) {
-      selectedAudioConfigId.value = null
+      selectedDubbingKey.value = ''
       return
     }
-    if (savedId && list.some(c => c.id === Number(savedId))) {
-      selectedAudioConfigId.value = Number(savedId)
+    if (manualSelectedProjectId.value !== (projId ?? null)) {
+      manualSelectedProjectId.value = projId ?? null
+      manualSelectedKey.value = ''
+    }
+    // 用户在当前项目中已手动切换过线路且该线路有效时，防止后台轮询/旧快照把选择冲回默认线路
+    if (manualSelectedKey.value && list.some(c => buildDubbingOptionKey(c) === manualSelectedKey.value)) {
+      if (selectedDubbingKey.value !== manualSelectedKey.value) {
+        selectedDubbingKey.value = manualSelectedKey.value
+      }
+      ensureValidLanguageForCurrentEngine()
       return
     }
-    if (!selectedAudioConfigId.value || !list.some(c => c.id === selectedAudioConfigId.value)) {
-      const preferred = list.find(c => c.is_active) || list[0]
-      selectedAudioConfigId.value = preferred.id
+    const wantId = savedId ? Number(savedId) : null
+    const wantModel = typeof savedModel === 'string' && savedModel.trim() ? savedModel.trim().toLowerCase() : null
+
+    if (wantId && wantModel) {
+      const exact = list.find(c => Number(c.id) === wantId && String(c.model || '').toLowerCase() === wantModel)
+      if (exact) {
+        selectedDubbingKey.value = buildDubbingOptionKey(exact)
+        ensureValidLanguageForCurrentEngine()
+        return
+      }
+    }
+    if (wantModel) {
+      const byModel = list.find(c => String(c.model || '').toLowerCase() === wantModel)
+      if (byModel) {
+        selectedDubbingKey.value = buildDubbingOptionKey(byModel)
+        ensureValidLanguageForCurrentEngine()
+        return
+      }
+    }
+    if (wantId) {
+      const byId = list.find(c => Number(c.id) === wantId && c.engine !== 'dramadub')
+        || list.find(c => Number(c.id) === wantId)
+      if (byId) {
+        selectedDubbingKey.value = buildDubbingOptionKey(byId)
+        ensureValidLanguageForCurrentEngine()
+        return
+      }
+    }
+    if (!selectedDubbingKey.value || !list.some(c => buildDubbingOptionKey(c) === selectedDubbingKey.value)) {
+      const preferred = list.find(c => c.is_active && c.engine !== 'dramadub')
+        || list.find(c => c.is_active)
+        || list[0]
+      selectedDubbingKey.value = buildDubbingOptionKey(preferred)
+      ensureValidLanguageForCurrentEngine()
     }
   },
   { immediate: true },
 )
 
 async function onChangeAudioConfig() {
-  if (!props.project?.id || !selectedAudioConfigId.value) return
+  manualSelectedProjectId.value = props.project?.id ?? null
+  manualSelectedKey.value = selectedDubbingKey.value
+  ensureValidLanguageForCurrentEngine()
+  const nextId = selectedAudioConfigId.value
+  const nextModel = selectedAudioModel.value
+  if (!props.project?.id || !nextId) return
+  if (props.project.settings && typeof props.project.settings === 'object') {
+    props.project.settings.audioConfigId = nextId
+    props.project.settings.audioModel = nextModel
+  }
   try {
     await replaceAPI.patch(props.project.id, {
-      settings: { audioConfigId: selectedAudioConfigId.value },
+      settings: {
+        audioConfigId: nextId,
+        audioModel: nextModel,
+      },
     })
   } catch {}
 }
@@ -1763,7 +1883,7 @@ function selectDub(dubId: number) {
   cuesDirty.value = false
   const found = props.dubs.find(d => d.id === dubId) || null
   syncLocalStateFromDub(found)
-  if (found?.target_language) {
+  if (found?.target_language && (!isSelectedDramaDub.value || DRAMADUB_SUPPORTED_LANGS.has(found.target_language))) {
     selectedTargetLang.value = found.target_language
   }
   nextTick(() => applyMuteState())
@@ -1905,12 +2025,13 @@ async function handleStartDub() {
       dialogue_enhancement: selectedEnhancement.value,
       glossaries: episodeGlossary.value,
       audio_config_id: selectedAudioConfigId.value,
+      audio_model: selectedAudioModel.value,
     })
     if (res?.dub?.id) {
       activeDubId.value = res.dub.id
     }
     cuesDirty.value = false
-    toast.success(`已发起 ${selectedLangShort.value} 自动翻译配音，SeedAudio 1.5 正在处理…`)
+    toast.success(`已发起 ${selectedLangShort.value} 自动翻译配音，${selectedEngineBadge.value} 正在处理…`)
     emit('reload', props.activeEpisode.id)
   } catch (err: any) {
     toast.error(err?.message || '发起翻译配音失败')
@@ -3129,6 +3250,15 @@ async function saveEpisodeGlossary() {
   background: var(--bg-1);
   color: var(--text-1);
   font-size: 12.5px;
+}
+.engine-feature-note {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(79, 70, 229, 0.32);
+  background: rgba(79, 70, 229, 0.06);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 .radio-row {
   display: grid;

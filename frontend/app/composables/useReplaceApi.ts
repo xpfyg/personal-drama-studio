@@ -50,6 +50,10 @@ export function formatSec(sec?: number | null): string {
 
 export type ReplaceProjectType = 'visual_replace' | 'video_translate'
 
+export const DRAMADUB_SUPPORTED_LANGS = new Set([
+  'en',
+])
+
 export const DUB_LANGUAGE_OPTIONS: Array<{ code: string; shortLabel: string; label: string }> = [
   { code: 'en', shortLabel: 'EN', label: 'English（英语）' },
   { code: 'es', shortLabel: 'ES', label: 'Español（西班牙语）' },
@@ -249,7 +253,7 @@ export const replaceAPI = {
       ...(episodeId ? { episode_id: episodeId } : {}),
     }),
 
-  /** 独立「视频翻译与字幕」SeedAudio 1.5 全自动翻配接口 */
+  /** 独立「视频翻译与字幕」SeedAudio 1.5 / DramaDub 全自动翻配接口 */
   createDub: (
     id: number,
     payload: {
@@ -258,6 +262,7 @@ export const replaceAPI = {
       dialogue_enhancement?: 'off' | 'low' | 'medium' | 'high'
       glossaries?: Array<{ source: string; target: string }>
       audio_config_id?: number | null
+      audio_model?: string | null
     },
   ) => api.post<{ started?: boolean; completed?: boolean; dub: any }>(`/replace/${id}/dubs`, payload),
 

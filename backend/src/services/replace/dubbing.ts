@@ -15,6 +15,7 @@ import { db, schema } from '../../db/index.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../../utils/paths.js'
 import { now } from '../../utils/response.js'
 import { isMediaRelayReady } from '../media-relay.js'
+import { isTokensatuBaseUrl } from '../firemux-pricing.js'
 import { formatAss, formatSrt, parseSrt, type SubtitleCue } from '../subtitle.js'
 import type { SubtitlePresetId } from '../timeline-types.js'
 import {
@@ -23,6 +24,12 @@ import {
 } from '../volcengine-ark-audio.js'
 
 const DEFAULT_SEED_AUDIO_MODEL = 'doubao-seed-audio-1-5-261128'
+import {
+  DRAMADUB_MODEL_ID,
+  DRAMADUB_SUPPORTED_LANG_CODES,
+  isDramaDubModel,
+  runDramaDubVideoTask,
+} from './dramadub.js'
 import { parseConfigModels } from './estimate.js'
 import { setProjectJobIfActive, startProjectJobToken } from './job-control.js'
 import {
@@ -71,13 +78,79 @@ function pickSeedAudioModel(rawModel?: string | null): string {
   return models[0] || DEFAULT_SEED_AUDIO_MODEL
 }
 
+function listRowDubbingModels(row: {
+  serviceType?: string | null
+  provider?: string | null
+  baseUrl?: string | null
+  model?: string | null
+}): string[] {
+  const serviceType = String(row.serviceType || '').trim().toLowerCase()
+  const provider = String(row.provider || '').trim().toLowerCase()
+  const baseUrl = String(row.baseUrl || '').trim().toLowerCase()
+  const rawModels = parseConfigModels(row.model)
+  const out: string[] = []
+  const addUnique = (m: string) => {
+    const trimmed = String(m || '').trim()
+    if (!trimmed) return
+    if (!out.some(x => x.toLowerCase() === trimmed.toLowerCase())) {
+      out.push(trimmed)
+    }
+  }
+
+  if (serviceType === 'video') {
+    for (const m of rawModels) {
+      if (isDramaDubModel(m)) addUnique(m)
+    }
+    return out
+  }
+
+  for (const m of rawModels) {
+    if (/seed-audio|doubao.*audio/i.test(m) || isDramaDubModel(m)) {
+      addUnique(m)
+    }
+  }
+
+  if (
+    (provider === 'volcengine' || baseUrl.includes('volces.com') || baseUrl.includes('volcengine'))
+    && !out.some(m => /seed-audio|doubao.*audio/i.test(m))
+  ) {
+    out.unshift(DEFAULT_SEED_AUDIO_MODEL)
+  }
+
+  if (isTokensatuBaseUrl(row.baseUrl) && serviceType === 'audio') {
+    if (!out.some(m => /seed-audio|doubao.*audio/i.test(m))) {
+      out.unshift(DEFAULT_SEED_AUDIO_MODEL)
+    }
+    if (!out.some(m => isDramaDubModel(m))) {
+      addUnique(DRAMADUB_MODEL_ID)
+    }
+  }
+
+  return out
+}
+
+function formatDubbingOptionName(rawName: string | null | undefined, model: string, totalDubModelsOnRow: number): string {
+  const base = String(rawName || '').trim()
+  if (totalDubModelsOnRow > 1 && base.startsWith('拓途办公')) {
+    return isDramaDubModel(model)
+      ? '拓途办公 · DramaDub 视频配音译制'
+      : '拓途办公 · SeedAudio 1.5 视频翻配'
+  }
+  return base || model
+}
+
 export interface AvailableSeedAudioConfig {
   id: number
+  option_key: string
   name: string
   provider: string
   model: string
+  engine: 'seed_audio' | 'dramadub'
+  engine_label: string
   is_active: boolean
   supports_video_dubbing: boolean
+  requires_media_relay: boolean
+  supported_languages?: string[]
   channel_type: 'direct' | 'relay'
   channel_label: '官方直连' | '中转站'
 }
@@ -91,30 +164,82 @@ function resolveChannelType(row: { provider?: string | null; baseUrl?: string | 
   return 'relay'
 }
 
-export async function listAvailableSeedAudioConfigs(): Promise<AvailableSeedAudioConfig[]> {
-  const rows = await db.select().from(schema.aiServiceConfigs)
-    .where(inArray(schema.aiServiceConfigs.serviceType, ['audio', 'tts', 'music']))
-    .orderBy(desc(schema.aiServiceConfigs.priority), desc(schema.aiServiceConfigs.id))
-
-  return rows
-    .filter(r => Boolean(String(r.apiKey || '').trim()))
-    .map(r => {
-      const model = pickSeedAudioModel(r.model)
-      const channelType = resolveChannelType(r)
-      return {
-        id: r.id,
-        name: String(r.name || model).trim(),
-        provider: String(r.provider || '').trim(),
-        model,
-        is_active: Boolean(r.isActive),
-        supports_video_dubbing: isSeedAudioDubbingCapable(r),
-        channel_type: channelType,
-        channel_label: channelType === 'direct' ? '官方直连' : '中转站',
-      }
-    })
+interface InternalDubbingCandidate extends AvailableSeedAudioConfig {
+  baseUrl: string
+  apiKey: string
 }
 
-export async function resolveSeedAudioDubbingConfig(preferredId?: number | null): Promise<{
+async function collectAllAudioAndDubbingCandidates(): Promise<InternalDubbingCandidate[]> {
+  const rows = await db.select().from(schema.aiServiceConfigs)
+    .where(inArray(schema.aiServiceConfigs.serviceType, ['audio', 'tts', 'music', 'video']))
+    .orderBy(desc(schema.aiServiceConfigs.priority), desc(schema.aiServiceConfigs.id))
+
+  const result: InternalDubbingCandidate[] = []
+  for (const r of rows) {
+    const apiKey = String(r.apiKey || '').trim()
+    if (!apiKey) continue
+    const dubModels = listRowDubbingModels(r)
+    const channelType = resolveChannelType(r)
+    const channelLabel = channelType === 'direct' ? '官方直连' : '中转站'
+    const baseUrl = String(r.baseUrl || '').trim()
+    const provider = String(r.provider || '').trim()
+    const isActive = Boolean(r.isActive)
+
+    if (dubModels.length === 0) {
+      if (String(r.serviceType || '').toLowerCase() === 'video') continue
+      const fallbackModel = pickSeedAudioModel(r.model)
+      result.push({
+        id: r.id,
+        option_key: `${r.id}::${fallbackModel}`,
+        name: String(r.name || fallbackModel).trim(),
+        provider,
+        baseUrl,
+        apiKey,
+        model: fallbackModel,
+        engine: 'seed_audio',
+        engine_label: '语音合成',
+        is_active: isActive,
+        supports_video_dubbing: isSeedAudioDubbingCapable(r),
+        requires_media_relay: true,
+        channel_type: channelType,
+        channel_label: channelLabel,
+      })
+      continue
+    }
+
+    for (const m of dubModels) {
+      const drama = isDramaDubModel(m)
+      result.push({
+        id: r.id,
+        option_key: `${r.id}::${m}`,
+        name: formatDubbingOptionName(r.name, m, dubModels.length),
+        provider,
+        baseUrl,
+        apiKey,
+        model: m,
+        engine: drama ? 'dramadub' : 'seed_audio',
+        engine_label: drama ? 'DramaDub 4090D 视频配音译制' : 'SeedAudio 1.5 原生视频翻配',
+        is_active: isActive,
+        supports_video_dubbing: true,
+        requires_media_relay: !drama,
+        ...(drama ? { supported_languages: DRAMADUB_SUPPORTED_LANG_CODES } : {}),
+        channel_type: channelType,
+        channel_label: channelLabel,
+      })
+    }
+  }
+  return result
+}
+
+export async function listAvailableSeedAudioConfigs(): Promise<AvailableSeedAudioConfig[]> {
+  const candidates = await collectAllAudioAndDubbingCandidates()
+  return candidates.map(({ baseUrl: _baseUrl, apiKey: _apiKey, ...publicCfg }) => publicCfg)
+}
+
+export async function resolveSeedAudioDubbingConfig(
+  preferredId?: number | null,
+  preferredModel?: string | null,
+): Promise<{
   id: number
   name: string
   provider: string
@@ -122,29 +247,55 @@ export async function resolveSeedAudioDubbingConfig(preferredId?: number | null)
   apiKey: string
   model: string
 }> {
-  const rows = await db.select().from(schema.aiServiceConfigs)
-    .where(inArray(schema.aiServiceConfigs.serviceType, ['audio', 'tts', 'music']))
-    .orderBy(desc(schema.aiServiceConfigs.priority), desc(schema.aiServiceConfigs.id))
+  const all = await collectAllAudioAndDubbingCandidates()
+  const usable = all.filter(c => c.supports_video_dubbing)
+  const wantModel = String(preferredModel || '').trim()
 
-  const usable = rows.filter(r => Boolean(String(r.apiKey || '').trim()) && isSeedAudioDubbingCapable(r))
+  const matchesRequestedModel = (c: InternalDubbingCandidate): boolean => {
+    if (!wantModel) return true
+    if (c.model.toLowerCase() === wantModel.toLowerCase()) return true
+    if (isDramaDubModel(wantModel) && isDramaDubModel(c.model)) return true
+    return false
+  }
 
-  const pick = (preferredId ? usable.find(r => r.id === preferredId) : null)
-    || usable.find(r => r.isActive)
-    || usable[0]
+  let pick: InternalDubbingCandidate | undefined
+  if (wantModel) {
+    pick = (preferredId ? usable.find(c => c.id === preferredId && matchesRequestedModel(c)) : undefined)
+      || usable.find(c => c.is_active && matchesRequestedModel(c))
+      || usable.find(c => matchesRequestedModel(c))
+
+    if (!pick && isDramaDubModel(wantModel)) {
+      throw new Error(
+        '未检测到支持 dramadub 的模型线路配置，请前往「设置 → AI 服务」配置拓途办公（tokensatu.cn）或在视频/音频服务中添加 dramadub 模型',
+      )
+    }
+  }
+
+  if (!pick) {
+    if (preferredId) {
+      pick = usable.find(c => c.id === preferredId && !isDramaDubModel(c.model))
+        || usable.find(c => c.id === preferredId)
+    }
+    pick = pick
+      || usable.find(c => c.is_active && !isDramaDubModel(c.model))
+      || usable.find(c => !isDramaDubModel(c.model))
+      || usable.find(c => c.is_active)
+      || usable[0]
+  }
 
   if (!pick) {
     throw new Error(
-      '未检测到已启用的 SeedAudio 1.5 音频模型配置，请前往「设置 → 音频模型」启用拓途办公或火山方舟的 doubao-seed-audio-1-5-261128 配置',
+      '未检测到已启用的视频译制模型配置（SeedAudio 1.5 / dramadub），请前往「设置 → 音频模型」启用拓途办公或火山方舟配置',
     )
   }
 
   return {
     id: pick.id,
-    name: String(pick.name || pickSeedAudioModel(pick.model)).trim(),
-    provider: String(pick.provider || 'volcengine').trim(),
-    baseUrl: String(pick.baseUrl || '').trim(),
-    apiKey: String(pick.apiKey || '').trim(),
-    model: pickSeedAudioModel(pick.model),
+    name: pick.name,
+    provider: pick.provider || 'volcengine',
+    baseUrl: pick.baseUrl,
+    apiKey: pick.apiKey,
+    model: pick.model,
   }
 }
 
@@ -432,6 +583,7 @@ export async function runEpisodeVideoDubbing(opts: {
   episodeId: number
   dubId: number
   audioConfigId?: number | null
+  audioModel?: string | null
   sourceVideoOverrideUrl?: string
 }): Promise<typeof schema.replaceDubs.$inferSelect> {
   const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, opts.projectId))
@@ -452,7 +604,11 @@ export async function runEpisodeVideoDubbing(opts: {
 
   const settings = parseReplaceSettings(project.settingsJson)
   const preferredAudioId = opts.audioConfigId ?? settings.audioConfigId
-  const audioCfg = await resolveSeedAudioDubbingConfig(preferredAudioId)
+  const preferredAudioModel = opts.audioModel !== undefined
+    ? opts.audioModel
+    : (opts.audioConfigId && opts.audioConfigId !== settings.audioConfigId ? null : settings.audioModel)
+  const audioCfg = await resolveSeedAudioDubbingConfig(preferredAudioId, preferredAudioModel)
+  const usingDramaDub = isDramaDubModel(audioCfg.model)
   const channelLabel = resolveChannelType(audioCfg) === 'direct' ? '官方直连' : '中转站'
 
   const ctl = startProjectJobToken(opts.projectId)
@@ -467,7 +623,9 @@ export async function runEpisodeVideoDubbing(opts: {
     status: 'running',
     progress: 15,
     episodeId: ep.id,
-    message: `正在通过 [${channelLabel}] ${audioCfg.name} 完整原片直传翻配（${langOpt.label}）…`,
+    message: usingDramaDub
+      ? `正在通过 [${channelLabel}] ${audioCfg.name} (${audioCfg.model}) 提交 4090D 视频配音译制（${langOpt.label}）…`
+      : `正在通过 [${channelLabel}] ${audioCfg.name} 完整原片直传翻配（${langOpt.label}）…`,
     updatedAt: now(),
   })
 
@@ -502,71 +660,111 @@ export async function runEpisodeVideoDubbing(opts: {
     const stamp = Date.now()
     const totalDurSec = Number(ep.durationSec || 0)
 
-    // 原始视频完整单次直传（不切片、不转码、不传字幕；同步通过 include.video_url 输出 SeedAudio 原生配音成品视频，且严禁传入 speech_rate）
-    const res = await runVolcengineArkAudioTask(audioCfg, {
-      dubbingVideoUrl: opts.sourceVideoOverrideUrl || ep.sourcePath!,
-      dubbingConfig: {
-        target_language: dub.targetLanguage,
-        dialogue_enhancement: dialogueEnhancement,
-        ...(glossaries.length ? { glossaries } : {}),
-      },
-      outputFormat: 'mp3',
-      audioConfig: { sample_rate: 44100 },
-      include: ['video_url', 'subtitles.srt', 'subtitles_source.srt'],
-      watermark: false,
-      timeoutMs: DUBBING_REQUEST_TIMEOUT_MS,
-    })
-
-    if (ctl.isCancelled()) {
-      throw new Error('任务已被取消')
-    }
-
-    await setProjectJobIfActive(opts.projectId, ctl.token, {
-      type: 'dub',
-      status: 'running',
-      progress: 82,
-      episodeId: ep.id,
-      message: res.videoUrl
-        ? `正在下载 SeedAudio 成品视频、译制音轨与双语字幕（${langOpt.label}）…`
-        : `正在保存译制音轨与自动生成的双语字幕（${langOpt.label}）…`,
-      updatedAt: now(),
-    })
-
-    const outAudioAbs = path.join(dubDir, `dub_${safeLang}_${opts.dubId}_${stamp}.${res.ext || 'mp3'}`)
-    await fsp.writeFile(outAudioAbs, res.buffer)
-    const finalAudioRel = toRelPath(outAudioAbs)
-    const upstreamTaskId = res.upstreamTaskId || null
-    const totalDurationMs = Number(res.usage?.final_duration_ms || res.usage?.duration_ms || Math.round(totalDurSec * 1000))
-
-    // 若 SeedAudio 1.5 通过 include: ['video_url'] 同步返回了配音成品视频，下载落盘供界面直接对比播放与下载
+    let finalAudioRel: string
     let finalSeedVideoRel: string | null = null
-    if (res.videoUrl) {
-      try {
-        const srcExt = path.extname(ep.sourcePath || '').toLowerCase()
-        const urlExtMatch = /\.(mp4|mov|m4v|webm)(?:\?|$)/i.exec(res.videoUrl)
-        const videoExt = ['.mp4', '.mov', '.m4v', '.webm'].includes(srcExt)
-          ? srcExt
-          : (urlExtMatch ? `.${urlExtMatch[1].toLowerCase()}` : '.mp4')
-        const dlVid = await fetch(res.videoUrl, { signal: AbortSignal.timeout(180_000) })
-        if (dlVid.ok) {
-          const vidBuf = Buffer.from(await dlVid.arrayBuffer())
-          if (vidBuf.length > 4096) {
-            const outSeedVideoAbs = path.join(dubDir, `dub_seed_${safeLang}_${opts.dubId}_${stamp}${videoExt}`)
-            await fsp.writeFile(outSeedVideoAbs, vidBuf)
-            finalSeedVideoRel = toRelPath(outSeedVideoAbs)
-          }
-        }
-      } catch (vidErr: any) {
-        console.warn(`[ReplaceDubbing] 下载 SeedAudio 直出成品视频失败（已保留音轨与字幕）:`, vidErr?.message || vidErr)
+    let alignedCues: ReplaceDubCue[]
+    let upstreamTaskId: string | null = null
+    let totalDurationMs = Math.round(totalDurSec * 1000)
+
+    if (usingDramaDub) {
+      const dramaRes = await runDramaDubVideoTask({
+        config: audioCfg,
+        projectId: opts.projectId,
+        videoInput: opts.sourceVideoOverrideUrl || ep.sourcePath!,
+        targetLanguageCode: dub.targetLanguage,
+        glossaries,
+        timeoutMs: Math.max(DUBBING_REQUEST_TIMEOUT_MS, 900_000),
+        isCancelled: () => ctl.isCancelled(),
+        onProgress: async (pct, stageMsg) => {
+          await setProjectJobIfActive(opts.projectId, ctl.token, {
+            type: 'dub',
+            status: 'running',
+            progress: pct,
+            episodeId: ep.id,
+            message: `[${channelLabel}] DramaDub（${langOpt.shortLabel}）：${stageMsg}`,
+            updatedAt: now(),
+          })
+        },
+      })
+
+      if (ctl.isCancelled()) {
+        throw new Error('任务已被取消')
       }
+
+      const outAudioAbs = path.join(dubDir, `dub_${safeLang}_${opts.dubId}_${stamp}.${dramaRes.ext || 'mp3'}`)
+      await fsp.writeFile(outAudioAbs, dramaRes.audioBuffer)
+      finalAudioRel = toRelPath(outAudioAbs)
+      alignedCues = dramaRes.cues
+      upstreamTaskId = dramaRes.upstreamTaskId || null
+      if (dramaRes.durationMs && dramaRes.durationMs > 0) {
+        totalDurationMs = dramaRes.durationMs
+      }
+    } else {
+      // 原始视频完整单次直传（不切片、不转码、不传字幕；同步通过 include.video_url 输出 SeedAudio 原生配音成品视频，且严禁传入 speech_rate）
+      const res = await runVolcengineArkAudioTask(audioCfg, {
+        dubbingVideoUrl: opts.sourceVideoOverrideUrl || ep.sourcePath!,
+        dubbingConfig: {
+          target_language: dub.targetLanguage,
+          dialogue_enhancement: dialogueEnhancement,
+          ...(glossaries.length ? { glossaries } : {}),
+        },
+        outputFormat: 'mp3',
+        audioConfig: { sample_rate: 44100 },
+        include: ['video_url', 'subtitles.srt', 'subtitles_source.srt'],
+        watermark: false,
+        timeoutMs: DUBBING_REQUEST_TIMEOUT_MS,
+      })
+
+      if (ctl.isCancelled()) {
+        throw new Error('任务已被取消')
+      }
+
+      await setProjectJobIfActive(opts.projectId, ctl.token, {
+        type: 'dub',
+        status: 'running',
+        progress: 82,
+        episodeId: ep.id,
+        message: res.videoUrl
+          ? `正在下载 SeedAudio 成品视频、译制音轨与双语字幕（${langOpt.label}）…`
+          : `正在保存译制音轨与自动生成的双语字幕（${langOpt.label}）…`,
+        updatedAt: now(),
+      })
+
+      const outAudioAbs = path.join(dubDir, `dub_${safeLang}_${opts.dubId}_${stamp}.${res.ext || 'mp3'}`)
+      await fsp.writeFile(outAudioAbs, res.buffer)
+      finalAudioRel = toRelPath(outAudioAbs)
+      upstreamTaskId = res.upstreamTaskId || null
+      totalDurationMs = Number(res.usage?.final_duration_ms || res.usage?.duration_ms || Math.round(totalDurSec * 1000))
+
+      // 若 SeedAudio 1.5 通过 include: ['video_url'] 同步返回了配音成品视频，下载落盘供界面直接对比播放与下载
+      if (res.videoUrl) {
+        try {
+          const srcExt = path.extname(ep.sourcePath || '').toLowerCase()
+          const urlExtMatch = /\.(mp4|mov|m4v|webm)(?:\?|$)/i.exec(res.videoUrl)
+          const videoExt = ['.mp4', '.mov', '.m4v', '.webm'].includes(srcExt)
+            ? srcExt
+            : (urlExtMatch ? `.${urlExtMatch[1].toLowerCase()}` : '.mp4')
+          const dlVid = await fetch(res.videoUrl, { signal: AbortSignal.timeout(180_000) })
+          if (dlVid.ok) {
+            const vidBuf = Buffer.from(await dlVid.arrayBuffer())
+            if (vidBuf.length > 4096) {
+              const outSeedVideoAbs = path.join(dubDir, `dub_seed_${safeLang}_${opts.dubId}_${stamp}${videoExt}`)
+              await fsp.writeFile(outSeedVideoAbs, vidBuf)
+              finalSeedVideoRel = toRelPath(outSeedVideoAbs)
+            }
+          }
+        } catch (vidErr: any) {
+          console.warn(`[ReplaceDubbing] 下载 SeedAudio 直出成品视频失败（已保留音轨与字幕）:`, vidErr?.message || vidErr)
+        }
+      }
+
+      const [mergedSourceCues, mergedTargetCues] = await Promise.all([
+        fetchSubtitleListCues(res.sourceSubtitles),
+        fetchSubtitleListCues(res.subtitles),
+      ])
+
+      alignedCues = alignSourceAndTargetSubtitles(mergedSourceCues, mergedTargetCues)
     }
-
-    const [mergedSourceCues, mergedTargetCues] = await Promise.all([
-      fetchSubtitleListCues(res.sourceSubtitles),
-      fetchSubtitleListCues(res.subtitles),
-    ])
-
-    const alignedCues = alignSourceAndTargetSubtitles(mergedSourceCues, mergedTargetCues)
     const subtitleMode = normalizeSubtitleMode(dub.subtitleMode)
     const subtitlePreset = normalizeSubtitlePreset(dub.subtitlePreset)
     const subtitleScale = Number.isFinite(Number(dub.subtitleScale)) ? Number(dub.subtitleScale) : DEFAULT_DUB_SUBTITLE_SCALE

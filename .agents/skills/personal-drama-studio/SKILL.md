@@ -7,7 +7,7 @@ description: >-
   (3) 独立「多模态音频提取、理解与翻译」（`pds audio` / `pds translate extract-audio` / `understand-audio`，底层封装中转站 `coze-2-2-turbo`）；
   (4) 单点专项协助（SeedAudio 音频提示词润色，或单镜 Blender 白模/站位图渲染）。
 metadata:
-  skill_version: "2.4.0"
+  skill_version: "2.4.1"
 ---
 
 # 拓途短剧工作台 · 统一总控路由与导演编排手册（`personal-drama-studio`）

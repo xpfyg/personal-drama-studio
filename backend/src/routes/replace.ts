@@ -3047,6 +3047,10 @@ app.post('/:id/dubs', async (c) => {
   const requestedAudioConfigId = Number.isInteger(Number(body.audio_config_id)) && Number(body.audio_config_id) > 0
     ? Number(body.audio_config_id)
     : undefined
+  const rawAudioModel = body.audio_model !== undefined ? body.audio_model : body.model
+  const requestedAudioModel = typeof rawAudioModel === 'string' && rawAudioModel.trim()
+    ? rawAudioModel.trim().slice(0, 120)
+    : (rawAudioModel === null ? null : undefined)
   const ts = now()
 
   // 若传入了术语表，保存到当前剧集（按集独立，上限 20 词，不污染其他剧集）
@@ -3055,11 +3059,16 @@ app.post('/:id/dubs', async (c) => {
       .set({ glossaryJson: JSON.stringify(glossaries), updatedAt: ts })
       .where(eq(schema.replaceEpisodes.id, ep.id))
   }
-  if (requestedAudioConfigId) {
+  if (requestedAudioConfigId !== undefined || requestedAudioModel !== undefined) {
     const curSettings = parseReplaceSettings(project.settingsJson)
+    const nextAudioConfigId = requestedAudioConfigId ?? curSettings.audioConfigId
+    const nextAudioModel = requestedAudioModel !== undefined
+      ? requestedAudioModel
+      : (requestedAudioConfigId && requestedAudioConfigId !== curSettings.audioConfigId ? null : curSettings.audioModel)
     const nextSettings = {
       ...curSettings,
-      audioConfigId: requestedAudioConfigId,
+      audioConfigId: nextAudioConfigId,
+      audioModel: nextAudioModel,
     }
     await db.update(schema.replaceProjects)
       .set({ settingsJson: JSON.stringify(nextSettings), updatedAt: ts })
@@ -3114,6 +3123,7 @@ app.post('/:id/dubs', async (c) => {
         episodeId: ep.id,
         dubId: dubRow.id,
         audioConfigId: requestedAudioConfigId,
+        audioModel: requestedAudioModel,
         sourceVideoOverrideUrl: sourceOverride,
       })
       return success(c, { completed: true, dub: formatDub(finished) })
@@ -3127,6 +3137,7 @@ app.post('/:id/dubs', async (c) => {
     episodeId: ep.id,
     dubId: dubRow.id,
     audioConfigId: requestedAudioConfigId,
+    audioModel: requestedAudioModel,
     sourceVideoOverrideUrl: sourceOverride,
   }).catch(() => {})
 

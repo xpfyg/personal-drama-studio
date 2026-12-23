@@ -910,6 +910,42 @@ export function initSqliteSchema(sqlite: Database.Database) {
     }
     sqlite.prepare('INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run(happywanMigKey, '1', ts)
   }
+
+  // 一次性幂等升级：为已接入的拓途办公（tokensatu.cn）音频配置补充模型广场新上架的 dramadub 视频配音译制模型
+  const dramadubMigKey = 'migration_tokensatu_dramadub_v1'
+  const dramadubMigrated = sqlite.prepare('SELECT value FROM app_settings WHERE key = ?').get(dramadubMigKey) as { value?: string } | undefined
+  if (!dramadubMigrated) {
+    const audioRows = sqlite.prepare(
+      "SELECT id, name, base_url, model FROM ai_service_configs WHERE service_type = 'audio'",
+    ).all() as Array<{ id: number; name: string | null; base_url: string | null; model: string | null }>
+    const tokensatuRe = /^https?:\/\/(?:www\.)?tokensatu\.cn(?:[:/]|$)/i
+    const ts = new Date().toISOString()
+    const updateAudioStmt = sqlite.prepare('UPDATE ai_service_configs SET name = ?, model = ?, updated_at = ? WHERE id = ?')
+    for (const row of audioRows) {
+      if (!tokensatuRe.test(String(row.base_url || '').trim())) continue
+      let existingModels: string[] = []
+      const raw = String(row.model || '').trim()
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw)
+          if (Array.isArray(parsed)) existingModels = parsed.map(x => String(x || '').trim()).filter(Boolean)
+          else if (typeof parsed === 'string' && parsed.trim()) existingModels = [parsed.trim()]
+        } catch {
+          existingModels = [raw]
+        }
+      }
+      if (!existingModels.length) existingModels = ['doubao-seed-audio-1-5-261128']
+      if (!existingModels.some(m => m.toLowerCase() === 'dramadub')) {
+        existingModels.push('dramadub')
+      }
+      const nextName = row.name === '拓途办公 · SeedAudio 音频生成'
+        ? '拓途办公 · SeedAudio & DramaDub 音频译制'
+        : (row.name || '拓途办公 · SeedAudio & DramaDub 音频译制')
+      updateAudioStmt.run(nextName, JSON.stringify(existingModels), ts, row.id)
+      console.log(`🎙️ 拓途办公音频配置 #${row.id} 已补充 dramadub 视频配音译制模型`)
+    }
+    sqlite.prepare('INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run(dramadubMigKey, '1', ts)
+  }
   })
   runInit()
 }

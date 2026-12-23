@@ -190,6 +190,15 @@ export function formatFiremuxUnitBadge(model?: string | null): string {
     const perSec = lookupCI(table, String(cfg.defaultResolution || '720P')) ?? spec.price ?? 0
     if (perSec > 0) return `${fmtUnit(perSec * discount)}/s`
   }
+  if (spec.service_type === 'audio') {
+    if (spec.price && spec.price > 0) {
+      const unitLabel = spec.price_unit === 'second' ? '/s' : '/次'
+      return `${fmtUnit(spec.price * discount)}${unitLabel}`
+    }
+    if (spec.output_price && spec.output_price > 0) {
+      return `${fmtUnit((spec.output_price * discount) / 1000)}/1K`
+    }
+  }
   return ''
 }
 

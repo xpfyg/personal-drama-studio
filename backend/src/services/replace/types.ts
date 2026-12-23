@@ -196,6 +196,7 @@ export function resolveDubLanguageOption(codeRaw?: string | null): ReplaceDubLan
   const code = String(codeRaw || '').trim().toLowerCase()
   const hit = REPLACE_DUB_LANGUAGES.find(l => l.code === code)
   if (hit) return hit
+  if (code === 'it') return { code: 'it', shortLabel: 'IT', label: 'Italiano（意大利语）' }
   const safe = code || 'en'
   return { code: safe, shortLabel: safe.toUpperCase(), label: safe }
 }
@@ -357,6 +358,7 @@ export interface ReplaceProjectSettings {
   imageConfigId?: number | null
   visionConfigId?: number | null
   audioConfigId?: number | null
+  audioModel?: string | null
   skipKeyframes?: boolean
   translationGlossary?: ReplaceGlossaryItem[]
 }
@@ -371,6 +373,7 @@ export const DEFAULT_REPLACE_SETTINGS: ReplaceProjectSettings = {
   imageConfigId: null,
   visionConfigId: null,
   audioConfigId: null,
+  audioModel: null,
   skipKeyframes: false,
   translationGlossary: [],
 }
@@ -411,6 +414,7 @@ export function parseReplaceSettings(raw?: string | null): ReplaceProjectSetting
       imageConfigId: Number.isInteger(Number(p.imageConfigId)) && Number(p.imageConfigId) > 0 ? Number(p.imageConfigId) : null,
       visionConfigId: Number.isInteger(Number(p.visionConfigId)) && Number(p.visionConfigId) > 0 ? Number(p.visionConfigId) : null,
       audioConfigId: Number.isInteger(Number(p.audioConfigId)) && Number(p.audioConfigId) > 0 ? Number(p.audioConfigId) : null,
+      audioModel: typeof p.audioModel === 'string' && p.audioModel.trim() ? p.audioModel.trim().slice(0, 120) : null,
       skipKeyframes: Boolean(p.skipKeyframes),
       translationGlossary,
     }

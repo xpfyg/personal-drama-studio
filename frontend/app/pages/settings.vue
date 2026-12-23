@@ -1800,9 +1800,9 @@ const tokensatuQuickConfigs = [
   {
     service_type: 'audio',
     provider: 'openai',
-    name: '拓途办公 · SeedAudio 音频生成',
+    name: '拓途办公 · SeedAudio & DramaDub 音频译制',
     base_url: TOKENSATU_BASE_URL,
-    model: ['doubao-seed-audio-1-5-261128'],
+    model: ['doubao-seed-audio-1-5-261128', 'dramadub'],
     priority: 200,
   },
 ]
@@ -1841,7 +1841,7 @@ const tuotuCapabilityCards = computed(() => tokensatuQuickConfigs.map(spec => ({
       ? (isZhUi.value ? 'Seedream 5.0 Pro / Flash · 支持多图参考角色一致性' : 'Seedream 5.0 Pro / Flash with multi-image reference')
       : spec.service_type === 'video'
         ? (isZhUi.value ? 'HappyWan / HappyWan Prime（默认首选 · 45s 长镜）+ 万相 Wan 3.0 + Seedance 2.5 / 2.0' : 'HappyWan / Prime (Default · 45s) + Wan 3.0 + Seedance 2.5 / 2.0')
-        : (isZhUi.value ? 'SeedAudio 1.5 · 多模态参考音色（@音频1..6）/ 对白音效 / 毫秒级字幕时间戳 / 音频分轨与配乐' : 'SeedAudio 1.5 · Multimodal voice ref (@音频1..6), dialogue+SFX, subtitles & BGM'),
+        : (isZhUi.value ? 'SeedAudio 1.5 + DramaDub 视频配音译制 · 参考音色（@音频1..6）/ 4090D 多角色克隆译制 / 毫秒级双语字幕与配乐' : 'SeedAudio 1.5 + DramaDub Video Dubbing · Multimodal voice ref (@音频1..6), 4090D multi-speaker dubbing, subtitles & BGM'),
 })))
 async function testTuotuGateway() {
   const donor = tuotuConfigOf('text') || existingTokensatuDonor.value

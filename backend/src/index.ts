@@ -4,6 +4,7 @@ import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
+import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
@@ -108,8 +109,23 @@ app.use('/static/*', async (c, next) => {
 })
 app.use('/static/*', serveStatic({ root: DATA_ROOT }))
 
-// Serve frontend (production build) — 桌面版由主进程注入 FRONTEND_DIST（resources/frontend）
-const distPath = process.env.FRONTEND_DIST || path.join(projectRoot, 'frontend', 'dist')
+// Serve frontend (production build) — 桌面版由主进程注入 FRONTEND_DIST（resources/frontend）；
+// 本地服务优先取 nuxt generate 最新产物 frontend/.output/public（回退历史 frontend/dist）
+function resolveFrontendDistDir(): string {
+  if (process.env.FRONTEND_DIST) return process.env.FRONTEND_DIST
+  const nuxtPublicDir = path.join(projectRoot, 'frontend', '.output', 'public')
+  const legacyDistDir = path.join(projectRoot, 'frontend', 'dist')
+  const nuxtIndex = path.join(nuxtPublicDir, 'index.html')
+  const legacyIndex = path.join(legacyDistDir, 'index.html')
+  const hasNuxt = fs.existsSync(nuxtIndex)
+  const hasLegacy = fs.existsSync(legacyIndex)
+  if (hasNuxt && hasLegacy) {
+    return fs.statSync(nuxtIndex).mtimeMs >= fs.statSync(legacyIndex).mtimeMs ? nuxtPublicDir : legacyDistDir
+  }
+  if (hasNuxt) return nuxtPublicDir
+  return legacyDistDir
+}
+const distPath = resolveFrontendDistDir()
 app.use('*', serveStatic({ root: distPath }))
 app.get('*', serveStatic({ root: distPath, path: 'index.html' }))
 

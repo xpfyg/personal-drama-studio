@@ -1412,28 +1412,58 @@ function parseTranslateGlossary(flags: Record<string, string | boolean>): Array<
   return undefined
 }
 
-async function resolveTranslateAudioConfigId(
+async function resolveTranslateDubbingSelection(
   client: StudioClient,
   flags: Record<string, string | boolean>,
-): Promise<number | undefined> {
+): Promise<{ audioConfigId?: number; audioModel?: string }> {
   const explicitId = flagNum(flags, 'audio-config')
-  if (explicitId && Number.isInteger(explicitId) && explicitId > 0) {
-    return explicitId
-  }
+  const rawModel = flagStr(flags, 'model')?.trim()
   const channel = flagStr(flags, 'channel')?.trim().toLowerCase()
-  if (!channel) return undefined
-  if (channel !== 'direct' && channel !== 'relay') {
+
+  if (!explicitId && !rawModel && !channel) {
+    return {}
+  }
+  if (channel && channel !== 'direct' && channel !== 'relay') {
     throw new Error(`--channel 仅支持 direct（官方直连）或 relay（中转站），当前收到: ${channel}`)
   }
+  if (explicitId && Number.isInteger(explicitId) && explicitId > 0 && !channel && !rawModel) {
+    return { audioConfigId: explicitId }
+  }
+
   const assets = await client.request<any>('GET', '/replace/library/assets')
   const configs: any[] = Array.isArray(assets?.seed_audio_configs) ? assets.seed_audio_configs : []
-  const matching = configs.filter(c => c?.supports_video_dubbing && c?.channel_type === channel)
+  const matching = configs.filter((c) => {
+    if (!c?.supports_video_dubbing) return false
+    if (explicitId && Number.isInteger(explicitId) && explicitId > 0 && Number(c.id) !== explicitId) return false
+    if (channel && c.channel_type !== channel) return false
+    if (rawModel) {
+      const mLower = rawModel.toLowerCase()
+      const cfgModel = String(c.model || '').toLowerCase()
+      const cfgEngine = String(c.engine || '').toLowerCase()
+      const exactMatch = cfgModel === mLower
+      const dramaAlias = /^dramadub/i.test(rawModel) && (cfgEngine === 'dramadub' || /^dramadub/i.test(cfgModel))
+      const seedAlias = /seed-audio|doubao.*audio/i.test(rawModel) && (cfgEngine === 'seed_audio' || /seed-audio|doubao.*audio/i.test(cfgModel))
+      if (!exactMatch && !dramaAlias && !seedAlias) return false
+    }
+    return true
+  })
+
   const picked = matching.find(c => c?.is_active) || matching[0]
   if (!picked) {
-    const label = channel === 'direct' ? '官方直连（火山方舟）' : '中转站（OpenAI 兼容网关）'
-    throw new Error(`未找到已配置的 SeedAudio 1.5 ${label}线路，请先运行 ./pds translate models --json 查看可用线路或在工作台「设置 → 音频模型」配置。`)
+    if (explicitId && Number.isInteger(explicitId) && explicitId > 0 && rawModel) {
+      return { audioConfigId: explicitId, audioModel: rawModel }
+    }
+    const filterDesc = [
+      channel ? (channel === 'direct' ? '官方直连（火山方舟）' : '中转站（OpenAI 兼容网关）') : '',
+      rawModel ? `模型 ${rawModel}` : '',
+    ].filter(Boolean).join(' · ')
+    throw new Error(`未找到已配置的视频译制线路（${filterDesc || 'SeedAudio 1.5 / dramadub'}），请先运行 ./pds translate models --json 查看可用线路或在工作台「设置 → 音频模型」配置。`)
   }
-  return Number(picked.id)
+
+  return {
+    audioConfigId: Number(picked.id),
+    audioModel: String(picked.model || rawModel || '').trim() || undefined,
+  }
 }
 
 async function resolveTranslateEpisodeId(
@@ -1765,10 +1795,11 @@ async function handleTranslateCommand(
   if (sub === 'create') {
     const title = flagStr(flags, 'title') || arg3 || `视频翻译项目 ${new Date().toLocaleDateString('zh-CN')}`
     const glossary = parseTranslateGlossary(flags)
-    const audioConfigId = await resolveTranslateAudioConfigId(client, flags)
+    const { audioConfigId, audioModel } = await resolveTranslateDubbingSelection(client, flags)
     const settings: Record<string, any> = {}
     if (glossary) settings.translationGlossary = glossary
     if (audioConfigId) settings.audioConfigId = audioConfigId
+    if (audioModel) settings.audioModel = audioModel
     return await client.request<any>('POST', '/replace', {
       project_type: 'video_translate',
       title,
@@ -2019,7 +2050,7 @@ async function handleTranslateCommand(
     const langsRaw = flagStr(flags, 'lang') || 'en'
     const langs = langsRaw.split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
     if (!langs.length) throw new Error('请通过 --lang 指定至少一个目标语种（如 en / es / ja）')
-    const audioConfigId = await resolveTranslateAudioConfigId(client, flags)
+    const { audioConfigId, audioModel } = await resolveTranslateDubbingSelection(client, flags)
     const enhancement = flagStr(flags, 'enhancement') || 'medium'
     const glossaries = parseTranslateGlossary(flags)
     const sourceUrl = flagStr(flags, 'source-url')
@@ -2034,6 +2065,7 @@ async function handleTranslateCommand(
         dialogue_enhancement: enhancement,
         ...(glossaries ? { glossaries } : {}),
         ...(audioConfigId ? { audio_config_id: audioConfigId } : {}),
+        ...(audioModel ? { audio_model: audioModel } : {}),
         ...(sourceUrl ? { source_video_override_url: sourceUrl } : {}),
         sync: false,
       })
@@ -2152,7 +2184,7 @@ async function handleTranslateCommand(
     const langs = langsRaw.split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
     if (!langs.length) throw new Error('请通过 --lang 指定至少一个目标语种（如 en / es / ja）')
 
-    const audioConfigId = await resolveTranslateAudioConfigId(client, flags)
+    const { audioConfigId, audioModel } = await resolveTranslateDubbingSelection(client, flags)
     const glossaries = parseTranslateGlossary(flags)
     const enhancement = flagStr(flags, 'enhancement') || 'medium'
     const erasePolicyRaw = (flagStr(flags, 'erase') || 'off').trim().toLowerCase()
@@ -2187,6 +2219,7 @@ async function handleTranslateCommand(
       const created = await handleTranslateCommand(client, 'create', undefined, {
         title,
         ...(audioConfigId ? { 'audio-config': String(audioConfigId) } : {}),
+        ...(audioModel ? { model: audioModel } : {}),
         ...(flagStr(flags, 'glossary') ? { glossary: flagStr(flags, 'glossary')! } : {}),
         ...(flagStr(flags, 'glossary-file') ? { 'glossary-file': flagStr(flags, 'glossary-file')! } : {}),
       })
@@ -2257,6 +2290,7 @@ async function handleTranslateCommand(
         wait: true,
         'timeout-sec': String(timeoutSec),
         ...(audioConfigId ? { 'audio-config': String(audioConfigId) } : {}),
+        ...(audioModel ? { model: audioModel } : {}),
         ...(flagStr(flags, 'glossary') ? { glossary: flagStr(flags, 'glossary')! } : {}),
         ...(flagStr(flags, 'glossary-file') ? { 'glossary-file': flagStr(flags, 'glossary-file')! } : {}),
         ...(flagStr(flags, 'source-url') ? { 'source-url': flagStr(flags, 'source-url')! } : {}),
@@ -2310,6 +2344,7 @@ async function handleTranslateCommand(
       project_id: projectId,
       episode_id: episodeId,
       audio_config_id: audioConfigId ?? null,
+      audio_model: audioModel ?? null,
       subtitle_erase: subtitleErase,
       results,
     }
@@ -2399,7 +2434,7 @@ function printHelp() {
   skills external-status                       查看外部 Agent（Claude Code/Codex/Cursor/Antigravity 等）安装状态
   skills install-external [--source bundled|github] [--agents a,b]
                                                一键安装或更新工作台 .agents/skills 与全局 pds CLI 到外部 Agent
-  translate models                             查看可用 SeedAudio 1.5 线路、音频理解能力（coze-2-2-turbo）与支持的 13 个语种
+  translate models                             查看可用视频译制模型线路（SeedAudio 1.5 / dramadub）、音频理解能力（coze-2-2-turbo）与支持语种
   translate extract-audio --project <id> [--episode <eid>] [--out <mp3Path>] [--force]
                                                第 1 步：提取当前剧集视频的标准化音频文件（16kHz 单声道 MP3）并缓存供音频理解复用
   translate understand-audio --project <id> [--episode <eid>] [--lang en] [--prev-context '...'] [--prev-glossary '...'] [--apply-glossary] [--out <json>]
@@ -2417,10 +2452,10 @@ function printHelp() {
   translate set-erase --project <id> [--episode <eid>] --mode off|smart_stroke|sttn_ai [--only-during-cues true|false] [--x --y --w --h]
   translate preview-erase --project <id> [--episode <eid>] [--mode smart_stroke|sttn_ai] [--time <sec>] [--duration 3.2] [--out <mp4>]
                                                一键生成 3 秒硬字幕擦除前后对比片段 MP4 与高清关键帧静图（对比路线 A / 路线 B 效果）
-  translate dub --project <id> [--episode <eid>] --lang en[,es,ja] [--channel direct|relay | --audio-config <id>] [--enhancement medium] [--glossary '<json>'] [--wait]
+  translate dub --project <id> [--episode <eid>] --lang en[,es,ja] [--model dramadub|doubao-seed-audio-1-5-261128] [--channel direct|relay | --audio-config <id>] [--enhancement medium] [--glossary '<json>'] [--wait]
   translate set-subtitles --project <id> --dub <dubId> [--mode target_only|bilingual|off] [--preset comic_cinema|drama_karaoke|clean_minimal] [--scale 0.85] [--margin-v 15.5]
   translate export --project <id> --dub <dubId> [--out <mp4>] [--srt-out <srt>] [--source-srt-out <srt>] [--ass-out <ass>] [--track target|source|bilingual] [--wait]
-  translate run --file <mp4Path> --lang en[,es,ja] [--channel direct|relay] [--erase off|smart_stroke|sttn_ai|auto] [--subtitle-mode target_only|bilingual|off] [--preset comic_cinema] [--scale 0.85] [--margin-v 15.5] [--out-dir <dir>]
+  translate run --file <mp4Path> --lang en[,es,ja] [--model dramadub|doubao-seed-audio-1-5-261128] [--channel direct|relay] [--erase off|smart_stroke|sttn_ai|auto] [--subtitle-mode target_only|bilingual|off] [--preset comic_cinema] [--scale 0.85] [--margin-v 15.5] [--out-dir <dir>]
                                                一步视频翻译配音 + 可选硬字幕擦除（默认 off，可选路线 A/B） + 烧录成片 MP4 & SRT/ASS 字幕导出
   pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]
 `)

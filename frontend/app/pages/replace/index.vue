@@ -4,7 +4,7 @@
       <header class="list-hero">
         <div>
           <h1 class="hero-title">替换工作室</h1>
-          <p class="hero-sub">支持 HappyWan 角色 / 服装 / 商品一致性视觉替换，以及 SeedAudio 1.5 原声克隆多语种视频翻译与短剧字幕烧录。</p>
+          <p class="hero-sub">支持 HappyWan 角色 / 服装 / 商品一致性视觉替换，以及 SeedAudio 1.5 / DramaDub 原声克隆多语种视频翻译与短剧字幕烧录。</p>
         </div>
         <button class="btn btn-primary btn-lg" @click="openCreateModal">
           <Plus :size="16" :stroke-width="2.2" />
@@ -121,7 +121,7 @@
               <Languages :size="18" />
               <span>视频翻译与字幕</span>
             </div>
-            <p class="mode-desc">SeedAudio 1.5 全自动多语种原声克隆配音（保留 BGM/音效）并烧录短剧字幕，无需切镜与换脸。</p>
+            <p class="mode-desc">SeedAudio 1.5 / DramaDub 全自动多语种原声克隆配音（保留 BGM/音效）并烧录短剧字幕，无需切镜与换脸。</p>
           </button>
         </div>
 

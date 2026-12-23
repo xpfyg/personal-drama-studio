@@ -119,6 +119,14 @@ function buildProbe(serviceType: string, provider: string, baseUrl: string, mode
         }
       }
       if (serviceType === 'audio' || serviceType === 'tts') {
+        if (/^dramadub(?:[-_:/].+)?$/i.test(m)) {
+          return {
+            method: 'GET',
+            url: joinProviderUrl(baseUrl, '/v1', '/models'),
+            headers: bearerHeaders(apiKey),
+            body: undefined,
+          }
+        }
         return {
           method: 'POST',
           url: joinProviderUrl(baseUrl, '/v1', '/audio/speech'),
@@ -237,6 +245,10 @@ export function inferDiscoveredModelType(
     ? Object.keys(meta.billing_usage_schema)
     : []
   const tags = String(meta?.tags || '')
+
+  if (/^dramadub(?:[-_:/].+)?$/i.test(modelId) || schemaKeys.includes('seg_count') || /配音|译制/i.test(tags)) {
+    return 'audio'
+  }
 
   if (
     eps.includes('image-generation')

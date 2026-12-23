@@ -11,7 +11,7 @@
    - 必须 **第 1 集完整做完（1→2→3→4）→ 再做第 2 集（1→2→3→4）→ 再做第 3 集**，严格按顺序一集一集推进。
 2. **严禁瞎指挥、废话盘问与每集停顿求表扬**：
    - **不准手搓野生脚本**：提取音频、多模态理解、写术语表、译制导出全部通过 `pds translate ... --json` 一键完成，**严禁** Agent 自己跑原生 `ffmpeg`/`ffprobe`/Python 脚本折腾临时音频文件或切片视频。
-   - **不准连环盘问用户**：开干前仅执行 1 条零计费检查 `./pds translate models --json`。只要用户已给出视频文件与目标语种，**直接开干第 1 集**（未声明硬字幕擦除时一律默认 `--erase off` 原画无损；字幕样式默认 `target_only + comic_cinema + 0.85x + 15.5%`；线路默认优先已启用的可用 SeedAudio 1.5 线路）。仅当目标语种未知或无可用渠道时才简短问 1 句。
+   - **不准连环盘问用户**：开干前仅执行 1 条零计费检查 `./pds translate models --json`。只要用户已给出视频文件与目标语种，**直接开干第 1 集**（未声明硬字幕擦除时一律默认 `--erase off` 原画无损；字幕样式默认 `target_only + comic_cinema + 0.85x + 15.5%`；模型线路默认优先已启用的 `SeedAudio 1.5`，若用户指定 `dramadub` 且目标语种为英语 `en` 则传 `--model dramadub`）。仅当目标语种未知或无可用渠道时才简短问 1 句。
    - **不准每集停下来让用户审批术语表**：除非用户明确要求“每集术语表先发我审核”，否则 Agent 总结完本集术语表后**直接录入工作台对应集数并立刻启动本集视频译制**，一气呵成！
 3. **跨集 CLI 路径规范**：
    - 桌面版已安装全局 CLI：`pds translate <subcmd> --json`（macOS/Linux `~/.tuotu-drama/bin/pds`，Windows `& "$env:USERPROFILE\.tuotu-drama\bin\pds.ps1"` 或 `pds.cmd`）；
@@ -89,14 +89,15 @@
 
 ### 第 4 步：调用工作台的视频译制功能（碰到版权问题立即告诉用户，让用户决定！）
 
-术语表写入当前集 `<eid>` 后，立即调用工作台 SeedAudio 1.5 原片直传视频译制功能（完整原片直传不切断、免传字幕，自动读取刚录入到 `<eid>` 的本集术语表）：
+术语表写入当前集 `<eid>` 后，立即调用工作台视频译制功能（支持 `doubao-seed-audio-1-5-261128` 13 语种与中转站 `dramadub` **仅英语 `en`** 两条模型线路，自动读取刚录入到 `<eid>` 的本集术语表）：
 
 ```bash
-# 4.1【必做第 4 步】发起当前集视频译制并等待完成
+# 4.1【必做第 4 步】发起当前集视频译制并等待完成（注意：dramadub 仅支持英语 --lang en；非英语语种必须使用 SeedAudio 1.5）
 ./pds translate dub \
   --project <projectId> \
   --episode <eid> \
   --lang <targetLang> \
+  [--model dramadub] \
   --wait \
   --json
 

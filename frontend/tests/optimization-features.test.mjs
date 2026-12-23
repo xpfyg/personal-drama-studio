@@ -118,3 +118,16 @@ test('Episode Studio groups shots by sequence/sub-zone, enforces prev_tail_gate 
   assert.match(episode, /prev_tail_gate\?\.allowed === false/)
   assert.match(panel, /defineExpose\(\{\s*openCanvasModal\s*\}\)/)
 })
+
+test('Video Translation Studio exposes multi-model line selector supporting both SeedAudio 1.5 and dramadub', () => {
+  const workspace = read('../app/components/replace/ReplaceTranslateWorkspace.vue')
+  const replaceApi = read('../app/composables/useReplaceApi.ts')
+  const settings = read('../app/pages/settings.vue')
+
+  assert.match(workspace, /模型线路选择/)
+  assert.match(workspace, /v-model="selectedDubbingKey"/)
+  assert.match(workspace, /audio_model:\s*selectedAudioModel\.value/)
+  assert.match(replaceApi, /DRAMADUB_SUPPORTED_LANGS/)
+  assert.match(replaceApi, /audio_model\?:\s*string\s*\|\s*null/)
+  assert.match(settings, /model:\s*\[\s*'doubao-seed-audio-1-5-261128',\s*'dramadub'\s*\]/)
+})

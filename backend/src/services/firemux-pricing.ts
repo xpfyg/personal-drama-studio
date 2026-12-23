@@ -294,6 +294,7 @@ const FALLBACK_CATALOG: Record<string, FiremuxModelPricing> = {
   'happywan': { name: 'happywan', fullName: 'HappyWan', serviceType: 'video', factory: 'qwen', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.2, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720P', maxDuration: 45 } },
   'happywan-prime': { name: 'happywan-prime', fullName: 'HappyWan Prime', serviceType: 'video', factory: 'qwen', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.25, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720P', maxDuration: 45 } },
   'doubao-seed-audio-1-5-261128': { name: 'doubao-seed-audio-1-5-261128', fullName: 'SeedAudio 1.5', serviceType: 'audio', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 75, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
+  'dramadub': { name: 'dramadub', fullName: 'DramaDub 视频配音译制 (4090D)', serviceType: 'audio', factory: 'openai', billingType: 'unified', priceUnit: 'call', currency: 'USD', discountRate: 0.95, price: 0.147058823529, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
 }
 
 interface CatalogCacheEntry {
@@ -454,6 +455,27 @@ function parseTokensatuPricingRecords(json: any): FiremuxModelPricing[] {
           defaultResolution: '720P',
           resolutionPricing: { '480P': p480, '720P': p720, '1080P': p1080 },
         },
+      })
+      continue
+    }
+
+    if (lower === 'dramadub') {
+      const unit = typeof m?.model_price === 'number' && m.model_price > 0
+        ? m.model_price
+        : 0.147058823529
+      out.push({
+        name,
+        fullName: 'DramaDub 视频配音译制',
+        serviceType: 'audio',
+        factory: 'openai',
+        billingType: 'unified',
+        priceUnit: 'call',
+        currency: 'USD',
+        discountRate,
+        price: unit,
+        inputPrice: null,
+        outputPrice: null,
+        pricingConfig: { conversionRate: TOKENSATU_CNY_RATE, displayCurrency: 'CNY' },
       })
       continue
     }

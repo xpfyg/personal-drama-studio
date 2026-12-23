@@ -12,11 +12,13 @@ process.env.HUOBAO_DATA_DIR = tmpRoot
 process.env.STORAGE_PATH = path.join(tmpRoot, 'static')
 process.env.TUOTU_SUBTITLE_ERASER_DIR = path.join(tmpRoot, 'subtitle-eraser')
 process.env.MYSQL_AUTO_IMPORT = 'false'
+process.env.DRAMADUB_POLL_INTERVAL_MS = '80'
 
-// 先起一个本地 Mock 火山方舟 + 静态资源下载服务器
+// 先起一个本地 Mock 火山方舟 + DramaDub /v1/videos + 静态资源下载服务器
 let mockOrigin = ''
 let mockAudioBuffer = Buffer.alloc(0)
 const capturedArkRequests: Array<{ method: string; url: string; body: any }> = []
+const dramaDubPollCounts = new Map<string, number>()
 
 const mockTargetSrt = [
   '1',
@@ -65,11 +67,90 @@ const server = http.createServer(async (req, res) => {
     res.end(mockSourceSrt)
     return
   }
+  if (req.method === 'GET' && url.startsWith('/v1/videos/vid_dramadub_')) {
+    const parsedUrl = new URL(url, 'http://127.0.0.1')
+    if (parsedUrl.pathname.endsWith('/content')) {
+      const variant = parsedUrl.searchParams.get('variant')
+      if (variant === 'manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          task_id: 'vid_dramadub_001',
+          target_language: 'English',
+          duration_sec: 2.0,
+          segments: [
+            { id: 0, placed_start: 0.12, placed_end: 0.98, zh: '林渊，星辰集团已经准备好了！', en: 'Ethan, Starlight Group is ready!' },
+            { id: 1, placed_start: 1.05, placed_end: 1.92, zh: '很好，立刻行动。', en: 'Great, move out right now.' },
+          ],
+        }))
+        return
+      }
+      if (variant === 'srt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end(mockTargetSrt)
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg' })
+      res.end(mockAudioBuffer)
+      return
+    }
+    const taskId = parsedUrl.pathname.split('/').pop() || 'vid_dramadub_001'
+    const count = (dramaDubPollCounts.get(taskId) || 0) + 1
+    dramaDubPollCounts.set(taskId, count)
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    if (count === 1) {
+      res.end(JSON.stringify({
+        data: {
+          id: taskId,
+          object: 'video',
+          model: 'dramadub',
+          status: 'in_progress',
+          progress: 58,
+          metadata: { stage: 'cloning_voices' },
+        },
+      }))
+      return
+    }
+    res.end(JSON.stringify({
+      data: {
+        id: taskId,
+        object: 'video',
+        model: 'dramadub',
+        status: 'completed',
+        progress: 100,
+        url: `${mockOrigin}/v1/videos/${taskId}/content`,
+        metadata: {
+          stage: 'completed',
+          duration_sec: 2.0,
+          outputs: {
+            audio_mp3_url: `${mockOrigin}/v1/videos/${taskId}/content`,
+            manifest_url: `${mockOrigin}/v1/videos/${taskId}/content?variant=manifest`,
+            srt_url: `${mockOrigin}/v1/videos/${taskId}/content?variant=srt`,
+          },
+        },
+      },
+    }))
+    return
+  }
 
   const chunks: Buffer[] = []
   for await (const chunk of req) chunks.push(Buffer.from(chunk))
-  const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+  const rawBodyText = Buffer.concat(chunks).toString('utf8') || '{}'
+  let body: any = {}
+  try { body = JSON.parse(rawBodyText) } catch { body = { _rawMultipartLength: rawBodyText.length } }
   capturedArkRequests.push({ method: req.method || '', url, body })
+
+  if (req.method === 'POST' && url === '/v1/videos') {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'vid_dramadub_001',
+      object: 'video',
+      model: body?.model || 'dramadub',
+      status: 'queued',
+      progress: 0,
+      metadata: { stage: 'queued', queue_position: 1 },
+    }))
+    return
+  }
 
   if (req.method === 'POST' && url === '/v1/chat/completions') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -1268,6 +1349,141 @@ test('auto-relocates mispositioned erase box (y=44% -> y=66%) and actually erase
   const afterBright = await countBrightPixels(outAbs)
   assert.ok(beforeBright > 500, `source should have bright subtitle pixels, got ${beforeBright}`)
   assert.ok(afterBright < beforeBright * 0.05, `exported video should erase >=95% of bright subtitle pixels (before=${beforeBright}, after=${afterBright})`)
+})
+
+test('DramaDub model line expands alongside SeedAudio 1.5 and completes /v1/videos async dubbing with manifest bilingual cues', async () => {
+  const tuotuRow = db.insert(schema.aiServiceConfigs).values({
+    serviceType: 'audio',
+    name: '拓途办公 · SeedAudio & DramaDub 音频译制',
+    provider: 'openai',
+    baseUrl: 'https://tokensatu.cn',
+    apiKey: 'sk-tuotu-dual-models',
+    model: JSON.stringify(['doubao-seed-audio-1-5-261128']),
+    priority: 500,
+    isActive: true,
+    isDefault: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  }).returning().get()
+
+  const mockDualRelayRow = db.insert(schema.aiServiceConfigs).values({
+    serviceType: 'audio',
+    name: '本地测试中转站 · 双模型',
+    provider: 'openai',
+    baseUrl: mockOrigin,
+    apiKey: 'sk-mock-dramadub',
+    model: JSON.stringify(['doubao-seed-audio-1-5-261128', 'dramadub']),
+    priority: 1200,
+    isActive: true,
+    isDefault: true,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  }).returning().get()
+
+  const allConfigs = await listAvailableSeedAudioConfigs()
+  // TokenSatu row automatically exposes both SeedAudio 1.5 and dramadub even if DB row only had SeedAudio initially
+  const tuotuEntries = allConfigs.filter(c => c.id === tuotuRow.id)
+  assert.deepEqual(tuotuEntries.map(c => c.model), ['doubao-seed-audio-1-5-261128', 'dramadub'])
+  const tuotuDrama = tuotuEntries.find(c => c.model === 'dramadub')!
+  assert.equal(tuotuDrama.engine, 'dramadub')
+  assert.equal(tuotuDrama.requires_media_relay, false)
+  assert.equal(tuotuDrama.option_key, `${tuotuRow.id}::dramadub`)
+  assert.deepEqual(tuotuDrama.supported_languages, ['en'])
+
+  // Default resolution without preferredModel still picks SeedAudio 1.5 first
+  const defaultResolved = await resolveSeedAudioDubbingConfig(mockDualRelayRow.id)
+  assert.equal(defaultResolved.model, 'doubao-seed-audio-1-5-261128')
+
+  // Explicit preferredModel='dramadub' resolves dramadub on the same config row
+  const dramaResolved = await resolveSeedAudioDubbingConfig(mockDualRelayRow.id, 'dramadub')
+  assert.equal(dramaResolved.id, mockDualRelayRow.id)
+  assert.equal(dramaResolved.model, 'dramadub')
+
+  // Create a video_translate project and run dubbing with audio_model: 'dramadub'
+  const createRes = await replaceRoutes.request('/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'DramaDub 4090D 译制工作流测试', project_type: 'video_translate' }),
+  })
+  assert.equal(createRes.status, 201)
+  const createdJson = await createRes.json() as any
+  const projectId = createdJson.data.id
+  const episodeId = createdJson.data.active_episode_id
+  const relSource = path.relative(tmpRoot, sampleVideoAbs).replace(/\\/g, '/')
+  await db.update(schema.replaceEpisodes)
+    .set({
+      sourcePath: relSource,
+      durationSec: 2.0,
+      fps: 24,
+      width: 640,
+      height: 360,
+      aspectRatio: '16:9',
+      hasAudio: true,
+      glossaryJson: JSON.stringify([
+        { source: '林渊', target: 'Ethan' },
+        { source: '星辰集团', target: 'Starlight Group' },
+      ]),
+      updatedAt: nowIso,
+    })
+    .where(eq(schema.replaceEpisodes.id, episodeId))
+
+  // Non-English language (ja) on DramaDub gives clear guidance that DramaDub only supports English and to switch to SeedAudio 1.5
+  const unsupportedRes = await replaceRoutes.request(`/${projectId}/dubs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      episode_id: episodeId,
+      target_language: 'ja',
+      audio_config_id: mockDualRelayRow.id,
+      audio_model: 'dramadub',
+      sync: true,
+    }),
+  })
+  assert.equal(unsupportedRes.status, 400)
+  const unsupportedJson = await unsupportedRes.json() as any
+  assert.match(unsupportedJson.message, /仅支持英语/)
+  assert.match(unsupportedJson.message, /SeedAudio 1\.5/)
+
+  // Supported language (en) submits to POST /v1/videos, polls GET /v1/videos/:id, and saves manifest bilingual cues
+  const dubRes = await replaceRoutes.request(`/${projectId}/dubs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      episode_id: episodeId,
+      target_language: 'en',
+      audio_config_id: mockDualRelayRow.id,
+      audio_model: 'dramadub',
+      sync: true,
+    }),
+  })
+  assert.equal(dubRes.status, 200)
+  const dubJson = await dubRes.json() as any
+  assert.equal(dubJson.data.completed, true)
+  const dub = dubJson.data.dub
+  assert.equal(dub.status, 'completed')
+  assert.equal(dub.upstream_task_id, 'vid_dramadub_001')
+  assert.equal(dub.cues.length, 2)
+  assert.equal(dub.cues[0].sourceText, '林渊，星辰集团已经准备好了！')
+  assert.equal(dub.cues[0].targetText, 'Ethan, Starlight Group is ready!')
+  assert.ok(dub.dubbed_audio_path && fs.existsSync(path.join(tmpRoot, dub.dubbed_audio_path)))
+  assert.ok(dub.target_srt_path && fs.existsSync(path.join(tmpRoot, dub.target_srt_path)))
+  assert.ok(dub.source_srt_path && fs.existsSync(path.join(tmpRoot, dub.source_srt_path)))
+
+  const submitReq = [...capturedArkRequests].reverse().find(r => r.url === '/v1/videos')!
+  assert.ok(submitReq)
+  assert.equal(submitReq.body.model, 'dramadub')
+  assert.equal(submitReq.body.target_language, 'English')
+  assert.match(submitReq.body.prompt, /林渊 = Ethan/)
+  assert.deepEqual(submitReq.body.metadata.glossary, {
+    林渊: 'Ethan',
+    星辰集团: 'Starlight Group',
+  })
+
+  // Project settings persisted audioModel = 'dramadub'
+  const detailRes = await replaceRoutes.request(`/${projectId}`)
+  const detailJson = await detailRes.json() as any
+  assert.equal(detailJson.data.project.settings.audioConfigId, mockDualRelayRow.id)
+  assert.equal(detailJson.data.project.settings.audioModel, 'dramadub')
 })
 
 test.after(async () => {

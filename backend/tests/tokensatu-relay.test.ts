@@ -350,6 +350,8 @@ test('inferDiscoveredModelType and evaluateOpenAIModelProbe classify models and 
   assert.equal(inferDiscoveredModelType('qwen-image-3.0', { supported_endpoint_types: ['image-generation', 'openai'] }), 'image')
   assert.equal(inferDiscoveredModelType('doubao-seed-audio-1-5-261128', { tags: '音频' }), 'audio')
   assert.equal(inferDiscoveredModelType('doubao-seed-audio-1-5-261128'), 'audio')
+  assert.equal(inferDiscoveredModelType('dramadub', { description: '视频配音译制接口', tags: 'TTS/语音合成、视频、配音、译制、音视频' }), 'audio')
+  assert.equal(inferDiscoveredModelType('dramadub'), 'audio')
   assert.equal(inferDiscoveredModelType('deepseek-v4-pro'), 'text')
   assert.equal(isOfficialProvider('audio', 'openai'), true)
   assert.equal(isOfficialProvider('audio', 'volcengine'), true)
