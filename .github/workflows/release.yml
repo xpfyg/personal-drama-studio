@@ -410,6 +410,7 @@ jobs:
           cat <<EOF > release-notes.md
           ## 拓途短剧工作台 ${TAG}
 
+          - **⚡ 国内高速下载镜像站（多线路免代理加速）**：https://tuotu.traesite.cn/
           - **macOS (Apple Silicon)**：\`TuotuDrama-${VERSION}-arm64.dmg\`
           - **macOS (Intel)**：\`TuotuDrama-${VERSION}.dmg\`
           - **Windows (64-bit)**：\`TuotuDrama.Setup.${VERSION}.exe\`

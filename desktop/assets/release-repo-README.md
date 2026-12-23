@@ -7,12 +7,16 @@
     <a href="https://github.com/xpfyg/tuotu-drama-releases/releases/latest">
       <img src="https://img.shields.io/github/v/release/xpfyg/tuotu-drama-releases?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=4F46E5&style=flat-square" alt="Latest Release" />
     </a>
+    <a href="https://tuotu.traesite.cn/">
+      <img src="https://img.shields.io/badge/%E5%9B%BD%E5%86%85%E5%8A%A0%E9%80%9F%E9%95%9C%E5%83%8F-tuotu.traesite.cn-F59E0B?style=flat-square" alt="国内高速下载镜像" />
+    </a>
     <img src="https://img.shields.io/badge/Platform-macOS%20(arm64%20%2F%20x64)%20%7C%20Windows%20x64-06B6D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Engine-SeedAudio%201.5%20%C2%B7%20Blender%203D%20Previs%20%C2%B7%20FFmpeg%20NLE-7C3AED?style=flat-square" alt="Core Engine" />
     <img src="https://img.shields.io/badge/Agent%20Skills-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Cursor%20%C2%B7%20Antigravity-10B981?style=flat-square" alt="Agent Skills" />
   </p>
 
   <p>
+    <a href="https://tuotu.traesite.cn/">⚡ 国内加速镜像</a> ·
     <a href="#-最新版桌面客户端下载">📥 客户端下载</a> ·
     <a href="#-全链路双引擎工作流">🧭 全链路工作流</a> ·
     <a href="#-核心功能全景展示">🎬 核心功能展示</a> ·
@@ -32,12 +36,17 @@
 
 ## 📥 最新版桌面客户端下载
 
-| 平台 | 架构 | 永久直链 |
-| --- | --- | --- |
-| **macOS** | Apple Silicon（M1 / M2 / M3 / M4） | [⬇️ 下载 TuotuDrama-macos-arm64.dmg](https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-macos-arm64.dmg) |
-| **macOS** | Intel（x64） | [⬇️ 下载 TuotuDrama-macos-x64.dmg](https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-macos-x64.dmg) |
-| **Windows** | 64-bit（NSIS 安装包） | [⬇️ 下载 TuotuDrama-windows-x64-setup.exe](https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-windows-x64-setup.exe) |
+> [!TIP]
+> **⚡ 国内高速下载镜像站（推荐国内网络免代理直连）**：[**https://tuotu.traesite.cn/**](https://tuotu.traesite.cn/)
+> 聚合多条国内高速加速线路，支持一键切换下载 **最新版桌面客户端安装包（macOS / Windows）**、**`.agents/skills` 外部 Agent 技能包** 与 **DSH 原生媒体插件**。
 
+| 平台 | 架构 | 国内高速镜像（推荐） | GitHub 官方直链 |
+| --- | --- | --- | --- |
+| **macOS** | Apple Silicon（M1 / M2 / M3 / M4） | [⚡ 国内加速下载](https://tuotu.traesite.cn/) | [⬇️ 下载 TuotuDrama-macos-arm64.dmg](https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-macos-arm64.dmg) |
+| **macOS** | Intel（x64） | [⚡ 国内加速下载](https://tuotu.traesite.cn/) | [⬇️ 下载 TuotuDrama-macos-x64.dmg](https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-macos-x64.dmg) |
+| **Windows** | 64-bit（NSIS 安装包） | [⚡ 国内加速下载](https://tuotu.traesite.cn/) | [⬇️ 下载 TuotuDrama-windows-x64-setup.exe](https://github.com/xpfyg/tuotu-drama-releases/releases/latest/download/TuotuDrama-windows-x64-setup.exe) |
+
+- 国内多线路加速镜像站：[**https://tuotu.traesite.cn/**](https://tuotu.traesite.cn/)
 - 全部历史版本、更新清单与校验文件：[GitHub Releases](https://github.com/xpfyg/tuotu-drama-releases/releases)
 - **AI 去字幕独立绿色引擎包（路线 B · ONNX 免装 Python 插件）**：无需手动下载或配置 Python，在桌面端「视频翻译与字幕」面板点击一键安装即可走国内高速镜像自动下载就绪。
 
@@ -156,7 +165,7 @@ flowchart LR
 
 ## 🤖 外部 AI Agent 技能（`.agents/skills`）与 `pds` CLI
 
-如果你使用 **Claude Code、OpenAI Codex、Cursor、Antigravity、Gemini CLI、Windsurf、Trae、GitHub Copilot、OpenCode、Roo Code、OpenClaw** 等外部 AI Agent，可以将本仓库的 `.agents/skills` 安装到本地，让外部 Agent 直接接管拓途短剧工作台的剧本、资产、音色、分镜、白模预演、视频翻译与精剪成片全流程。
+如果你使用 **Claude Code、OpenAI Codex、Cursor、Antigravity、DeepSeek Harness（DSH）、Gemini CLI、Windsurf、Trae、GitHub Copilot、OpenCode、Roo Code、OpenClaw** 等外部 AI Agent，可以将本仓库的 `.agents/skills` 安装到本地，让外部 Agent 直接接管拓途短剧工作台的剧本、资产、音色、分镜、白模预演、视频翻译与精剪成片全流程。
 
 ### 方式一：在桌面工作台内一键安装与更新（推荐，免装 Node.js）
 
@@ -182,7 +191,9 @@ npx skills add xpfyg/tuotu-drama-releases --skill personal-drama-studio -g -y
 npx skills update -y
 ```
 
-> **提示**：使用 `npx skills` 安装技能后，如需外部 Agent 通过 `pds` CLI 驱动桌面安装包，请在桌面端 `设置 → Agent 配置 → 外部 Agent 接管` 点击一次 **「一键安装 / 更新」** 以生成全局 `pds` 可执行包装脚本，并保持拓途短剧工作台处于运行状态。
+> **提示**：
+> - 国内网络若直连 GitHub 执行 `npx skills` 较慢，可直接前往国内加速镜像站 [**https://tuotu.traesite.cn/#plugin**](https://tuotu.traesite.cn/#plugin) 获取多线路镜像 `git clone` 命令或下载 `.agents/skills` 技能包整仓 ZIP。
+> - 使用 `npx skills` 或镜像克隆安装技能后，如需外部 Agent 通过 `pds` CLI 驱动桌面安装包，请在桌面端 `设置 → Agent 配置 → 外部 Agent 接管` 点击一次 **「一键安装 / 更新」** 以生成全局 `pds` 可执行包装脚本，并保持拓途短剧工作台处于运行状态。
 
 ### 常用 `pds` CLI 命令速览
 
