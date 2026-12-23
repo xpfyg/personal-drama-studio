@@ -23,39 +23,62 @@ const PROJECT_ROOT = path.resolve(__dirname, '../../..')
 const DEFAULT_BASE_URL = (process.env.PDS_BASE_URL || `http://localhost:${process.env.PORT || 5679}`).replace(/\/+$/, '')
 let resolvedDataDir = process.env.HUOBAO_DATA_DIR?.trim() || path.join(PROJECT_ROOT, 'data')
 
+async function probeHealthDataDir(baseUrl: string): Promise<{ reachable: boolean; dataDir?: string }> {
+  try {
+    const resp = await fetch(`${baseUrl.replace(/\/+$/, '')}/api/v1/health`, {
+      signal: AbortSignal.timeout(1500),
+    })
+    if (!resp.ok) return { reachable: false }
+    const json: any = await resp.json().catch(() => null)
+    const serverDataDir = typeof json?.dataDir === 'string' && json.dataDir.trim()
+      ? json.dataDir.trim()
+      : undefined
+    return {
+      reachable: true,
+      dataDir: serverDataDir && fs.existsSync(serverDataDir) ? serverDataDir : undefined,
+    }
+  } catch {
+    return { reachable: false }
+  }
+}
+
 async function resolveCliConnection(flags: Record<string, string | boolean>): Promise<{ baseUrl: string; dataDir: string }> {
+  const envDataDir = process.env.HUOBAO_DATA_DIR?.trim()
+  const fallbackDataDir = path.join(PROJECT_ROOT, 'data')
   const explicitUrl = flagStr(flags, 'base-url') || process.env.PDS_BASE_URL?.trim()
   if (explicitUrl) {
+    const baseUrl = explicitUrl.replace(/\/+$/, '')
+    const health = !envDataDir && isLocalClientUrl(baseUrl) ? await probeHealthDataDir(baseUrl) : { reachable: false }
     return {
-      baseUrl: explicitUrl.replace(/\/+$/, ''),
-      dataDir: process.env.HUOBAO_DATA_DIR?.trim() || path.join(PROJECT_ROOT, 'data'),
+      baseUrl,
+      dataDir: envDataDir || health.dataDir || fallbackDataDir,
     }
   }
   if (process.env.PORT?.trim()) {
+    const baseUrl = `http://localhost:${process.env.PORT.trim()}`
+    const health = !envDataDir ? await probeHealthDataDir(baseUrl) : { reachable: false }
     return {
-      baseUrl: `http://localhost:${process.env.PORT.trim()}`,
-      dataDir: process.env.HUOBAO_DATA_DIR?.trim() || path.join(PROJECT_ROOT, 'data'),
+      baseUrl,
+      dataDir: envDataDir || health.dataDir || fallbackDataDir,
     }
   }
   const manifest = readRuntimeManifest()
   if (manifest?.baseUrl) {
-    try {
-      const resp = await fetch(`${manifest.baseUrl}/api/v1/health`, {
-        signal: AbortSignal.timeout(1500),
-      })
-      if (resp.ok) {
-        return {
-          baseUrl: manifest.baseUrl,
-          dataDir: process.env.HUOBAO_DATA_DIR?.trim() || manifest.dataDir || path.join(PROJECT_ROOT, 'data'),
-        }
+    const health = await probeHealthDataDir(manifest.baseUrl)
+    if (health.reachable) {
+      const validManifestDataDir = manifest.dataDir && fs.existsSync(manifest.dataDir)
+        ? manifest.dataDir
+        : undefined
+      return {
+        baseUrl: manifest.baseUrl,
+        dataDir: envDataDir || health.dataDir || validManifestDataDir || fallbackDataDir,
       }
-    } catch {
-      // runtime.json 指向的旧实例已关闭，回退默认端口
     }
   }
+  const defaultHealth = !envDataDir ? await probeHealthDataDir(DEFAULT_BASE_URL) : { reachable: false }
   return {
     baseUrl: DEFAULT_BASE_URL,
-    dataDir: process.env.HUOBAO_DATA_DIR?.trim() || path.join(PROJECT_ROOT, 'data'),
+    dataDir: envDataDir || defaultHealth.dataDir || fallbackDataDir,
   }
 }
 
@@ -207,7 +230,9 @@ class StudioClient {
   }
 
   async downloadStaticFile(relPath: string, destAbsPath: string, timeoutMs = 300_000): Promise<void> {
-    const cleanRel = relPath.replace(/^\/+/, '').replace(/^storage\//, '')
+    const cleanRel = relPath
+      .replace(/^\/+/, '')
+      .replace(/^(?:storage|static)\//, '')
     const url = `${this.baseUrl}/static/${cleanRel}`
     const resp = await fetch(url, {
       method: 'GET',
@@ -216,6 +241,10 @@ class StudioClient {
     })
     if (!resp.ok) {
       throw new ApiError(`下载文件失败 (${resp.status}): ${url}`, resp.status)
+    }
+    const contentType = String(resp.headers.get('content-type') || '').toLowerCase()
+    if (contentType.includes('text/html') && !/\.html?$/i.test(destAbsPath)) {
+      throw new ApiError(`下载媒体文件异常：服务端返回了 HTML 页面而非媒体数据 (${url})`, 502)
     }
     const buf = Buffer.from(await resp.arrayBuffer())
     fs.mkdirSync(path.dirname(destAbsPath), { recursive: true })
@@ -1647,6 +1676,7 @@ async function handleAudioUnderstandAction(
   if (prompt) payload.prompt = prompt
   if (startSec !== undefined) payload.start_sec = startSec
   if (durationSec !== undefined) payload.duration_sec = durationSec
+  if (flags['with-utterances'] !== undefined) payload.include_utterances = flagBool(flags, 'with-utterances')
   if (model) payload.model = model
   if (configId !== undefined) payload.config_id = configId
   if (prevGlossary) payload.previous_glossary = prevGlossary
@@ -2434,11 +2464,11 @@ function printHelp() {
   skills external-status                       查看外部 Agent（Claude Code/Codex/Cursor/Antigravity 等）安装状态
   skills install-external [--source bundled|github] [--agents a,b]
                                                一键安装或更新工作台 .agents/skills 与全局 pds CLI 到外部 Agent
-  translate models                             查看可用视频译制模型线路（SeedAudio 1.5 / dramadub）、音频理解能力（coze-2-2-turbo）与支持语种
+  translate models                             查看可用视频译制模型线路（SeedAudio 1.5 / dramadub）、音频理解能力（seed-2-2-turbo-261215）与支持语种
   translate extract-audio --project <id> [--episode <eid>] [--out <mp3Path>] [--force]
                                                第 1 步：提取当前剧集视频的标准化音频文件（16kHz 单声道 MP3）并缓存供音频理解复用
-  translate understand-audio --project <id> [--episode <eid>] [--lang en] [--prev-context '...'] [--prev-glossary '...'] [--apply-glossary] [--out <json>]
-                                               第 2 步：用中转站 coze-2-2-turbo 理解本集音频（自动携带前序剧集剧情/人物/术语上下文）并提取人物、剧情与术语
+  translate understand-audio --project <id> [--episode <eid>] [--lang en] [--prev-context '...'] [--prev-glossary '...'] [--with-utterances] [--apply-glossary] [--out <json>]
+                                               第 2 步：用中转站 seed-2-2-turbo-261215 理解本集音频（自动携带前序剧集剧情/人物/术语上下文）并极速提取人物、剧情与术语
   audio status | extract | understand | translate | transcribe | ask --file <path> [--lang en] [--prev-context '...'] [--prompt '...'] [--out <json>]
                                                独立多模态音频提取、理解与翻译入口（供无原生听觉能力的外部 Agent 提取音频并听音/转写/翻译）
   translate eraser-status                      查看路线 A（默认免安装）与路线 B（PP-OCRv4 + STTN AI 小模型）安装状态

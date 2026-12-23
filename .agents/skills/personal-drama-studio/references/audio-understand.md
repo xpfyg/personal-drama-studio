@@ -1,6 +1,6 @@
 # 拓途短剧工作台 · 多模态音频提取、理解与翻译手册（`./pds audio` / `./pds translate extract-audio` & `understand-audio`）
 
-本能力将 FFmpeg 标准化人声音轨提取与工作台中转站（TokenSatu）**`coze-2-2-turbo`** 多模态音频理解模型封装为统一 CLI 与 HTTP 接口，供外部 Agent 高效提取视频音频、带前序剧集上下文理解剧情与人物，并生成单集 `≤ 20` 词术语表。
+本能力将 FFmpeg 标准化人声音轨提取与工作台中转站（TokenSatu）**`seed-2-2-turbo-261215`** 多模态音频理解模型封装为统一 CLI 与 HTTP 接口，默认采用**极速精简模式**（零思考链开销 + 免冗余整集逐句转写），单集 ~4 秒即可带前序剧集上下文提取剧情摘要、人物与单集 `≤ 20` 词关键专名术语表。
 
 ---
 
@@ -12,7 +12,7 @@
 ./pds translate models --json
 ```
 
-- `available: true`：已自动匹配 TokenSatu 中转站 `coze-2-2-turbo`（或兼容 `input_audio` 渠道），可直接调用。
+- `available: true`：已自动匹配 TokenSatu 中转站 `seed-2-2-turbo-261215`（或兼容 `input_audio` 渠道），可直接调用。
 - `available: false`：提示用户在工作台 **`设置 → AI 服务`** 启用 TokenSatu 拓途办公渠道。
 
 ---
@@ -42,8 +42,8 @@
 - `data.previous_glossary_count`：本次自动注入的前序累计已确立术语条数。
 - `data.episode_summary`：1–3 句中文剧情与人物关系冲突概括（自动存入数据库 `audio_context_json` 供下一集续接）。
 - `data.characters`：本集出场人物清单（`name`、`suggested_translation`、`gender`、`role_note`）。
-- `data.recommended_glossary`：本集候选术语表（`≤ 20` 词，老角色自动沿用前序已定译名、未出场旧词自动剔除）。
-- `data.utterances`：逐句原声转写与目标语参考译文（含 `start_sec`、`end_sec`、`speaker`、`source_text`、`target_text`）。
+- `data.recommended_glossary`：本集关键专名术语表（`≤ 20` 词，老角色自动沿用前序已定译名、未出场旧词自动剔除，不含普通日常词）。
+- *(默认极速精简模式不输出整集逐句 `utterances`；仅在需要逐句台词文本时显式追加 `--with-utterances` 或使用 `pds audio transcribe`。)*
 
 紧接着进入第 3 步总结并写入工作台对应集数：`./pds translate glossary --project <projectId> --episode <eid> --set '<JSON数组>' --json`。
 
@@ -91,6 +91,7 @@
 | `--mode <m>` | `episode_translate` \| `transcribe` \| `ask` | `episode_translate` |
 | `--prompt <text>` | `ask` 模式提问词，或补充听译要求 | 无 |
 | `--start <sec>` / `--duration <sec>` | 截取起始秒数与时长（单次上限 `600` 秒） | 整集（≤600s） |
-| `--model <name>` / `--config <id>` | 覆盖默认模型或渠道 ID | `coze-2-2-turbo` |
+| `--with-utterances` | 是否额外输出整集逐句台词转写与参考译文（默认关闭以保持 ~4s 极速返回） | `false` |
+| `--model <name>` / `--config <id>` | 覆盖默认模型或渠道 ID | `seed-2-2-turbo-261215` |
 | `--apply-glossary` | （仅 `--project` 模式）顺带将 `recommended_glossary` 直接写入本集 | `false` |
 | `--out <path>` | `extract` 时为导出 MP3 路径；`understand` 时为保存结果 JSON 路径 | 无 |

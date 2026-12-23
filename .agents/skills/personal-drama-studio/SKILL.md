@@ -4,10 +4,10 @@ description: >-
   「拓途短剧工作台」(Tuotu Drama Studio) 唯一统一外部 Agent 技能入口，通过本地 `pds ... --json` CLI 接管全部能力：
   (1) 原创 AI 短剧/漫剧全流程制作（剧本策划、资产定妆、角色音色、分镜拆解、SeedAudio 1.5 整集原声先行、3D 空间站位规划与本地 Blender 白模视频/单帧白模站位图、实拍视频生成、多模态审片与快剪成片）；
   (2) 独立「视频翻译与多语种字幕」（`pds translate` 严格逐集串行五步流：① 提取当前集音频 → ② 中转站多模态模型带前序剧集上下文理解剧情/人物/术语 → ③ 总结本集 ≤20 词术语表录入对应集数 → ④ 调用工作台视频译制，遇版权问题立即交由用户决定 → ⑤ 一集一集顺序执行，严禁先全局理解或瞎指挥）；
-  (3) 独立「多模态音频提取、理解与翻译」（`pds audio` / `pds translate extract-audio` / `understand-audio`，底层封装中转站 `coze-2-2-turbo`）；
+  (3) 独立「多模态音频提取、理解与翻译」（`pds audio` / `pds translate extract-audio` / `understand-audio`，底层封装中转站 `seed-2-2-turbo-261215` 极速精简模式）；
   (4) 单点专项协助（SeedAudio 音频提示词润色，或单镜 Blender 白模/站位图渲染）。
 metadata:
-  skill_version: "2.4.1"
+  skill_version: "2.4.2"
 ---
 
 # 拓途短剧工作台 · 统一总控路由与导演编排手册（`personal-drama-studio`）

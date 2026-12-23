@@ -1,12 +1,12 @@
 /**
- * 中转站多模态音频理解与翻译服务（默认 coze-2-2-turbo）
+ * 中转站多模态音频理解与翻译服务（默认 seed-2-2-turbo-261215）
  *
  * 为外部 Agent（尤其是不具备原生音频听觉能力的纯文本/视觉 Agent）提供标准化的音视频理解与翻译能力：
  * - 自动从视频或纯音频文件抽取 16kHz 单声道 32kbps MP3（单次窗口上限 600s），以 OpenAI 标准 `input_audio` 协议发送
- * - 默认优先走 TokenSatu 中转站的 `coze-2-2-turbo`（推理型多模态模型，需 `max_tokens >= 6144` 防止思考截断）
+ * - 默认优先走 TokenSatu 中转站的 `seed-2-2-turbo-261215`（自动启用 `reasoning_effort: "minimal"` 零思考开销 + `max_tokens: 16384`，杜绝长思考耗尽输出预算）
  * - 支持三种模式：
- *   1. `episode_translate`（默认）：听懂本集对白、识别出场角色、逐句转写并翻译，并生成「本集推荐术语表（≤20 词）」
- *      （若传入上一集术语表 `previousGlossary`，则对本集继续出场的角色沿用译名、未出场的自动剔除）
+ *   1. `episode_translate`（默认）：听懂本集对白、识别出场角色并生成「本集推荐术语表（≤20 词）」
+ *      （剧集五步工作流默认跳过冗余整集逐句 `utterances` 实现 ~4s 极速返回；独立调用或传 `includeUtterances: true` 时输出完整逐句转写译文）
  *   2. `transcribe`：仅转写原声对白、说话人与时间轴
  *   3. `ask`：按自定义 prompt 自由问答音频内容（口音/情绪/BGM/剧情分析等）
  */
@@ -29,11 +29,11 @@ import {
   type ReplaceGlossaryItem,
 } from './types.js'
 
-export const DEFAULT_AUDIO_UNDERSTAND_MODEL = 'coze-2-2-turbo'
-export const FALLBACK_AUDIO_UNDERSTAND_MODELS = ['qwen3.8-omni-flash', 'qwen3.5-omni-plus'] as const
+export const DEFAULT_AUDIO_UNDERSTAND_MODEL = 'seed-2-2-turbo-261215'
+export const FALLBACK_AUDIO_UNDERSTAND_MODELS = ['qwen3.8-omni-flash', 'qwen3.5-omni-plus', 'coze-2-2-turbo'] as const
 export const MAX_AUDIO_UNDERSTAND_WINDOW_SEC = 600
 const AUDIO_UNDERSTAND_TIMEOUT_MS = 180_000
-const AUDIO_UNDERSTAND_MAX_TOKENS = 6144
+const AUDIO_UNDERSTAND_MAX_TOKENS = 16384
 
 export const SUPPORTED_AUDIO_UNDERSTAND_EXT = new Set([
   '.mp4', '.mov', '.m4v', '.webm', '.mkv',
@@ -103,6 +103,7 @@ export interface AudioUnderstandOptions {
   prompt?: string
   startSec?: number
   durationSec?: number
+  includeUtterances?: boolean
   model?: string
   configId?: number | null
 }
@@ -223,7 +224,7 @@ export async function resolveAudioUnderstandingConfig(opts?: {
     }
   }
 
-  // 3. 已启用的 TokenSatu 渠道（TokenSatu 全量 Key 在 default 分组均可调用 coze-2-2-turbo）
+  // 3. 已启用的 TokenSatu 渠道（TokenSatu 全量 Key 在 default 分组均可调用 seed-2-2-turbo-261215）
   const tokensatuPick = pool.find(r => isTokensatuBaseUrl(r.baseUrl) && r.serviceType === 'text')
     || pool.find(r => isTokensatuBaseUrl(r.baseUrl))
   if (tokensatuPick) {
@@ -345,6 +346,7 @@ function buildAudioPrompt(opts: {
   previousGlossary?: ReplaceGlossaryItem[]
   previousEpisodesContext?: ReplaceEpisodeAudioContext[]
   previousContextText?: string
+  includeUtterances?: boolean
   prompt?: string
 }): string {
   const customPrompt = String(opts.prompt || '').trim()
@@ -368,6 +370,8 @@ function buildAudioPrompt(opts: {
   }
 
   const langOpt = resolveDubLanguageOption(opts.targetLanguage || 'en')
+  // 默认启用极速精简模式（不输出整集逐句 utterances，仅提取剧情摘要 + 人物 + 关键专名术语表 ≤20 词）；仅显式传 includeUtterances: true 时才输出逐句转写
+  const withUtterances = opts.includeUtterances === true
   // 前序剧集累计已确立术语库可超过 20 条（上限 80 条供跨集隔集复出角色对齐译名），但要求本集输出的 recommended_glossary 严格 ≤ 20 条
   const prevGlossary = (opts.previousGlossary || [])
     .filter(g => String(g?.source || '').trim())
@@ -385,6 +389,28 @@ function buildAudioPrompt(opts: {
       '规则：1) 若上述人名/专有名词在本集音频中继续出现（含同音字指代），必须严格沿用上述已定 target 译名以保证全剧前后一致；2) 若未在本集音频中出现，必须从本集 recommended_glossary 中剔除，把宝贵的 20 词配额留给本集实际出现的角色与核心术语。',
     ].join('\n')
     : '【本集为首集或暂无前序术语表】请为本集出现的人名、称谓、地名、组织、道具和核心台词专名给出地道且一致的目标语译名。'
+
+  if (!withUtterances) {
+    return [
+      `你是专业的短剧多语种本地化听译总监。请仔细聆听本段音视频原声，结合前序剧集上下文，快速完成本集剧情摘要、出场人物识别与关键专名术语表提炼（目标语种：${langOpt.label} / ${langOpt.code}）。不要输出逐句台词转写。`,
+      prevContextBlock,
+      prevBlock,
+      customPrompt ? `【用户补充要求】${customPrompt}` : '',
+      '【输出约束】',
+      `1. recommended_glossary 仅收录真正需要跨集统一译名的专有名词（出场角色姓名、特定称谓/外号、公司/门派/组织、虚构地名、关键剧情道具/核心梗），上限 ${MAX_EPISODE_GLOSSARY_ITEMS} 条；严禁为了凑数塞入“老板/总裁/助理/实习生/先生/游乐园”等普通日常词汇（本集实际有几条专名就输出几条，宁精勿滥）。`,
+      '2. 请直接仅输出严格合法的 JSON（不要输出思考过程、不要输出 Markdown 代码块或任何多余解释），结构如下：',
+      '{',
+      '  "detected_language": "zh",',
+      '  "episode_summary": "1-3 句中文概括本集核心剧情、人物关系进展与冲突钩子（将作为下一集理解的前情上下文）",',
+      '  "characters": [',
+      '    { "name": "原声角色名或称呼", "suggested_translation": "目标语译名", "gender": "female|male|unknown", "role_note": "身份关系或说话特征" }',
+      '  ],',
+      '  "recommended_glossary": [',
+      '    { "source": "专名原词", "target": "目标语固定译词" }',
+      '  ]',
+      '}',
+    ].filter(Boolean).join('\n\n')
+  }
 
   return [
     `你是专业的短剧多语种本地化听译总监。请仔细聆听本段音视频原声，结合前序剧集上下文，完成听懂本集剧情、角色识别、逐句转写翻译（目标语种：${langOpt.label} / ${langOpt.code}），并总结提炼本集专属术语表。`,
@@ -663,20 +689,23 @@ export async function runAudioUnderstandingAndTranslation(
     previousGlossary: opts.previousGlossary,
     previousEpisodesContext: opts.previousEpisodesContext,
     previousContextText: opts.previousContextText,
+    includeUtterances: opts.includeUtterances,
     prompt: opts.prompt,
   })
 
   const endpoint = joinProviderUrl(cfg.baseUrl, '/v1', '/chat/completions')
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${cfg.apiKey}`,
-    },
-    body: JSON.stringify({
+  // DashScope Qwen-Omni 适配层要求 input_audio.data 带 data:audio/mp3;base64, URI 前缀，Seed / Coze / 标准 OpenAI 走裸 base64
+  const needsDataUri = /qwen.*omni/i.test(cfg.model)
+  const audioPayloadData = needsDataUri ? `data:audio/mp3;base64,${rawB64}` : rawB64
+  // Seed 2.2 Turbo / Coze 等推理多模态模型默认开启 minimal 思考力度，避免思考链占满 completion_tokens 导致 JSON 截断
+  const prefersMinimalReasoning = /^(?:seed-|doubao-seed|coze-)/i.test(cfg.model)
+
+  const sendChatRequest = async (withReasoningEffort: boolean) => {
+    const reqBody: Record<string, any> = {
       model: cfg.model,
       temperature: 0.2,
       max_tokens: AUDIO_UNDERSTAND_MAX_TOKENS,
+      ...(withReasoningEffort ? { reasoning_effort: 'minimal' } : {}),
       messages: [
         {
           role: 'user',
@@ -685,18 +714,31 @@ export async function runAudioUnderstandingAndTranslation(
             {
               type: 'input_audio',
               input_audio: {
-                data: rawB64,
+                data: audioPayloadData,
                 format: 'mp3',
               },
             },
           ],
         },
       ],
-    }),
-    signal: AbortSignal.timeout(AUDIO_UNDERSTAND_TIMEOUT_MS),
-  })
+    }
+    return await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: JSON.stringify(reqBody),
+      signal: AbortSignal.timeout(AUDIO_UNDERSTAND_TIMEOUT_MS),
+    })
+  }
 
-  const rawText = await resp.text()
+  let resp = await sendChatRequest(prefersMinimalReasoning)
+  let rawText = await resp.text()
+  if (!resp.ok && prefersMinimalReasoning && resp.status === 400 && /reasoning_effort/i.test(rawText)) {
+    resp = await sendChatRequest(false)
+    rawText = await resp.text()
+  }
   if (!resp.ok) {
     throw new Error(`音频理解接口调用失败 (${resp.status}): ${rawText.slice(0, 400)}`)
   }
@@ -743,14 +785,26 @@ export async function runAudioUnderstandingAndTranslation(
     }
   }
 
-  const parsed = extractJsonObject(contentText)
-  if (!parsed) {
-    return {
-      ...baseResult,
-      episode_summary: contentText || reasoningText || '',
-      ...(mode === 'episode_translate' ? { characters: [], recommended_glossary: [] } : {}),
-      utterances: [],
+  const finishReason = String(data?.choices?.[0]?.finish_reason || '').trim()
+  let parsed = extractJsonObject(contentText)
+  if (!parsed && reasoningText) {
+    const candidate = extractJsonObject(reasoningText)
+    if (
+      candidate
+      && (
+        typeof candidate.episode_summary === 'string'
+        || Array.isArray(candidate.recommended_glossary)
+        || Array.isArray(candidate.utterances)
+      )
+    ) {
+      parsed = candidate
     }
+  }
+  if (!parsed) {
+    const usedCompletion = Number(data?.usage?.completion_tokens) || 0
+    throw new Error(
+      `音频理解模型 (${cfg.model}) 未返回有效结构化 JSON（finish_reason=${finishReason || 'unknown'}, completion_tokens=${usedCompletion}），请重试或切换其他音频理解模型`,
+    )
   }
 
   const utterances = normalizeUtterances(parsed.utterances, startSec)

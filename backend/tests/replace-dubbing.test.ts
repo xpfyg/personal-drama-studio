@@ -153,17 +153,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url === '/v1/chat/completions') {
+    const promptTxt = String(body?.messages?.[0]?.content?.find?.((p: any) => p?.type === 'text')?.text || '')
+    const wantsUtterances = promptTxt.includes('"utterances"')
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({
-      id: 'chatcmpl-coze-audio-001',
-      model: body?.model || 'coze-2-2-turbo',
+      id: 'chatcmpl-seed-audio-001',
+      model: body?.model || 'seed-2-2-turbo-261215',
       choices: [
         {
           index: 0,
           finish_reason: 'stop',
           message: {
             role: 'assistant',
-            reasoning_content: 'Listening to the audio segment and extracting speakers and glossary.',
             content: JSON.stringify({
               detected_language: 'zh',
               episode_summary: '林渊与沈墨在雨夜对峙，决定重启调查。',
@@ -176,16 +177,18 @@ const server = http.createServer(async (req, res) => {
                 { source: '沈墨', target: 'Marcus' },
                 { source: '青龙会', target: 'Azure Dragon Guild' },
               ],
-              utterances: [
-                {
-                  index: 1,
-                  start_sec: 0.2,
-                  end_sec: 1.6,
-                  speaker: '林渊',
-                  source_text: '沈墨，青龙会的账我们今晚算清。',
-                  target_text: 'Marcus, we settle the Azure Dragon Guild score tonight.',
-                },
-              ],
+              ...(wantsUtterances ? {
+                utterances: [
+                  {
+                    index: 1,
+                    start_sec: 0.2,
+                    end_sec: 1.6,
+                    speaker: '林渊',
+                    source_text: '沈墨，青龙会的账我们今晚算清。',
+                    target_text: 'Marcus, we settle the Azure Dragon Guild score tonight.',
+                  },
+                ],
+              } : {}),
             }),
           },
         },
@@ -944,14 +947,14 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
     assert.equal(listOut.ok, true)
     assert.ok(listOut.data.items.some((item: any) => item.id === projectId && item.project_type === 'video_translate'))
 
-    // 校验中转站 coze-2-2-turbo 多模态音频理解与翻译能力（独立 pds audio + 剧集绑定 pds translate understand-audio）
+    // 校验中转站 seed-2-2-turbo-261215 多模态音频理解与翻译能力（默认极速精简模式：免 utterances + reasoning_effort=minimal）
     db.insert(schema.aiServiceConfigs).values({
       serviceType: 'text',
       name: '拓途办公 · 文本与多模态 (Mock)',
       provider: 'openai',
       baseUrl: mockOrigin,
-      apiKey: 'sk-coze-audio-test',
-      model: JSON.stringify(['coze-2-2-turbo']),
+      apiKey: 'sk-seed-audio-test',
+      model: JSON.stringify(['seed-2-2-turbo-261215']),
       priority: 999,
       isActive: true,
       isDefault: true,
@@ -962,12 +965,12 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
     const audioStatusOut = await runPds(['audio', 'status'])
     assert.equal(audioStatusOut.ok, true)
     assert.equal(audioStatusOut.data.available, true)
-    assert.equal(audioStatusOut.data.model, 'coze-2-2-turbo')
+    assert.equal(audioStatusOut.data.model, 'seed-2-2-turbo-261215')
 
     const modelsWithAudio = await runPds(['translate', 'models'])
     assert.equal(modelsWithAudio.ok, true)
     assert.equal(modelsWithAudio.data.audio_understanding?.available, true)
-    assert.equal(modelsWithAudio.data.audio_understanding?.model, 'coze-2-2-turbo')
+    assert.equal(modelsWithAudio.data.audio_understanding?.model, 'seed-2-2-turbo-261215')
 
     const standaloneAudioOut = await runPds([
       'audio', 'understand',
@@ -975,19 +978,31 @@ test('POST /:id/source JSON file_path fast-path and pds translate CLI subcommand
       '--lang', 'en',
     ])
     assert.equal(standaloneAudioOut.ok, true)
-    assert.equal(standaloneAudioOut.data.model, 'coze-2-2-turbo')
+    assert.equal(standaloneAudioOut.data.model, 'seed-2-2-turbo-261215')
     assert.equal(standaloneAudioOut.data.detected_language, 'zh')
     assert.equal(standaloneAudioOut.data.recommended_glossary.length, 3)
-    assert.equal(standaloneAudioOut.data.utterances.length, 1)
+    // 默认极速精简模式不要求逐句 utterances，避免长集 Token 截断与 Agent 整理幻觉
+    assert.equal(standaloneAudioOut.data.utterances.length, 0)
 
     const chatReq = capturedArkRequests.filter(r => r.url === '/v1/chat/completions').at(-1)!
-    assert.equal(chatReq.body.model, 'coze-2-2-turbo')
-    assert.ok(Number(chatReq.body.max_tokens) >= 4096)
+    assert.equal(chatReq.body.model, 'seed-2-2-turbo-261215')
+    assert.equal(chatReq.body.reasoning_effort, 'minimal')
+    assert.ok(Number(chatReq.body.max_tokens) >= 16384)
     const audioPart = chatReq.body.messages?.[0]?.content?.find((p: any) => p?.type === 'input_audio')
     assert.ok(audioPart, 'expected input_audio content part')
     assert.equal(audioPart.input_audio.format, 'mp3')
     assert.ok(typeof audioPart.input_audio.data === 'string' && audioPart.input_audio.data.length > 100)
     assert.equal(audioPart.input_audio.data.startsWith('data:'), false)
+
+    // 显式传 --with-utterances 时仍可返回逐句 utterances
+    const withUttOut = await runPds([
+      'audio', 'understand',
+      '--file', sampleVideoAbs,
+      '--lang', 'en',
+      '--with-utterances',
+    ])
+    assert.equal(withUttOut.ok, true)
+    assert.equal(withUttOut.data.utterances.length, 1)
 
     // 验证五步严格逐集工作流：
     // 第 1 集：extract-audio -> understand-audio -> glossary --set

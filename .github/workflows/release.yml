@@ -94,6 +94,7 @@ jobs:
           $env:ELECTRON_RUN_AS_NODE = "1"
           $env:PORT = "45689"
           $env:HUOBAO_DESKTOP = "1"
+          $env:TUOTU_HOME_DIR = Join-Path $tmpDir "home"
           $env:HUOBAO_DATA_DIR = Join-Path $tmpDir "data"
           $env:SQLITE_PATH = Join-Path $tmpDir "data\huobao.sqlite3"
           $env:WORKSPACE_PATH = Join-Path $tmpDir "workspace"
@@ -256,6 +257,7 @@ jobs:
           ELECTRON_RUN_AS_NODE=1 \
             PORT=45689 \
             HUOBAO_DESKTOP=1 \
+            TUOTU_HOME_DIR="${TMP_DIR}/home" \
             HUOBAO_DATA_DIR="${TMP_DIR}/data" \
             SQLITE_PATH="${TMP_DIR}/data/huobao.sqlite3" \
             WORKSPACE_PATH="${TMP_DIR}/workspace" \

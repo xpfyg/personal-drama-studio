@@ -551,7 +551,7 @@ app.post('/audio/extract', async (c) => {
 })
 
 /**
- * 独立多模态音频理解与翻译能力（默认 TokenSatu 中转站 coze-2-2-turbo）
+ * 独立多模态音频理解与翻译能力（默认 TokenSatu 中转站 seed-2-2-turbo-261215）
  * 面向不具备原生音频听觉能力的外部 Agent 或独立脚本直接听译本地音视频文件。
  */
 app.post('/audio/understand', async (c) => {
@@ -601,6 +601,7 @@ app.post('/audio/understand', async (c) => {
       prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
       startSec: body.start_sec !== undefined ? Number(body.start_sec) : undefined,
       durationSec: body.duration_sec !== undefined ? Number(body.duration_sec) : undefined,
+      includeUtterances: body.include_utterances === true,
       model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
       configId: body.config_id !== undefined ? Number(body.config_id) : undefined,
     })
@@ -964,9 +965,10 @@ app.post('/:id/episodes/:eid/extract-audio', async (c) => {
 })
 
 /**
- * 视频翻译工作流第 2 步：剧集绑定多模态音频理解与翻译（默认 TokenSatu 中转站 coze-2-2-turbo）
+ * 视频翻译工作流第 2 步：剧集绑定多模态音频理解与翻译（默认 TokenSatu 中转站 seed-2-2-turbo-261215）
  * - 优先复用第 1 步已提取的剧集音频文件（若未提取则自动提取并缓存至 ep.sourceAudioPath）
  * - 自动携带前序所有已处理剧集的剧情摘要、人物关系人设及累计已定术语表上下文
+ * - 默认启用极速精简模式：仅提取剧情摘要 + 人物 + 关键专名术语表（≤20 词），不输出整集逐句 utterances
  * - 自动将本集理解得到的剧情摘要与人物表持久化至 replace_episodes.audio_context_json，供下一集连续传递
  * - 若传 apply_glossary: true，则自动把 recommended_glossary（≤20 词）写入本集 replace_episodes.glossary_json
  */
@@ -1104,6 +1106,7 @@ app.post('/:id/episodes/:eid/understand-audio', async (c) => {
       prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
       startSec: body.start_sec !== undefined ? Number(body.start_sec) : undefined,
       durationSec: body.duration_sec !== undefined ? Number(body.duration_sec) : undefined,
+      includeUtterances: body.include_utterances === true,
       model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
       configId: body.config_id !== undefined ? Number(body.config_id) : undefined,
     })

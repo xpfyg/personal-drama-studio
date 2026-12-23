@@ -62,10 +62,11 @@ app.use('*', cors({
 app.use('*', requestLogger)
 app.use('*', errorHandler)
 
-// Health check（version 供部署巡检/更新检查核对当前运行版本）
+// Health check（version 供部署巡检/更新检查核对当前运行版本，dataDir 供 pds CLI 自动校准真实数据目录）
 app.get('/api/v1/health', (c) => c.json({
   status: 'ok',
   version: process.env.HUOBAO_VERSION || undefined,
+  dataDir: DATA_ROOT,
   timestamp: new Date().toISOString(),
 }))
 
@@ -108,6 +109,9 @@ app.use('/static/*', async (c, next) => {
   if (c.res.ok) c.header('Cache-Control', 'public, max-age=31536000, immutable')
 })
 app.use('/static/*', serveStatic({ root: DATA_ROOT }))
+// 静态媒体或 API 未命中时直接返回 404，严禁穿透到底部前端 SPA index.html 回退页导致下载到 HTML
+app.all('/static/*', (c) => c.json({ code: 404, message: 'Static media file not found' }, 404))
+app.all('/api/*', (c) => c.json({ code: 404, message: 'API endpoint not found' }, 404))
 
 // Serve frontend (production build) — 桌面版由主进程注入 FRONTEND_DIST（resources/frontend）；
 // 本地服务优先取 nuxt generate 最新产物 frontend/.output/public（回退历史 frontend/dist）

@@ -150,16 +150,21 @@ export function resolveBundledAgentSkillsDir(): string | null {
 }
 
 function resolveBundledPdsCli(): { bundlePath: string | null; repoWrapperPath: string | null } {
+  const explicit = process.env.PDS_CLI_BUNDLE?.trim()
+  if (explicit && fs.existsSync(explicit) && fs.statSync(explicit).isFile()) {
+    return { bundlePath: explicit, repoWrapperPath: null }
+  }
   const root = getProjectRoot()
   const bundleCandidates = [
-    process.env.PDS_CLI_BUNDLE?.trim(),
-    path.join(root, 'backend', 'dist', 'entry', 'pds.mjs'),
+    path.join(root, 'pds-cli', 'pds.mjs'),
     path.join(root, 'desktop', 'build', 'pds.mjs'),
-  ].filter(Boolean) as string[]
-  for (const p of bundleCandidates) {
-    if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-      return { bundlePath: p, repoWrapperPath: null }
-    }
+    path.join(root, 'backend', 'dist', 'entry', 'pds.mjs'),
+  ]
+  const existing = bundleCandidates
+    .filter((p) => fs.existsSync(p) && fs.statSync(p).isFile())
+    .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)
+  if (existing.length > 0) {
+    return { bundlePath: existing[0], repoWrapperPath: null }
   }
   const repoWrapper = path.join(root, 'pds')
   return {
@@ -264,6 +269,12 @@ export const EXTERNAL_AGENT_TARGETS: ExternalAgentDef[] = [
       fs.existsSync(path.join(home, '.openclaw'))
       || fs.existsSync(path.join(home, '.clawdbot'))
       || fs.existsSync(path.join(home, '.moltbot')),
+  },
+  {
+    id: 'deepseek-harness',
+    name: 'DeepSeek Harness (DSH)',
+    resolveSkillsDir: (home) => path.join(home, '.dsh', 'skills'),
+    detect: (home) => fs.existsSync(path.join(home, '.dsh')),
   },
 ]
 

@@ -15,6 +15,7 @@ fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true })
 fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true })
 fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true })
 fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity'), { recursive: true })
+fs.mkdirSync(path.join(fakeHome, '.dsh'), { recursive: true })
 fs.mkdirSync(path.join(fakeWorkspace, 'skills'), { recursive: true })
 
 process.env.EXTERNAL_SKILLS_HOME_DIR = fakeHome
@@ -120,6 +121,7 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   assert.equal(agents1['codex'].detected, true)
   assert.equal(agents1['cursor'].detected, true)
   assert.equal(agents1['antigravity'].detected, true)
+  assert.equal(agents1['deepseek-harness'].detected, true)
   assert.equal(agents1['windsurf'].detected, false)
 
   // 预埋全部 4 个已合并/废弃的历史平级技能目录与软链，验证一键安装会自动清理
@@ -176,6 +178,7 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   assert.equal(fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.cursor', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
+  assert.equal(fs.existsSync(path.join(fakeHome, '.dsh', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeTuotuHome, 'bin', 'pds')), true)
   assert.equal(fs.existsSync(path.join(fakeTuotuHome, 'bin', 'pds.cmd')), true)
   if (process.platform !== 'win32') {
@@ -192,9 +195,12 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
     assert.match(pathLookupHelp, /pds|doctor|storyboards/i)
   }
 
+  const expectedManifest = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), '../.agents/skills/manifest.json'), 'utf8'),
+  )
   const pdsInstalledSkill = installed.status.skills.find((s: any) => s.slug === 'personal-drama-studio')
-  assert.equal(pdsInstalledSkill?.bundled_version, '2.4.0')
-  assert.equal(pdsInstalledSkill?.installed_version, '2.4.0')
+  assert.equal(pdsInstalledSkill?.bundled_version, expectedManifest.pack_version)
+  assert.equal(pdsInstalledSkill?.installed_version, expectedManifest.pack_version)
   const installedVideoTranslateMd = fs.readFileSync(
     path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'video-translate.md'),
     'utf8',
