@@ -470,6 +470,11 @@ export const sqliteSchemaStatements = [
     subtitle_erase_json TEXT,
     glossary_json TEXT,
     audio_context_json TEXT,
+    dubbed_audio_path TEXT,
+    dry_vocal_path TEXT,
+    bgm_audio_path TEXT,
+    dub_cues_json TEXT,
+    episode_genre_and_tone TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
@@ -489,6 +494,11 @@ export const sqliteSchemaStatements = [
     sub_shots_json TEXT,
     bindings_json TEXT,
     item_bindings_json TEXT,
+    director_plan_json TEXT,
+    opening_anchor_path TEXT,
+    opening_anchor_task_id INTEGER,
+    compiled_prompt_override TEXT,
+    scene_groups_json TEXT,
     prompt_extra TEXT,
     skip_keyframe INTEGER DEFAULT 0,
     adopted_keyframe_take_id INTEGER,
@@ -513,6 +523,11 @@ export const sqliteSchemaStatements = [
     target_description TEXT,
     target_origin TEXT,
     library_character_id INTEGER,
+    cast_asset_id INTEGER,
+    gender TEXT DEFAULT 'unknown',
+    speaker_label TEXT,
+    voice_audio_path TEXT,
+    look_sheets_json TEXT,
     target_task_id INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -524,8 +539,9 @@ export const sqliteSchemaStatements = [
     project_id INTEGER NOT NULL,
     name TEXT NOT NULL,
     thumb_path TEXT,
+    source_wide_frame_path TEXT,
     original_description TEXT,
-    replace_enabled INTEGER DEFAULT 0,
+    replace_enabled INTEGER DEFAULT 1,
     target_image_path TEXT,
     target_description TEXT,
     target_origin TEXT,
@@ -605,6 +621,201 @@ export const sqliteSchemaStatements = [
     updated_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_replace_dubs_project_episode ON replace_dubs (project_id, episode_id)`,
+
+  // 独立人物资产库（演职员表 / 选角阵容库）
+  `CREATE TABLE IF NOT EXISTS cast_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_key TEXT UNIQUE,
+    role TEXT NOT NULL DEFAULT '未分类',
+    name TEXT NOT NULL,
+    en_name TEXT DEFAULT '',
+    series TEXT DEFAULT '通用',
+    age_range TEXT DEFAULT '未知',
+    gender TEXT DEFAULT '未知',
+    variant_group TEXT DEFAULT '',
+    variant_label TEXT DEFAULT '',
+    tags_json TEXT DEFAULT '[]',
+    appearance TEXT DEFAULT '',
+    outfit TEXT DEFAULT '',
+    notes TEXT DEFAULT '',
+    favorite INTEGER DEFAULT 0,
+    headshot_pos TEXT DEFAULT '79% 18%',
+    image_path TEXT NOT NULL,
+    voice_audio_path TEXT,
+    width INTEGER DEFAULT 0,
+    height INTEGER DEFAULT 0,
+    size_bytes INTEGER DEFAULT 0,
+    ext TEXT DEFAULT 'PNG',
+    source_abs_path TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_cast_assets_role ON cast_assets (role, id)`,
+
+  `CREATE TABLE IF NOT EXISTS cast_lineups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    asset_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS remake_projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    target_language TEXT NOT NULL DEFAULT 'English',
+    target_locale TEXT NOT NULL DEFAULT '欧美写实电影质感短剧',
+    scene_style TEXT DEFAULT '',
+    video_model TEXT NOT NULL DEFAULT 'seedance-2-0-fast-260128',
+    director_model TEXT NOT NULL DEFAULT 'seed-2-2-turbo-261215',
+    allow_privacy_fallback INTEGER NOT NULL DEFAULT 0,
+    audio_strategy TEXT NOT NULL DEFAULT 'hybrid_native_spoken',
+    glossary_text TEXT DEFAULT '',
+    director_memory_json TEXT,
+    settings_json TEXT,
+    job_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS remake_episodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    episode_no INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    source_video_path TEXT,
+    poster_path TEXT,
+    duration_sec REAL,
+    width INTEGER,
+    height INTEGER,
+    fps REAL,
+    aspect_ratio TEXT,
+    dubbed_audio_path TEXT,
+    dry_vocal_path TEXT,
+    bgm_audio_path TEXT,
+    dub_cues_json TEXT,
+    episode_genre_and_tone TEXT,
+    continuity_ledger_json TEXT,
+    continuity_link_json TEXT,
+    director_model_used TEXT,
+    last_frame_path TEXT,
+    export_path TEXT,
+    export_srt_path TEXT,
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_remake_episodes_project_no ON remake_episodes (project_id, episode_no)`,
+
+  `CREATE TABLE IF NOT EXISTS remake_characters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    char_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    speaker_label TEXT,
+    gender TEXT DEFAULT 'unknown',
+    cast_asset_id INTEGER,
+    original_visual_locator TEXT DEFAULT '',
+    source_thumb_path TEXT,
+    base_image_path TEXT,
+    voice_sample_path TEXT,
+    look_sheets_json TEXT DEFAULT '[]',
+    first_episode_no INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_remake_characters_project ON remake_characters (project_id, char_key)`,
+
+  `CREATE TABLE IF NOT EXISTS remake_scenes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    scene_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    lighting_mood TEXT DEFAULT '',
+    source_anchor_path TEXT,
+    master_image_path TEXT,
+    en_prompt TEXT DEFAULT '',
+    is_closeup_only INTEGER DEFAULT 0,
+    first_episode_no INTEGER NOT NULL DEFAULT 1,
+    used_episodes_json TEXT DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_remake_scenes_project ON remake_scenes (project_id, scene_key)`,
+
+  `CREATE TABLE IF NOT EXISTS remake_props (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    prop_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'prop',
+    description TEXT DEFAULT '',
+    source_crop_path TEXT,
+    master_image_path TEXT,
+    state_notes TEXT DEFAULT '',
+    first_episode_no INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_remake_props_project ON remake_props (project_id, prop_key)`,
+
+  `CREATE TABLE IF NOT EXISTS remake_segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    episode_id INTEGER NOT NULL,
+    segment_index INTEGER NOT NULL,
+    start_sec REAL NOT NULL,
+    end_sec REAL NOT NULL,
+    duration_sec REAL NOT NULL,
+    primary_scene_id INTEGER,
+    secondary_scene_id INTEGER,
+    source_clip_path TEXT,
+    source_dub_clip_path TEXT,
+    contact_sheet_path TEXT,
+    sub_shots_json TEXT DEFAULT '[]',
+    active_characters_json TEXT DEFAULT '[]',
+    active_prop_ids_json TEXT DEFAULT '[]',
+    dialogue_lines_json TEXT DEFAULT '[]',
+    director_plan_json TEXT,
+    audio_mode TEXT NOT NULL DEFAULT 'external_dub_os',
+    compiled_prompt TEXT,
+    compiled_inputs_json TEXT,
+    prompt_override TEXT,
+    adopted_take_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_remake_segments_ep_idx ON remake_segments (episode_id, segment_index)`,
+
+  `CREATE TABLE IF NOT EXISTS remake_takes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    episode_id INTEGER NOT NULL,
+    segment_id INTEGER NOT NULL,
+    sys_task_id INTEGER,
+    video_model_requested TEXT NOT NULL DEFAULT 'seedance-2-0-fast-260128',
+    video_model_actual TEXT,
+    reference_mode_actual TEXT NOT NULL DEFAULT 'edit',
+    fallback_reason TEXT DEFAULT '',
+    attempt_no INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'queued',
+    prompt TEXT,
+    ref_images_json TEXT DEFAULT '[]',
+    ref_video_path TEXT,
+    ref_audios_json TEXT DEFAULT '[]',
+    raw_video_path TEXT,
+    norm_video_path TEXT,
+    actual_duration_sec REAL,
+    visual_qa_json TEXT,
+    audio_qa_json TEXT,
+    audio_track_choice TEXT NOT NULL DEFAULT 'native',
+    error_msg TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_remake_takes_seg ON remake_takes (segment_id, id)`,
 ]
 
 /**
@@ -781,12 +992,39 @@ export function initSqliteSchema(sqlite: Database.Database) {
   if (!replaceSegColumns.has('item_bindings_json')) {
     sqlite.exec('ALTER TABLE replace_segments ADD COLUMN item_bindings_json TEXT')
   }
+  for (const col of [
+    ['director_plan_json', 'TEXT'],
+    ['opening_anchor_path', 'TEXT'],
+    ['opening_anchor_task_id', 'INTEGER'],
+    ['compiled_prompt_override', 'TEXT'],
+    ['scene_groups_json', 'TEXT'],
+  ] as const) {
+    if (!replaceSegColumns.has(col[0])) {
+      sqlite.exec(`ALTER TABLE replace_segments ADD COLUMN ${col[0]} ${col[1]}`)
+    }
+  }
   sqlite.exec('CREATE INDEX IF NOT EXISTS idx_replace_segments_episode_idx ON replace_segments (episode_id, idx)')
 
   const replaceCharColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_characters)').all() as { name: string }[]).map(c => c.name))
   if (!replaceCharColumns.has('replace_mode')) {
     sqlite.exec("ALTER TABLE replace_characters ADD COLUMN replace_mode TEXT DEFAULT 'replace_actor'")
     sqlite.exec("UPDATE replace_characters SET replace_mode = CASE WHEN replace_enabled = 0 THEN 'keep' ELSE 'replace_actor' END WHERE replace_mode IS NULL")
+  }
+  for (const col of [
+    ['cast_asset_id', 'INTEGER'],
+    ['gender', "TEXT DEFAULT 'unknown'"],
+    ['speaker_label', 'TEXT'],
+    ['voice_audio_path', 'TEXT'],
+    ['look_sheets_json', 'TEXT'],
+  ] as const) {
+    if (!replaceCharColumns.has(col[0])) {
+      sqlite.exec(`ALTER TABLE replace_characters ADD COLUMN ${col[0]} ${col[1]}`)
+    }
+  }
+
+  const replaceSceneColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_scenes)').all() as { name: string }[]).map(c => c.name))
+  if (!replaceSceneColumns.has('source_wide_frame_path')) {
+    sqlite.exec('ALTER TABLE replace_scenes ADD COLUMN source_wide_frame_path TEXT')
   }
 
   const replaceTakeColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_takes)').all() as { name: string }[]).map(c => c.name))
@@ -808,6 +1046,17 @@ export function initSqliteSchema(sqlite: Database.Database) {
   }
   if (!replaceEpColumns.has('audio_context_json')) {
     sqlite.exec('ALTER TABLE replace_episodes ADD COLUMN audio_context_json TEXT')
+  }
+  for (const col of [
+    ['dubbed_audio_path', 'TEXT'],
+    ['dry_vocal_path', 'TEXT'],
+    ['bgm_audio_path', 'TEXT'],
+    ['dub_cues_json', 'TEXT'],
+    ['episode_genre_and_tone', 'TEXT'],
+  ] as const) {
+    if (!replaceEpColumns.has(col[0])) {
+      sqlite.exec(`ALTER TABLE replace_episodes ADD COLUMN ${col[0]} ${col[1]}`)
+    }
   }
 
   const replaceDubColumns = new Set((sqlite.prepare('PRAGMA table_info(replace_dubs)').all() as { name: string }[]).map(c => c.name))
@@ -945,6 +1194,26 @@ export function initSqliteSchema(sqlite: Database.Database) {
       console.log(`🎙️ 拓途办公音频配置 #${row.id} 已补充 dramadub 视频配音译制模型`)
     }
     sqlite.prepare('INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run(dramadubMigKey, '1', ts)
+  }
+
+  // 复刻工作室跨集导演记忆 + 全模态导演模型 + 提示词槽位映射列平滑迁移（幂等）
+  const remakeProjCols = new Set((sqlite.prepare('PRAGMA table_info(remake_projects)').all() as { name: string }[]).map(c => c.name))
+  if (!remakeProjCols.has('director_model')) {
+    sqlite.exec("ALTER TABLE remake_projects ADD COLUMN director_model TEXT NOT NULL DEFAULT 'seed-2-2-turbo-261215'")
+  }
+  if (!remakeProjCols.has('director_memory_json')) {
+    sqlite.exec('ALTER TABLE remake_projects ADD COLUMN director_memory_json TEXT')
+  }
+  const remakeEpCols = new Set((sqlite.prepare('PRAGMA table_info(remake_episodes)').all() as { name: string }[]).map(c => c.name))
+  if (!remakeEpCols.has('continuity_link_json')) {
+    sqlite.exec('ALTER TABLE remake_episodes ADD COLUMN continuity_link_json TEXT')
+  }
+  if (!remakeEpCols.has('director_model_used')) {
+    sqlite.exec('ALTER TABLE remake_episodes ADD COLUMN director_model_used TEXT')
+  }
+  const remakeSegCols = new Set((sqlite.prepare('PRAGMA table_info(remake_segments)').all() as { name: string }[]).map(c => c.name))
+  if (!remakeSegCols.has('compiled_inputs_json')) {
+    sqlite.exec('ALTER TABLE remake_segments ADD COLUMN compiled_inputs_json TEXT')
   }
   })
   runInit()

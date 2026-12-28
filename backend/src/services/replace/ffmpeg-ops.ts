@@ -597,62 +597,142 @@ export async function extractTimestampedFramesForVision(
 
 /**
  * 归一化 HappyWan 返回的替换视频：
- * 统一分辨率、帧率、像素格式并精确对齐原段时长
+ * 统一分辨率、帧率、像素格式并精确对齐原段时长；
+ * preserveAudio=true（模式 A native_voice）时保留并归一化原声轨（48kHz 立体声 AAC，同步变速/补齐），
+ * preserveAudio=false（模式 B external_dub_sync）时剥离视频内音频供外部译制轨铺回。
  */
 export async function normalizeVideoTake(
   absRawVideo: string,
   absNormalizedOut: string,
-  opts: { targetDurationSec: number; width: number; height: number; fps: number },
-): Promise<{ actualDurationSec: number; decision: DurationFixDecision }> {
+  opts: { targetDurationSec: number; width: number; height: number; fps: number; preserveAudio?: boolean },
+): Promise<{ actualDurationSec: number; decision: DurationFixDecision; hasAudio: boolean }> {
   await ensureFfmpegAvailable()
   await fsp.mkdir(path.dirname(absNormalizedOut), { recursive: true })
 
   const probe = await probeSourceVideo(absRawVideo)
   const actualDurationSec = probe.durationSec
   const decision = decideDurationFix(opts.targetDurationSec, actualDurationSec)
+  const keepAudio = Boolean(opts.preserveAudio)
 
   const w = toEven(opts.width, 1280)
   const h = toEven(opts.height, 720)
   const fps = Math.min(60, Math.max(24, Math.round(opts.fps || 24)))
   const scalePad = `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`
+  const videoCodecOnly = [
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '18',
+    '-pix_fmt', 'yuv420p',
+    '-movflags', '+faststart',
+  ]
+
+  if (!keepAudio) {
+    if (decision.mode === 'trim') {
+      const needsTinyPad = actualDurationSec < opts.targetDurationSec
+      const vf = needsTinyPad
+        ? `fps=${fps},${scalePad},tpad=stop_mode=clone:stop_duration=0.25`
+        : `fps=${fps},${scalePad}`
+      await runFfmpegArgs([
+        '-y', '-hide_banner',
+        '-i', absRawVideo,
+        '-vf', vf,
+        '-t', opts.targetDurationSec.toFixed(3),
+        ...REPLACE_VIDEO_CODEC_ARGS,
+        absNormalizedOut,
+      ])
+    } else if (decision.mode === 'stretch') {
+      const ptsFactor = (opts.targetDurationSec / Math.max(0.1, actualDurationSec)).toFixed(6)
+      const vf = `setpts=${ptsFactor}*PTS,fps=${fps},${scalePad},tpad=stop_mode=clone:stop_duration=0.25`
+      await runFfmpegArgs([
+        '-y', '-hide_banner',
+        '-i', absRawVideo,
+        '-vf', vf,
+        '-t', opts.targetDurationSec.toFixed(3),
+        ...REPLACE_VIDEO_CODEC_ARGS,
+        absNormalizedOut,
+      ])
+    } else {
+      const vf = `fps=${fps},${scalePad}`
+      await runFfmpegArgs([
+        '-y', '-hide_banner',
+        '-i', absRawVideo,
+        '-vf', vf,
+        ...REPLACE_VIDEO_CODEC_ARGS,
+        absNormalizedOut,
+      ])
+    }
+    return { actualDurationSec, decision, hasAudio: false }
+  }
+
+  // preserveAudio = true：保留并归一化 HappyWan 原生音轨（48kHz stereo AAC）
+  const targetStr = opts.targetDurationSec.toFixed(3)
+  if (!probe.hasAudio) {
+    // 偶发无音轨时补静音音轨，确保多段 concat 时音视频轨对齐不崩
+    const vf = decision.mode === 'stretch'
+      ? `setpts=${(opts.targetDurationSec / Math.max(0.1, actualDurationSec)).toFixed(6)}*PTS,fps=${fps},${scalePad},tpad=stop_mode=clone:stop_duration=0.25`
+      : (decision.mode === 'trim' && actualDurationSec < opts.targetDurationSec
+          ? `fps=${fps},${scalePad},tpad=stop_mode=clone:stop_duration=0.25`
+          : `fps=${fps},${scalePad}`)
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-i', absRawVideo,
+      '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+      '-vf', vf,
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      ...videoCodecOnly,
+      '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
+      ...(decision.mode === 'mismatch' ? ['-shortest'] : ['-t', targetStr]),
+      absNormalizedOut,
+    ])
+    return { actualDurationSec, decision, hasAudio: true }
+  }
 
   if (decision.mode === 'trim') {
     const needsTinyPad = actualDurationSec < opts.targetDurationSec
     const vf = needsTinyPad
       ? `fps=${fps},${scalePad},tpad=stop_mode=clone:stop_duration=0.25`
       : `fps=${fps},${scalePad}`
+    const af = needsTinyPad ? 'aresample=48000,apad=pad_dur=0.3' : 'aresample=48000'
     await runFfmpegArgs([
       '-y', '-hide_banner',
       '-i', absRawVideo,
       '-vf', vf,
-      '-t', opts.targetDurationSec.toFixed(3),
-      ...REPLACE_VIDEO_CODEC_ARGS,
+      '-af', af,
+      '-t', targetStr,
+      ...videoCodecOnly,
+      '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
       absNormalizedOut,
     ])
   } else if (decision.mode === 'stretch') {
-    const ptsFactor = (opts.targetDurationSec / Math.max(0.1, actualDurationSec)).toFixed(6)
-    const vf = `setpts=${ptsFactor}*PTS,fps=${fps},${scalePad},tpad=stop_mode=clone:stop_duration=0.25`
+    const ptsFactor = opts.targetDurationSec / Math.max(0.1, actualDurationSec)
+    const tempo = Math.min(1.5, Math.max(0.65, actualDurationSec / Math.max(0.1, opts.targetDurationSec)))
+    const vf = `setpts=${ptsFactor.toFixed(6)}*PTS,fps=${fps},${scalePad},tpad=stop_mode=clone:stop_duration=0.25`
+    const af = `atempo=${tempo.toFixed(6)},aresample=48000,apad=pad_dur=0.3`
     await runFfmpegArgs([
       '-y', '-hide_banner',
       '-i', absRawVideo,
       '-vf', vf,
-      '-t', opts.targetDurationSec.toFixed(3),
-      ...REPLACE_VIDEO_CODEC_ARGS,
+      '-af', af,
+      '-t', targetStr,
+      ...videoCodecOnly,
+      '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
       absNormalizedOut,
     ])
   } else {
-    // mismatch：保留原始返回时长转码一份用于前端预览，不做强制拉伸
     const vf = `fps=${fps},${scalePad}`
     await runFfmpegArgs([
       '-y', '-hide_banner',
       '-i', absRawVideo,
       '-vf', vf,
-      ...REPLACE_VIDEO_CODEC_ARGS,
+      '-af', 'aresample=48000',
+      ...videoCodecOnly,
+      '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
       absNormalizedOut,
     ])
   }
 
-  return { actualDurationSec, decision }
+  return { actualDurationSec, decision, hasAudio: true }
 }
 
 /**
@@ -1634,5 +1714,397 @@ export async function renderSubtitleErasePreview(opts: {
     beforeFrameAbs,
     afterFrameAbs,
     elapsedMs: Date.now() - startedAt,
+  }
+}
+
+// ─── 分镜复刻 v2 专用媒体算子（黑场吸附 / 轻量音频切片 / 音色样本裁剪 / 原生音轨+BGM闪避导出 / 6格并排审片）───
+
+export interface BlackTransitionInterval {
+  startSec: number
+  endSec: number
+  durationSec: number
+}
+
+/**
+ * 检测原片中的黑场/淡黑转场区间（用于场景边界精确吸附至淡黑结束后，彻底杜绝上一场景尾帧漏穿）
+ */
+export async function detectBlackTransitions(
+  absSourcePath: string,
+  minDurationSec = 0.08,
+  pixThreshold = 0.18,
+): Promise<BlackTransitionInterval[]> {
+  try {
+    await ensureFfmpegAvailable()
+    const { stderr } = await runFfmpegArgs([
+      '-hide_banner',
+      '-i', absSourcePath,
+      '-vf', `blackdetect=d=${minDurationSec.toFixed(2)}:pix_th=${pixThreshold.toFixed(2)}`,
+      '-an',
+      '-f', 'null',
+      '-',
+    ])
+    const out: BlackTransitionInterval[] = []
+    const re = /black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(stderr)) !== null) {
+      const startSec = round3(Number(m[1]))
+      const endSec = round3(Number(m[2]))
+      const durationSec = round3(Number(m[3]))
+      if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec) {
+        out.push({ startSec, endSec, durationSec })
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+/**
+ * 抽取分段轻量单声道 16kHz 32kbps MP3（喂给多模态导演模型做音画联合拉片）
+ */
+export async function extractSegmentAudioLiteMp3(
+  absMediaPath: string,
+  startSec: number,
+  endSec: number,
+  absOutMp3: string,
+): Promise<boolean> {
+  try {
+    await ensureFfmpegAvailable()
+    await fsp.mkdir(path.dirname(absOutMp3), { recursive: true })
+    const dur = Math.max(0.2, round3(endSec - startSec))
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-ss', Math.max(0, startSec).toFixed(3),
+      '-i', absMediaPath,
+      '-t', dur.toFixed(3),
+      '-vn',
+      '-ac', '1',
+      '-ar', '16000',
+      '-b:a', '32k',
+      '-f', 'mp3',
+      absOutMp3,
+    ])
+    return fs.existsSync(absOutMp3) && fs.statSync(absOutMp3).size > 256
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 从纯净干声/译制音轨精确裁剪并响度归一化一段 2.2–4.2s 角色参考音色样本（满足 HappyWan reference_audio ≤15s 总预算）
+ */
+export async function trimVoiceSampleForHappyWan(
+  absSrcAudio: string,
+  startSec: number,
+  durationSec: number,
+  absOutMp3: string,
+): Promise<boolean> {
+  await ensureFfmpegAvailable()
+  await fsp.mkdir(path.dirname(absOutMp3), { recursive: true })
+  const safeDur = Math.min(4.2, Math.max(2.0, Number(durationSec) || 3.5))
+  try {
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-ss', Math.max(0, startSec).toFixed(3),
+      '-i', absSrcAudio,
+      '-t', safeDur.toFixed(3),
+      '-vn',
+      '-af', 'highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11',
+      '-ac', '1',
+      '-ar', '48000',
+      '-b:a', '128k',
+      '-f', 'mp3',
+      absOutMp3,
+    ])
+    return fs.existsSync(absOutMp3) && fs.statSync(absOutMp3).size > 1024
+  } catch {
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-ss', Math.max(0, startSec).toFixed(3),
+      '-i', absSrcAudio,
+      '-t', safeDur.toFixed(3),
+      '-vn',
+      '-ac', '1',
+      '-ar', '48000',
+      '-b:a', '128k',
+      '-f', 'mp3',
+      absOutMp3,
+    ])
+    return fs.existsSync(absOutMp3) && fs.statSync(absOutMp3).size > 1024
+  }
+}
+
+/**
+ * 抽取场景最清晰明亮的宽景候选帧（跳过过暗黑帧，按梯度清晰度+中亮区占比挑出最佳基准图，供场景母版合成）
+ */
+export async function extractBestSceneWideFrame(
+  absSourcePath: string,
+  intervals: Array<{ startSec: number; endSec: number }>,
+  absOutJpg: string,
+): Promise<string | null> {
+  if (!intervals.length) return null
+  await ensureFfmpegAvailable()
+  await fsp.mkdir(path.dirname(absOutJpg), { recursive: true })
+  const tempDir = path.join(STORAGE_ROOT, 'temp')
+  await fsp.mkdir(tempDir, { recursive: true })
+
+  // 均匀挑选最多 6 个候选时刻（偏向每个区间 25%/55%/80%，避开首尾黑场淡入淡出）
+  const sampleTimes: number[] = []
+  const totalInt = intervals.length
+  const step = Math.max(1, Math.floor(totalInt / 3))
+  for (let i = 0; i < totalInt && sampleTimes.length < 6; i += step) {
+    const iv = intervals[i]
+    const len = Math.max(0.2, iv.endSec - iv.startSec)
+    sampleTimes.push(round3(iv.startSec + len * 0.35))
+    if (len >= 3.5 && sampleTimes.length < 6) {
+      sampleTimes.push(round3(iv.startSec + len * 0.72))
+    }
+  }
+  if (!sampleTimes.length) {
+    sampleTimes.push(round3((intervals[0].startSec + intervals[0].endSec) / 2))
+  }
+
+  const candPaths: Array<{ abs: string; score: number }> = []
+  try {
+    for (let i = 0; i < sampleTimes.length; i++) {
+      const candAbs = path.join(tempDir, `scene_wide_${uuid()}_${i}.jpg`)
+      await runFfmpegArgs([
+        '-y', '-hide_banner',
+        '-ss', Math.max(0, sampleTimes[i]).toFixed(3),
+        '-i', absSourcePath,
+        '-frames:v', '1',
+        '-q:v', '2',
+        candAbs,
+      ]).catch(() => {})
+      if (!fs.existsSync(candAbs)) continue
+      try {
+        const stats = await sharp(candAbs).resize(240, 240, { fit: 'inside' }).stats()
+        const meanLuma = stats.channels.slice(0, 3).reduce((s, c) => s + c.mean, 0) / 3
+        const stdLuma = stats.channels.slice(0, 3).reduce((s, c) => s + c.stdev, 0) / 3
+        // 惩罚过暗黑帧（<22）与纯白爆帧（>238），奖励高对比度与丰富画面结构
+        const darkPenalty = meanLuma < 22 ? -100 : (meanLuma > 238 ? -60 : 0)
+        const entropy = stats.entropy || 0
+        const score = stdLuma + entropy * 8 + darkPenalty
+        candPaths.push({ abs: candAbs, score })
+      } catch {
+        candPaths.push({ abs: candAbs, score: 0 })
+      }
+    }
+    if (!candPaths.length) return null
+    candPaths.sort((a, b) => b.score - a.score)
+    await fsp.copyFile(candPaths[0].abs, absOutJpg)
+    const rel = path.relative(DATA_ROOT, absOutJpg).replace(/\\/g, '/')
+    if (rel.startsWith('static/')) {
+      await generateImageThumb(rel).catch(() => {})
+    }
+    return absOutJpg
+  } finally {
+    await Promise.all(candPaths.map(c => fsp.rm(c.abs, { force: true }).catch(() => {})))
+  }
+}
+
+/**
+ * 构建 6 格原片 vs 翻拍版并排对照图（4% / 20% / 40% / 60% / 80% / 96%），供高精故事板 QA 审片
+ */
+export async function buildSideBySide6FrameCompare(
+  absOrigVideo: string,
+  absRepVideo: string,
+  origDurationSec: number,
+  repDurationSec: number,
+  absOutJpg: string,
+): Promise<string> {
+  await ensureFfmpegAvailable()
+  await fsp.mkdir(path.dirname(absOutJpg), { recursive: true })
+  const tempDir = path.join(STORAGE_ROOT, 'temp')
+  await fsp.mkdir(tempDir, { recursive: true })
+
+  const ratios = [0.04, 0.2, 0.4, 0.6, 0.8, 0.96]
+  const tmpFiles: string[] = []
+  const tileW = 240
+  const tileH = 320
+  const pairGap = 4
+  const cellGap = 10
+  const cols = 3
+  const rows = 2
+  const pairW = tileW * 2 + pairGap
+  const sheetW = cols * pairW + (cols - 1) * cellGap
+  const sheetH = rows * tileH + (rows - 1) * cellGap
+
+  try {
+    const composites: sharp.OverlayOptions[] = []
+    for (let i = 0; i < ratios.length; i++) {
+      const r = ratios[i]
+      const tOrig = Math.min(Math.max(0.03, origDurationSec * r), Math.max(0.03, origDurationSec - 0.05))
+      const tRep = Math.min(Math.max(0.03, repDurationSec * r), Math.max(0.03, repDurationSec - 0.05))
+      const origF = path.join(tempDir, `qa6_o_${uuid()}_${i}.jpg`)
+      const repF = path.join(tempDir, `qa6_r_${uuid()}_${i}.jpg`)
+      tmpFiles.push(origF, repF)
+      await Promise.all([
+        runFfmpegArgs(['-y', '-hide_banner', '-ss', tOrig.toFixed(3), '-i', absOrigVideo, '-frames:v', '1', '-q:v', '4', origF]).catch(() => {}),
+        runFfmpegArgs(['-y', '-hide_banner', '-ss', tRep.toFixed(3), '-i', absRepVideo, '-frames:v', '1', '-q:v', '4', repF]).catch(() => {}),
+      ])
+      const col = i % cols
+      const row = Math.floor(i / cols)
+      const baseX = col * (pairW + cellGap)
+      const baseY = row * (tileH + cellGap)
+      if (fs.existsSync(origF)) {
+        const bufO = await sharp(origF).resize(tileW, tileH, { fit: 'contain', background: { r: 16, g: 16, b: 18 } }).jpeg({ quality: 80 }).toBuffer()
+        composites.push({ input: bufO, left: baseX, top: baseY })
+      }
+      if (fs.existsSync(repF)) {
+        const bufR = await sharp(repF).resize(tileW, tileH, { fit: 'contain', background: { r: 16, g: 16, b: 18 } }).jpeg({ quality: 80 }).toBuffer()
+        composites.push({ input: bufR, left: baseX + tileW + pairGap, top: baseY })
+      }
+      const badgeSvg = Buffer.from(
+        `<svg width="${pairW}" height="24" xmlns="http://www.w3.org/2000/svg">` +
+        `<rect x="0" y="0" width="${pairW}" height="24" fill="rgba(0,0,0,0.72)"/>` +
+        `<text x="8" y="16" font-family="Arial,sans-serif" font-size="12" font-weight="bold" fill="#fbbf24">ORIG ${tOrig.toFixed(1)}s</text>` +
+        `<text x="${tileW + pairGap + 8}" y="16" font-family="Arial,sans-serif" font-size="12" font-weight="bold" fill="#34d399">NEW ${tRep.toFixed(1)}s</text>` +
+        `</svg>`,
+      )
+      composites.push({ input: badgeSvg, left: baseX, top: baseY })
+    }
+
+    await sharp({
+      create: { width: sheetW, height: sheetH, channels: 3, background: { r: 22, g: 22, b: 26 } },
+    })
+      .composite(composites)
+      .jpeg({ quality: 84 })
+      .toFile(absOutJpg)
+    return absOutJpg
+  } finally {
+    await Promise.all(tmpFiles.map(f => fsp.rm(f, { force: true }).catch(() => {})))
+  }
+}
+
+/**
+ * 模式 A（native_voice）专用成片拼接：
+ * - 完整保留每一段 HappyWan 原生音色克隆对白与物理音效；
+ * - 未生成片段自动回退原片并补静音/对应区段音频以对齐声画流；
+ * - 若传入无声人声剥离版 BGM（absBgmPath），自动以人声侧链闪避（sidechaincompress）将原片氛围配乐轻柔铺底！
+ */
+export async function concatSegmentsWithNativeAudioAndBgm(opts: {
+  segmentItems: Array<{ absPath: string; durationSec: number; isNativeTake: boolean }>
+  absBgmPath?: string | null
+  mixOriginalBgm?: boolean
+  bgmVolume?: number
+  totalDurationSec: number
+  width: number
+  height: number
+  fps: number
+  absOutputMp4: string
+}): Promise<void> {
+  await ensureFfmpegAvailable()
+  if (!opts.segmentItems.length) throw new Error('没有可拼接的视频片段')
+  await fsp.mkdir(path.dirname(opts.absOutputMp4), { recursive: true })
+  const tempDir = path.join(STORAGE_ROOT, 'temp')
+  await fsp.mkdir(tempDir, { recursive: true })
+
+  const prepPaths: string[] = []
+  const tmpClean: string[] = []
+  const w = toEven(opts.width, 1280)
+  const h = toEven(opts.height, 720)
+  const fps = Math.min(60, Math.max(24, Math.round(opts.fps || 24)))
+  const scalePad = `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`
+
+  try {
+    // 统一保证每段均同时具备同规格 h264 视频流 + 48kHz stereo AAC 音轨
+    for (let i = 0; i < opts.segmentItems.length; i++) {
+      const item = opts.segmentItems[i]
+      const pr = await probeSourceVideo(item.absPath)
+      if (item.isNativeTake && pr.hasAudio) {
+        prepPaths.push(item.absPath)
+        continue
+      }
+      const normTmp = path.join(tempDir, `native_prep_${uuid()}_${i}.mp4`)
+      tmpClean.push(normTmp)
+      if (pr.hasAudio) {
+        await runFfmpegArgs([
+          '-y', '-hide_banner',
+          '-i', item.absPath,
+          '-vf', `fps=${fps},${scalePad}`,
+          '-af', 'aresample=48000',
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+          '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
+          '-t', Math.max(0.2, item.durationSec).toFixed(3),
+          normTmp,
+        ])
+      } else {
+        await runFfmpegArgs([
+          '-y', '-hide_banner',
+          '-i', item.absPath,
+          '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+          '-vf', `fps=${fps},${scalePad}`,
+          '-map', '0:v:0', '-map', '1:a:0',
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+          '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
+          '-t', Math.max(0.2, item.durationSec).toFixed(3),
+          normTmp,
+        ])
+      }
+      prepPaths.push(normTmp)
+    }
+
+    const listPath = path.join(tempDir, `native_concat_${uuid()}.txt`)
+    const mergedNativePath = path.join(tempDir, `native_merged_${uuid()}.mp4`)
+    tmpClean.push(listPath, mergedNativePath)
+    await fsp.writeFile(
+      listPath,
+      prepPaths.map(p => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+      'utf8',
+    )
+
+    // 先流复制拼接；若编码参数有细微差异则自动回退精确重编码拼接
+    try {
+      await runFfmpegArgs([
+        '-y', '-hide_banner',
+        '-f', 'concat', '-safe', '0',
+        '-i', listPath,
+        '-c', 'copy',
+        '-movflags', '+faststart',
+        mergedNativePath,
+      ])
+    } catch {
+      await runFfmpegArgs([
+        '-y', '-hide_banner',
+        '-f', 'concat', '-safe', '0',
+        '-i', listPath,
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
+        '-movflags', '+faststart',
+        mergedNativePath,
+      ])
+    }
+
+    const hasBgm = Boolean(opts.mixOriginalBgm && opts.absBgmPath && fs.existsSync(opts.absBgmPath))
+    if (!hasBgm || !opts.absBgmPath) {
+      await fsp.copyFile(mergedNativePath, opts.absOutputMp4)
+      return
+    }
+
+    // 侧链闪避将无声人声剥离原片 BGM 轻柔铺底（对白发声时自动压低 BGM，静音间隙自然回升）
+    const bgmVol = Math.min(0.85, Math.max(0.08, Number(opts.bgmVolume) || 0.35))
+    const fc = [
+      `[0:a]aresample=48000,asplit=2[voice][voice_sc]`,
+      `[1:a]aresample=48000,volume=${bgmVol.toFixed(2)}[bgm_raw]`,
+      `[bgm_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=4:attack=15:release=260[bgm_duck]`,
+      `[voice][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]`,
+    ].join(';')
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-i', mergedNativePath,
+      '-i', opts.absBgmPath,
+      '-filter_complex', fc,
+      '-map', '0:v:0',
+      '-map', '[aout]',
+      '-c:v', 'copy',
+      '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k',
+      '-t', opts.totalDurationSec.toFixed(3),
+      '-movflags', '+faststart',
+      opts.absOutputMp4,
+    ])
+  } finally {
+    await Promise.all(tmpClean.map(f => fsp.rm(f, { force: true }).catch(() => {})))
   }
 }

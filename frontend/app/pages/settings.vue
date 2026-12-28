@@ -1691,9 +1691,9 @@ const providerPresets = {
       models: ['MiniMax-H3', 'MiniMax-H3-Max'],
     },
     volcengine: {
-      label: 'Seedance 2.5 / 2.0 官方',
+      label: 'Seedance 2.6 / 2.5 / 2.0 官方',
       baseUrl: 'https://ark.cn-beijing.volces.com',
-      models: ['doubao-seedance-2-5-flash-261115', 'doubao-seedance-2-5-260628', 'doubao-seedance-2-0-mini-260615', 'doubao-seedance-2-0-fast-260128', 'doubao-seedance-2-0-260128'],
+      models: ['doubao-seedance-2-6-flash-261215', 'doubao-seedance-2-6-261215', 'doubao-seedance-2-5-flash-261115', 'doubao-seedance-2-5-260628', 'doubao-seedance-2-0-mini-260615', 'doubao-seedance-2-0-fast-260128', 'doubao-seedance-2-0-260128'],
     },
     aliyun: {
       label: '阿里云百炼 HappyWan / Wan 3.0',
@@ -1768,7 +1768,7 @@ const huobaoQuickConfigs = computed(() => {
     { service_type: 'image', provider: 'gemini', name: '默认图片服务 · Gemini', base_url: base, model: ['gemini-nano-banana-2.1', 'gemini-3-pro-image', 'gemini-3.1-flash-image', 'gemini-3.1-flash-lite-image', 'gemini-2.5-flash-image'], priority: 99 },
     { service_type: 'image', provider: 'volcengine', name: '默认图片服务 · Seedream', base_url: `${base}/volcengine`, model: ['doubao-seedream-5-5-261028', 'doubao-seedream-5-0-pro-260628', 'doubao-seedream-5-0-flash-260915', 'doubao-seedream-5-0-260128'], priority: 98 },
     { service_type: 'video', provider: 'minimax', name: '默认视频服务 · MiniMax', base_url: `${base}/minimax`, model: ['MiniMax-H3', 'MiniMax-H3-Max'], priority: 99 },
-    { service_type: 'video', provider: 'volcengine', name: '默认视频服务 · Seedance', base_url: `${base}/volcengine`, model: ['doubao-seedance-2-5-flash-261115', 'doubao-seedance-2-5-260628', 'doubao-seedance-2-0-mini-260615', 'doubao-seedance-2-0-fast-260128', 'doubao-seedance-2-0-260128'], priority: 98 },
+    { service_type: 'video', provider: 'volcengine', name: '默认视频服务 · Seedance', base_url: `${base}/volcengine`, model: ['doubao-seedance-2-6-flash-261215', 'doubao-seedance-2-6-261215', 'doubao-seedance-2-5-flash-261115', 'doubao-seedance-2-5-260628', 'doubao-seedance-2-0-mini-260615', 'doubao-seedance-2-0-fast-260128', 'doubao-seedance-2-0-260128'], priority: 98 },
     { service_type: 'video', provider: 'aliyun', name: '默认视频服务 · Wan 3.0', base_url: `${base}/qwen`, model: ['wan3.0-video', 'wan3.0-video-prime'], priority: 97 },
   ]
 })
@@ -1794,7 +1794,7 @@ const tokensatuQuickConfigs = [
     provider: 'openai',
     name: '拓途办公 · HappyWan & Seedance 视频生成',
     base_url: TOKENSATU_BASE_URL,
-    model: ['happywan', 'happywan-prime', 'wan3.0-video-prime', 'wan3.0-video', 'seedance-2-5-260628', 'seedance-2-0-fast-260128', 'seedance-2-0-260128', 'seedance-2-0-mini-260615'],
+    model: ['happywan', 'happywan-prime', 'wan3.0-video-prime', 'wan3.0-video', 'seedance-2-6-flash-261215', 'seedance-2-6-261215', 'seedance-2-5-260628', 'seedance-2-0-fast-260128', 'seedance-2-0-260128', 'seedance-2-0-mini-260615'],
     priority: 201,
   },
   {

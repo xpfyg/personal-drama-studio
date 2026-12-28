@@ -31,8 +31,9 @@
         </label>
 
         <div class="seg-thumb">
-          <img v-if="seg.keyframe_path" :src="mediaUrl(seg.keyframe_path)" alt="" />
+          <img v-if="seg.opening_anchor_path || seg.keyframe_path" :src="mediaUrl(seg.opening_anchor_path || seg.keyframe_path)" alt="" />
           <span class="seg-idx">#{{ seg.idx }}</span>
+          <span v-if="seg.opening_anchor_path" class="anchor-dot" title="已生成开场构图锚点图1">图1</span>
         </div>
 
         <div class="seg-info">
@@ -249,6 +250,17 @@ function videoStatus(seg: any): { text: string; cls: string } {
   padding: 0 4px;
   border-radius: 4px;
   background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+}
+.anchor-dot {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(79, 70, 229, 0.88);
   color: #fff;
 }
 .seg-info {

@@ -163,6 +163,7 @@
               @blur="e => patchChar(ch.id, { target_description: (e.target as HTMLTextAreaElement).value })"
             />
             <div class="target-btns">
+              <button class="mini-btn accent-btn" @click="openCastAssetPicker(ch.id)">演职员资产库选角</button>
               <label class="mini-btn">
                 {{ charMode(ch) === 'wardrobe_only' ? '上传服装图' : '上传图' }}
                 <input type="file" accept="image/*" hidden @change="e => onUploadTarget('char', ch.id, e)" />
@@ -170,7 +171,60 @@
               <button class="mini-btn" :disabled="Boolean(ch.target_task_id)" @click="onGenerateTarget('char', ch)">
                 {{ ch.target_task_id ? '生成中…' : 'AI 生成图' }}
               </button>
-              <button class="mini-btn" @click="openLibraryPicker('char', ch.id)">从角色库导入</button>
+              <button class="mini-btn" @click="openLibraryPicker('char', ch.id)">剧目角色库</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 角色音色参考与说话人槽位（供模式 A HappyWan 原生克隆配音） -->
+        <div class="voice-row-card">
+          <div class="voice-row-head">
+            <span class="voice-lbl">🎙 角色参考音色（模式 A 原生克隆）</span>
+            <input
+              :value="ch.speaker_label || ''"
+              class="speaker-mini-input"
+              placeholder="台词说话人标识(如 jon)"
+              @blur="e => patchChar(ch.id, { speaker_label: (e.target as HTMLInputElement).value })"
+            />
+          </div>
+          <audio v-if="ch.voice_audio_path" :src="mediaUrl(ch.voice_audio_path)" controls class="mini-audio-player" />
+          <div class="voice-row-btns">
+            <label class="mini-btn">
+              {{ ch.voice_audio_path ? '替换音色' : '上传音色 (2–6s)' }}
+              <input type="file" accept="audio/*,.mp3,.wav,.m4a,.aac" hidden @change="e => onUploadCharVoice(ch.id, e)" />
+            </label>
+            <button
+              v-if="activeEpisodeId"
+              type="button"
+              class="mini-btn"
+              title="从本集导入的译制干声自动截取该角色清晰发言切片"
+              @click="onAutoExtractCharVoice(ch.id)"
+            >
+              干声自动切片
+            </button>
+            <button
+              v-if="ch.voice_audio_path"
+              type="button"
+              class="mini-btn"
+              @click="onClearCharVoice(ch.id)"
+            >
+              清除
+            </button>
+          </div>
+        </div>
+
+        <!-- 场次自动适配服装定妆图（Costume Look Sheets） -->
+        <div v-if="ch.look_sheets?.length" class="look-sheets-box">
+          <div class="look-sheets-title">👗 场次适配造型定妆图 ({{ ch.look_sheets.length }})</div>
+          <div class="look-sheets-strip">
+            <div
+              v-for="ls in ch.look_sheets"
+              :key="ls.tag"
+              class="look-chip"
+              @click="ls.imagePath && openImageLightbox(ls.imagePath, `${ch.name} · ${ls.label}`, ls.outfitDesc)"
+            >
+              <img v-if="ls.imagePath" :src="mediaUrl(ls.imagePath)" class="look-thumb" />
+              <span class="look-lbl">{{ ls.label }}</span>
             </div>
           </div>
         </div>
@@ -370,13 +424,17 @@
               @blur="e => patchScene(sc.id, { target_description: (e.target as HTMLTextAreaElement).value })"
             />
             <div class="target-btns">
+              <button
+                class="mini-btn accent-btn"
+                :disabled="Boolean(sc.target_task_id) || generatingSceneMasterId === sc.id"
+                @click="onGenerateLocalizedSceneMaster(sc.id)"
+              >
+                {{ generatingSceneMasterId === sc.id || sc.target_task_id ? '母版生成中…' : 'AI 本土化空景母版' }}
+              </button>
               <label class="mini-btn">
                 上传图
                 <input type="file" accept="image/*" hidden @change="e => onUploadTarget('scene', sc.id, e)" />
               </label>
-              <button class="mini-btn" :disabled="Boolean(sc.target_task_id)" @click="onGenerateTarget('scene', sc)">
-                {{ sc.target_task_id ? '生成中…' : 'AI 生成空景图' }}
-              </button>
               <button class="mini-btn" @click="openLibraryPicker('scene', sc.id)">从场景库导入</button>
             </div>
           </div>
@@ -548,13 +606,33 @@
       </template>
     </div>
 
-    <!-- 工作台角色库 / 道具造型库 / 场景库只读导入弹窗 -->
+    <!-- 独立演职员表资产库 / 工作台资产库导入弹窗 -->
     <div v-if="pickerOpen" class="modal-mask" @click.self="pickerOpen = false">
-      <div class="modal-box">
+      <div class="modal-box picker-wide">
         <h3>
-          {{ pickerKind === 'char' ? '从工作台角色库导入（只读）' : (pickerKind === 'item' ? '从工作台道具库 / 造型卡导入（只读）' : '从工作台场景库导入（只读）') }}
+          {{ pickerKind === 'cast_asset'
+            ? '从独立「演职员表资产库」选角（自动带入形象与默认音色）'
+            : (pickerKind === 'char' ? '从剧目角色库导入（只读）' : (pickerKind === 'item' ? '从工作台道具库 / 造型卡导入（只读）' : '从工作台场景库导入（只读）')) }}
         </h3>
-        <div v-if="!pickerList.length" class="empty-tip">工作台暂无已生图的资产可导入</div>
+
+        <div v-if="pickerKind === 'cast_asset'" class="cast-picker-bar">
+          <input v-model.trim="castSearch" class="field-input" placeholder="搜索演员名、英文名、标签或外貌…" />
+          <div class="cast-role-chips">
+            <button type="button" class="mini-btn" :class="{ 'accent-btn': castRoleFilter === 'ALL' }" @click="castRoleFilter = 'ALL'">全部</button>
+            <button
+              v-for="r in (libraryAssets.cast_roles || ['女主', '男主', '女反', '男反', '女配', '男配'])"
+              :key="r"
+              type="button"
+              class="mini-btn"
+              :class="{ 'accent-btn': castRoleFilter === r }"
+              @click="castRoleFilter = r"
+            >
+              {{ r }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="!pickerList.length" class="empty-tip">暂无可导入的资产（可先前往顶部「资产库」同步或上传）</div>
         <div v-else class="lib-grid">
           <div v-for="item in pickerList" :key="item.id" class="lib-card" @click="selectLibraryItem(item)">
             <div class="lib-img-wrap">
@@ -563,13 +641,15 @@
                 type="button"
                 class="lib-zoom-btn"
                 title="放大预览"
-                @click.stop="openImageLightbox(item.image_url, item.name, item.drama_title)"
+                @click.stop="openImageLightbox(item.image_url, item.name, item.drama_title || item.appearance)"
               >
                 <ZoomIn :size="13" />
               </button>
             </div>
-            <div class="lib-name">{{ item.name }}</div>
-            <div class="lib-drama">{{ item.drama_title }}</div>
+            <div class="lib-name">{{ item.name }}<span v-if="item.en_name" class="lib-en"> · {{ item.en_name }}</span></div>
+            <div class="lib-drama">
+              {{ item.role ? `${item.role} · ${item.series || '通用'}${item.voice_audio_url ? ' · 🎙含音色' : ''}` : item.drama_title }}
+            </div>
           </div>
         </div>
         <div class="modal-actions">
@@ -602,7 +682,14 @@ const props = defineProps<{
   items: any[]
   scenes: any[]
   segment: any | null
-  libraryAssets: { characters: any[]; scenes: any[]; props?: any[]; stylings?: any[] }
+  libraryAssets: {
+    characters: any[]
+    scenes: any[]
+    props?: any[]
+    stylings?: any[]
+    cast_assets?: any[]
+    cast_roles?: string[]
+  }
   redetecting?: boolean
 }>()
 
@@ -624,8 +711,11 @@ const tab = ref<'chars' | 'items' | 'scenes' | 'segment'>('chars')
 const addBindCharId = ref<number | ''>('')
 const addBindItemId = ref<number | ''>('')
 const pickerOpen = ref(false)
-const pickerKind = ref<'char' | 'scene' | 'item'>('char')
+const pickerKind = ref<'cast_asset' | 'char' | 'scene' | 'item'>('cast_asset')
 const pickerTargetId = ref<number>(0)
+const castRoleFilter = ref('ALL')
+const castSearch = ref('')
+const generatingSceneMasterId = ref<number | null>(null)
 const lightboxItem = ref<ReplaceLightboxItem | null>(null)
 
 useDismissibleLayer({
@@ -674,6 +764,17 @@ function appearanceSummary(ch: any): string {
 const charMap = computed(() => new Map(props.characters.map(c => [c.id, c])))
 const itemMap = computed(() => new Map((props.items || []).map(it => [it.id, it])))
 const pickerList = computed(() => {
+  if (pickerKind.value === 'cast_asset') {
+    const q = castSearch.value.toLowerCase()
+    return (props.libraryAssets.cast_assets || []).filter((a: any) => {
+      if (castRoleFilter.value !== 'ALL' && a.role !== castRoleFilter.value) return false
+      if (q) {
+        const hay = `${a.name} ${a.en_name || ''} ${a.role || ''} ${a.series || ''} ${(a.tags || []).join(' ')} ${a.appearance || ''} ${a.outfit || ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }
   if (pickerKind.value === 'char') return props.libraryAssets.characters || []
   if (pickerKind.value === 'scene') return props.libraryAssets.scenes || []
   return [...(props.libraryAssets.props || []), ...(props.libraryAssets.stylings || [])]
@@ -829,15 +930,74 @@ async function onGenerateTarget(kind: 'char' | 'scene' | 'item', entity: any) {
   }
 }
 
+function openCastAssetPicker(targetId: number) {
+  pickerKind.value = 'cast_asset'
+  pickerTargetId.value = targetId
+  castRoleFilter.value = 'ALL'
+  castSearch.value = ''
+  pickerOpen.value = true
+}
+
 function openLibraryPicker(kind: 'char' | 'scene' | 'item', targetId: number) {
   pickerKind.value = kind
   pickerTargetId.value = targetId
   pickerOpen.value = true
 }
 
+async function onUploadCharVoice(cid: number, ev: Event) {
+  const file = (ev.target as HTMLInputElement).files?.[0]
+  if (!file) return
+  try {
+    await replaceAPI.uploadCharacterVoice(props.projectId, cid, file)
+    toast.success('角色参考音色已上传')
+    emit('refresh')
+  } catch (err: any) {
+    toast.error(err?.message || '上传音色失败')
+  }
+}
+
+async function onClearCharVoice(cid: number) {
+  try {
+    await replaceAPI.clearCharacterVoice(props.projectId, cid)
+    toast.success('已清除角色参考音色')
+    emit('refresh')
+  } catch (err: any) {
+    toast.error(err?.message || '清除失败')
+  }
+}
+
+async function onAutoExtractCharVoice(cid: number) {
+  if (!props.activeEpisodeId) return
+  try {
+    await replaceAPI.autoExtractCharacterVoices(props.projectId, cid, props.activeEpisodeId)
+    toast.success('已尝试从本集译制干声切片提取角色音色')
+    emit('refresh')
+  } catch (err: any) {
+    toast.error(err?.message || '自动切片失败')
+  }
+}
+
+async function onGenerateLocalizedSceneMaster(sid: number) {
+  generatingSceneMasterId.value = sid
+  try {
+    await replaceAPI.generateSceneMaster(props.projectId, sid, props.activeEpisodeId)
+    toast.success('本土化空景母版已生成')
+    emit('refresh')
+  } catch (err: any) {
+    toast.error(err?.message || '生成本土化空景母版失败')
+  } finally {
+    generatingSceneMasterId.value = null
+  }
+}
+
 async function selectLibraryItem(item: any) {
   try {
-    if (pickerKind.value === 'char') {
+    if (pickerKind.value === 'cast_asset') {
+      await replaceAPI.setCharacterTarget(props.projectId, pickerTargetId.value, {
+        mode: 'cast_asset',
+        cast_asset_id: item.id,
+      })
+    } else if (pickerKind.value === 'char') {
       await replaceAPI.setCharacterTarget(props.projectId, pickerTargetId.value, {
         mode: 'library',
         library_character_id: item.id,
@@ -855,7 +1015,7 @@ async function selectLibraryItem(item: any) {
       })
     }
     pickerOpen.value = false
-    toast.success(`已从工作台导入「${item.name}」`)
+    toast.success(`已导入「${item.name}」`)
     emit('refresh')
   } catch (err: any) {
     toast.error(err?.message || '导入失败')
@@ -1002,6 +1162,104 @@ function addBinding() {
   border-radius: 8px;
   background: var(--bg-1);
   border: 1px solid var(--border);
+}
+.voice-row-card {
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.voice-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.voice-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.speaker-mini-input {
+  width: 115px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-size: 11px;
+}
+.mini-audio-player {
+  width: 100%;
+  height: 28px;
+}
+.voice-row-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.look-sheets-box {
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: rgba(168, 85, 247, 0.06);
+  border: 1px solid rgba(168, 85, 247, 0.22);
+}
+.look-sheets-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: #9333ea;
+  margin-bottom: 5px;
+}
+.look-sheets-strip {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+}
+.look-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.look-thumb {
+  width: 48px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+}
+.look-lbl {
+  font-size: 10px;
+  color: var(--text-2);
+  max-width: 56px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.picker-wide {
+  width: 680px !important;
+  max-width: 94vw !important;
+}
+.cast-picker-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.cast-role-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.lib-en {
+  font-weight: 400;
+  color: var(--text-3);
+  font-size: 11px;
 }
 .inherited-row {
   display: flex;

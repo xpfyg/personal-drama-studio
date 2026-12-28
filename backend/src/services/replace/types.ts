@@ -348,12 +348,114 @@ export interface ReplaceSubShot {
   endSec: number
 }
 
+export type ReplaceAudioOutputMode = 'native_voice' | 'external_dub_sync'
+
+export function normalizeAudioOutputMode(raw?: string | null): ReplaceAudioOutputMode {
+  return raw === 'external_dub_sync' ? 'external_dub_sync' : 'native_voice'
+}
+
+export type ReplaceCharacterGender = 'male' | 'female' | 'unknown'
+
+export function normalizeCharacterGender(raw?: string | null): ReplaceCharacterGender {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'male' || s === 'm' || s === '男' || s === '男性') return 'male'
+  if (s === 'female' || s === 'f' || s === '女' || s === '女性') return 'female'
+  return 'unknown'
+}
+
+export interface ReplaceCharacterLookSheet {
+  tag: string
+  label: string
+  outfitDesc: string
+  imagePath?: string | null
+  taskId?: number | null
+  sceneIds?: number[]
+}
+
+export interface ReplaceEpisodeDubCue {
+  index: number
+  startSec: number
+  endSec: number
+  speaker?: string
+  gender?: ReplaceCharacterGender
+  sourceText?: string
+  targetText: string
+}
+
+export interface DirectorDialogueLine {
+  cueIndex?: number
+  startSec: number
+  endSec: number
+  speaker: string
+  speakerCharacterId?: number | null
+  text: string
+  sourceText?: string
+  deliveryMode: 'onscreen' | 'offscreen' | 'os_inner'
+  emotionTone?: string
+  speechRate?: string
+}
+
+export interface DirectorSubShotPlan {
+  shotIndex: number
+  startSec: number
+  endSec: number
+  shotSize: string
+  cameraAngleAndMove: string
+  sceneId?: number | null
+  subjectsInFrame: Array<{
+    characterId?: number | null
+    name: string
+    screenPosition: string
+    poseAndFacing?: string
+    mouthState?: 'speaking' | 'closed' | 'non_speech_action'
+  }>
+  actionArc: string
+  expressionAndGaze: string
+  propsAndPhysics: string[]
+  dialogueLines: DirectorDialogueLine[]
+  mouthExemptions: string[]
+  sfxAndAmbience: string
+  visualToneShift?: string
+}
+
+export interface DirectorWardrobeNeed {
+  characterId: number
+  characterName: string
+  compatible: boolean
+  lookTag: string
+  lookLabel: string
+  adaptedOutfitDesc: string
+  reason?: string
+}
+
+export interface SegmentDirectorPlan {
+  version: number
+  episodeGenreAndTone: string
+  sceneSummary: string
+  lightingAndPalette: string
+  blockingAndAxis: string
+  isEmptyShot: boolean
+  wardrobeNeeds: DirectorWardrobeNeed[]
+  subShots: DirectorSubShotPlan[]
+  nonOnscreenSpeakers: string[]
+  soundBedNote: string
+  audioUsed: boolean
+  updatedAt: string
+}
+
 export interface ReplaceProjectSettings {
   maxSegmentSec: number
   segmentMode: ReplaceSegmentMode
   sceneThreshold: number
   concurrency: number
   resolution: '480P' | '720P' | '1080P'
+  audioOutputMode: ReplaceAudioOutputMode
+  mixOriginalBgm: boolean
+  targetLocale: string
+  targetLanguage: string
+  sceneStyle: string
+  autoAdaptCostumes: boolean
+  autoOpeningAnchor: boolean
   videoConfigId?: number | null
   imageConfigId?: number | null
   visionConfigId?: number | null
@@ -365,10 +467,17 @@ export interface ReplaceProjectSettings {
 
 export const DEFAULT_REPLACE_SETTINGS: ReplaceProjectSettings = {
   maxSegmentSec: 15,
-  segmentMode: 'per_shot',
+  segmentMode: 'merged',
   sceneThreshold: 0.22,
-  concurrency: 2,
+  concurrency: 4,
   resolution: '720P',
+  audioOutputMode: 'native_voice',
+  mixOriginalBgm: true,
+  targetLocale: '欧美真人短剧（好莱坞电影质感）',
+  targetLanguage: 'English',
+  sceneStyle: '',
+  autoAdaptCostumes: true,
+  autoOpeningAnchor: true,
   videoConfigId: null,
   imageConfigId: null,
   visionConfigId: null,
@@ -385,16 +494,27 @@ export function parseReplaceSettings(raw?: string | null): ReplaceProjectSetting
     const maxSegmentSec = Number.isFinite(Number(p.maxSegmentSec))
       ? Math.min(45, Math.max(4, Math.round(Number(p.maxSegmentSec))))
       : DEFAULT_REPLACE_SETTINGS.maxSegmentSec
-    const segmentMode: ReplaceSegmentMode = p.segmentMode === 'merged' ? 'merged' : 'per_shot'
+    const segmentMode: ReplaceSegmentMode = p.segmentMode === 'per_shot' ? 'per_shot' : 'merged'
     const sceneThreshold = Number.isFinite(Number(p.sceneThreshold))
       ? Math.round(Math.min(0.6, Math.max(0.1, Number(p.sceneThreshold))) * 100) / 100
       : DEFAULT_REPLACE_SETTINGS.sceneThreshold
     const concurrency = Number.isFinite(Number(p.concurrency))
-      ? Math.min(6, Math.max(1, Math.round(Number(p.concurrency))))
+      ? Math.min(8, Math.max(1, Math.round(Number(p.concurrency))))
       : DEFAULT_REPLACE_SETTINGS.concurrency
     const rawRes = String(p.resolution || '').toUpperCase()
     const resolution: '480P' | '720P' | '1080P' =
       rawRes === '480P' || rawRes === '1080P' ? rawRes : '720P'
+    const audioOutputMode = normalizeAudioOutputMode(p.audioOutputMode)
+    const mixOriginalBgm = p.mixOriginalBgm !== false
+    const targetLocale = typeof p.targetLocale === 'string' && p.targetLocale.trim()
+      ? p.targetLocale.trim().slice(0, 120)
+      : DEFAULT_REPLACE_SETTINGS.targetLocale
+    const targetLanguage = typeof p.targetLanguage === 'string' && p.targetLanguage.trim()
+      ? p.targetLanguage.trim().slice(0, 60)
+      : DEFAULT_REPLACE_SETTINGS.targetLanguage
+    const sceneStyle = typeof p.sceneStyle === 'string' ? p.sceneStyle.trim().slice(0, 300) : ''
+    const autoAdaptCostumes = p.autoAdaptCostumes !== false
+    const autoOpeningAnchor = p.autoOpeningAnchor !== false
     const translationGlossary: ReplaceGlossaryItem[] = Array.isArray(p.translationGlossary)
       ? p.translationGlossary
         .map((g: any) => ({
@@ -410,6 +530,13 @@ export function parseReplaceSettings(raw?: string | null): ReplaceProjectSetting
       sceneThreshold,
       concurrency,
       resolution,
+      audioOutputMode,
+      mixOriginalBgm,
+      targetLocale,
+      targetLanguage,
+      sceneStyle,
+      autoAdaptCostumes,
+      autoOpeningAnchor,
       videoConfigId: Number.isInteger(Number(p.videoConfigId)) && Number(p.videoConfigId) > 0 ? Number(p.videoConfigId) : null,
       imageConfigId: Number.isInteger(Number(p.imageConfigId)) && Number(p.imageConfigId) > 0 ? Number(p.imageConfigId) : null,
       visionConfigId: Number.isInteger(Number(p.visionConfigId)) && Number(p.visionConfigId) > 0 ? Number(p.visionConfigId) : null,
@@ -448,7 +575,7 @@ export interface ReplaceCharacterAppearance {
 }
 
 export interface ReplaceJobState {
-  type: 'analyze' | 'resegment' | 'detect' | 'export' | 'dub' | 'dub_export'
+  type: 'analyze' | 'resegment' | 'detect' | 'prepare_assets' | 'export' | 'dub' | 'dub_export'
   status: 'running' | 'completed' | 'failed'
   progress: number
   message: string

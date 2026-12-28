@@ -30,12 +30,15 @@ import settings from './routes/settings.js'
 import storage from './routes/storage.js'
 import serverUpdate from './routes/serverUpdate.js'
 import replace from './routes/replace.js'
+import remake from './routes/remake.js'
+import castAssets from './routes/castAssets.js'
 import auth from './routes/auth.js'
 import { apiAuthMiddleware, staticAuthMiddleware } from './middleware/auth.js'
 import { requestLogger, errorHandler } from './middleware/logger.js'
 import { resumeInterruptedTasks } from './services/generation.js'
 import { resumeInterruptedVideoChains } from './services/video-chain.js'
 import { resumeInterruptedReplaceTasks } from './services/replace/runner.js'
+import { resumeInterruptedRemakeTasks } from './services/remake/runner.js'
 import { registerInternalAppFetch } from './services/pds-client.js'
 import { recoverStaleAssistantSessions } from './services/assistant-runner.js'
 import { DATA_ROOT } from './utils/paths.js'
@@ -97,6 +100,8 @@ api.route('/storage', storage)
 api.route('/settings', settings)
 api.route('/server-update', serverUpdate)
 api.route('/replace', replace)
+api.route('/remake', remake)
+api.route('/cast-assets', castAssets)
 
 app.route('/api/v1', api)
 registerInternalAppFetch(app.fetch)
@@ -170,6 +175,7 @@ async function bootstrapServer() {
         await resumeInterruptedTasks()
         await resumeInterruptedVideoChains()
         await resumeInterruptedReplaceTasks()
+        await resumeInterruptedRemakeTasks()
       })().catch((err) => {
         console.error('⚠️ 启动后恢复中断任务异常:', err?.message || err)
       })

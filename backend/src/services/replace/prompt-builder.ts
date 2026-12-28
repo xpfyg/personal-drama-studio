@@ -1,20 +1,24 @@
 /**
- * 替换工作室提示词构建器（纯函数）
+ * 替换工作室提示词构建器（分镜复刻 v2 主引擎 + 历史接口兼容）
  *
- * 1. buildKeyframeEditPrompt：阶段 ② 关键帧定妆图生图/图像编辑提示词
- * 2. buildHappyWanVideoEditPrompt：阶段 ③ HappyWan 官方视频编辑（reference_task_type="edit"）提示词
- *    严格遵循阿里云百炼《HappyWan 视频生成提示词指南》「用参考素材编辑」规范：
- *    - 若有阶段 ② 替换关键帧，作为 reference_image 图1 并在提示词中显式声明首帧定妆锚点
- *    - 用「时间戳/画面左右位置 + 原片衣着发型特征 + 角色名」唯一定位原片角色（无需额外 8 向朝向标签）
- *    - 声明「开场按位置绑定，之后始终跟人」「地面接触影与倒影同步替换」「空隙补回场景纹理」
- *    - 场景替换可选；未启用时明确保持原场景不变
+ * 核心引擎：buildHappyWanStoryboardReferencePrompt
+ * - 纯 HappyWan 全模态参考生成模式（reference_task_type="reference"，零 reference_video！）
+ * - 严格遵循阿里云百炼《HappyWan 视频生成提示词指南》四段式电影脚本公式：
+ *   概要 + 参考素材绑定（图1开场构图锚点 + 图2..K角色造型图 + 图M场景母版 + 音频1..P角色音色参考，写清沿用/调整/排除）
+ *   + 整体设定（场景光影、主体与180°轴线站位、声音底噪与画面纯净红线）
+ *   + 精确到 0.1s 的多镜头分镜设计（景别运镜 + 主体与口型状态 + 动作因果弧线 + 微表情视线 + 实体道具物理 + 对白音色绑定/闭嘴保护 + 物理拟音）
+ * - 全文强制零编辑黑话净化（严禁出现“原片/视频1/东亚/旧服装/抹除字幕”等字样）
  */
+import { sanitizeDirectorText } from './director-analysis.js'
 import {
   normalizeCharacterMode,
+  type DirectorSubShotPlan,
   type Orientation8,
+  type ReplaceAudioOutputMode,
   type ReplaceCharacterMode,
   type ReplaceItemType,
   type ReplaceSubShot,
+  type SegmentDirectorPlan,
 } from './types.js'
 
 export interface PromptCharacterBinding {
@@ -26,7 +30,13 @@ export interface PromptCharacterBinding {
   replaceEnabled: boolean
   replaceMode?: ReplaceCharacterMode
   targetImagePath?: string | null
+  resolvedImagePath?: string | null
+  resolvedLookLabel?: string | null
+  resolvedOutfitOverride?: string | null
   targetDescription?: string | null
+  voiceAudioPath?: string | null
+  gender?: string | null
+  speakerLabel?: string | null
   anchorTimeSec?: number | null
 }
 
@@ -45,6 +55,7 @@ export interface PromptItemBinding {
 }
 
 export interface PromptSceneConfig {
+  id?: number | null
   name: string
   originalDescription?: string | null
   replaceEnabled: boolean
@@ -81,9 +92,370 @@ export interface HappyWanEditPromptResult {
   referenceImageUrls: string[]
 }
 
+export interface HappyWanStoryboardReferenceInput {
+  durationSec: number
+  aspectRatio?: string | null
+  targetLocale?: string | null
+  targetLanguage?: string | null
+  sceneStyle?: string | null
+  episodeGenreAndTone?: string | null
+  audioOutputMode: ReplaceAudioOutputMode
+  openingAnchorPath?: string | null
+  directorPlan?: SegmentDirectorPlan | null
+  subShots?: ReplaceSubShot[] | null
+  characters: PromptCharacterBinding[]
+  items?: PromptItemBinding[]
+  scene?: PromptSceneConfig | null
+  promptExtra?: string | null
+  promptOverride?: string | null
+  retryHint?: string | null
+}
+
+export interface HappyWanStoryboardReferenceResult {
+  prompt: string
+  referenceVideoUrls: string[]
+  referenceImageUrls: string[]
+  referenceAudioUrls: string[]
+  referenceLabels: Array<{
+    tag: string
+    kind: 'opening_anchor' | 'character' | 'scene' | 'item' | 'voice'
+    label: string
+    path: string
+  }>
+}
+
 function cleanText(val?: string | null): string {
   return String(val || '').replace(/\s+/g, ' ').trim()
 }
+
+function aspectRatioLabel(ratio?: string | null): string {
+  const r = cleanText(ratio)
+  if (r === '9:16') return '9:16 竖屏电影感'
+  if (r === '16:9') return '16:9 横屏电影宽画幅'
+  if (r === '3:4') return '3:4 竖画幅'
+  if (r === '4:3') return '4:3 复古银幕画幅'
+  if (r === '1:1') return '1:1 方形画幅'
+  if (r === '21:9') return '21:9 电影超宽画幅'
+  return r ? `${r} 电影画幅` : '9:16 竖屏电影感'
+}
+
+function composeStyleSummary(
+  targetLocale?: string | null,
+  sceneStyle?: string | null,
+  episodeGenreAndTone?: string | null,
+): string {
+  const locale = cleanText(targetLocale) || '欧美真人短剧（好莱坞电影质感）'
+  const userStyle = cleanText(sceneStyle)
+  const detected = cleanText(episodeGenreAndTone)
+  if (userStyle && detected && !userStyle.includes(detected.slice(0, 12))) {
+    return sanitizeDirectorText(`${locale}，${detected}，${userStyle}`)
+  }
+  return sanitizeDirectorText([locale, userStyle || detected].filter(Boolean).join('，'))
+}
+
+/**
+ * 分镜复刻 v2 主编译器：构建纯 HappyWan 全模态参考（reference_task_type="reference"，零 reference_video）电影级提示词
+ */
+export function buildHappyWanStoryboardReferencePrompt(
+  input: HappyWanStoryboardReferenceInput,
+): HappyWanStoryboardReferenceResult {
+  const referenceVideoUrls: string[] = [] // 严格为空：彻底禁用高成本且易泄脸的 reference_video！
+  const referenceImageUrls: string[] = []
+  const referenceAudioUrls: string[] = []
+  const referenceLabels: HappyWanStoryboardReferenceResult['referenceLabels'] = []
+
+  const addRefImage = (
+    rawPath: string | null | undefined,
+    kind: 'opening_anchor' | 'character' | 'scene' | 'item',
+    label: string,
+  ): string | null => {
+    const p = cleanText(rawPath)
+    if (!p) return null
+    const existingIdx = referenceImageUrls.indexOf(p)
+    if (existingIdx !== -1) return `@图片${existingIdx + 1}`
+    referenceImageUrls.push(p)
+    const tag = `@图片${referenceImageUrls.length}`
+    referenceLabels.push({ tag, kind, label, path: p })
+    return tag
+  }
+
+  const addRefAudio = (rawPath: string | null | undefined, label: string): string | null => {
+    const p = cleanText(rawPath)
+    if (!p) return null
+    const existingIdx = referenceAudioUrls.indexOf(p)
+    if (existingIdx !== -1) return `音色参考音频${existingIdx + 1}`
+    // HappyWan 单次最多 10 段音频，且工作台校验总参考音色 ≤15s（每段 ~3.5s，安全上限 4 位说话人）
+    if (referenceAudioUrls.length >= 4) return null
+    referenceAudioUrls.push(p)
+    const tag = `音色参考音频${referenceAudioUrls.length}`
+    referenceLabels.push({ tag, kind: 'voice', label, path: p })
+    return tag
+  }
+
+  const dur = Math.max(2, Math.round(Number(input.durationSec) || 10))
+  const plan = input.directorPlan || null
+  const isEmptyShot = Boolean(plan?.isEmptyShot)
+
+  // 1. 图1 永远优先绑定本段「开场构图锚点图」
+  const anchorTag = addRefImage(input.openingAnchorPath, 'opening_anchor', '本段开场构图锚点')
+
+  // 2. 收集本段实际出场角色（空镜不灌入角色参考图）
+  const uniqueChars: PromptCharacterBinding[] = []
+  const charTagMap = new Map<number, string>()
+  const charAudioTagMap = new Map<number, string>()
+  const charById = new Map<number, PromptCharacterBinding>()
+
+  if (!isEmptyShot) {
+    for (const ch of input.characters) {
+      if (!charById.has(ch.characterId)) {
+        charById.set(ch.characterId, ch)
+        uniqueChars.push(ch)
+      }
+    }
+    for (const ch of uniqueChars) {
+      const mode = normalizeCharacterMode(ch.replaceMode, ch.replaceEnabled)
+      if (mode === 'keep' && !ch.targetImagePath && !ch.resolvedImagePath) continue
+      const imgPath = ch.resolvedImagePath || ch.targetImagePath
+      const lookSuffix = ch.resolvedLookLabel && ch.resolvedLookLabel !== '默认造型'
+        ? `（${ch.resolvedLookLabel}）`
+        : ''
+      const tag = addRefImage(imgPath, 'character', `${ch.name}${lookSuffix}`)
+      if (tag) charTagMap.set(ch.characterId, tag)
+    }
+  }
+
+  // 3. 绑定本土化场景母版
+  let sceneTag: string | null = null
+  if (input.scene && input.scene.replaceEnabled !== false && cleanText(input.scene.targetImagePath)) {
+    sceneTag = addRefImage(input.scene.targetImagePath, 'scene', `场景：${input.scene.name}`)
+  }
+
+  // 4. 绑定活跃实体道具/服装
+  const activeItems = (input.items || []).filter(
+    it => it.replaceEnabled && (cleanText(it.targetImagePath) || cleanText(it.targetDescription)),
+  )
+  const itemTagMap = new Map<number, string>()
+  for (const it of activeItems) {
+    const tag = addRefImage(it.targetImagePath, 'item', `${it.itemType === 'wardrobe' ? '服装' : '道具'}：${it.name}`)
+    if (tag) itemTagMap.set(it.itemId, tag)
+  }
+
+  // 5. 模式 A（native_voice）下，按发言角色绑定纯净音色参考（音频1..4）
+  const isNativeVoice = input.audioOutputMode === 'native_voice'
+  if (isNativeVoice) {
+    // 优先给本段实际开口说台词的角色分配音色槽位
+    const speakingCharIds: number[] = []
+    if (plan?.subShots?.length) {
+      for (const ss of plan.subShots) {
+        for (const dl of ss.dialogueLines || []) {
+          if (dl.speakerCharacterId && !speakingCharIds.includes(dl.speakerCharacterId)) {
+            speakingCharIds.push(dl.speakerCharacterId)
+          }
+        }
+      }
+    }
+    const orderedVoiceChars: PromptCharacterBinding[] = [
+      ...speakingCharIds.map(id => charById.get(id)).filter((c): c is PromptCharacterBinding => Boolean(c)),
+      ...uniqueChars.filter(c => !speakingCharIds.includes(c.characterId)),
+    ]
+    for (const ch of orderedVoiceChars) {
+      if (!cleanText(ch.voiceAudioPath)) continue
+      const aTag = addRefAudio(ch.voiceAudioPath, `${ch.name} 音色参考`)
+      if (aTag) charAudioTagMap.set(ch.characterId, aTag)
+    }
+  }
+
+  // 若用户手工覆写了最终提示词，直接采用用户文本但保留准确绑定的媒体列表
+  if (cleanText(input.promptOverride)) {
+    const extraHint = cleanText(input.retryHint) ? `\n【重抽修正要求】${cleanText(input.retryHint)}` : ''
+    return {
+      prompt: sanitizeDirectorText(`${cleanText(input.promptOverride)}${extraHint}`),
+      referenceVideoUrls,
+      referenceImageUrls,
+      referenceAudioUrls,
+      referenceLabels,
+    }
+  }
+
+  // ─── 按阿里云百炼 HappyWan 官方四段式公式编译电影级多镜头脚本 ───
+  const shots: DirectorSubShotPlan[] = plan?.subShots?.length
+    ? plan.subShots
+    : (input.subShots?.length ? input.subShots : [{ startSec: 0, endSec: dur }]).map((ss, idx) => ({
+        shotIndex: idx + 1,
+        startSec: ss.startSec,
+        endSec: ss.endSec,
+        shotSize: '中景',
+        cameraAngleAndMove: '平拍自然稳定',
+        subjectsInFrame: uniqueChars.map(c => ({
+          characterId: c.characterId,
+          name: c.name,
+          screenPosition: c.screenPosition || '画面中央',
+          poseAndFacing: '',
+          mouthState: 'closed' as const,
+        })),
+        actionArc: '自然流畅演绎当前剧情动作与神态反应',
+        expressionAndGaze: '表情真实自然，视线连贯',
+        propsAndPhysics: [],
+        dialogueLines: [],
+        mouthExemptions: [],
+        sfxAndAmbience: '自然环境声',
+        visualToneShift: undefined,
+      }))
+
+  const lines: string[] = []
+  const styleDesc = composeStyleSummary(input.targetLocale, input.sceneStyle, input.episodeGenreAndTone || plan?.episodeGenreAndTone)
+  const targetLang = cleanText(input.targetLanguage) || 'English'
+
+  // 一、概要
+  lines.push(
+    `【概要】${aspectRatioLabel(input.aspectRatio)}真人实拍短剧片段（总时长 ${dur} 秒，共 ${shots.length} 个连贯镜头），整体风格为${styleDesc}。真实电影摄影机实拍质感，人物演技细腻自然，光影材质真实。`,
+  )
+
+  // 二、参考素材绑定（显式写清沿用 / 调整 / 排除）
+  lines.push('【参考素材绑定】')
+  if (anchorTag) {
+    lines.push(
+      `- 开场定妆锚点：以 ${anchorTag} 作为镜头1的精确开场构图、景别、光影与人物站位起幅，开拍即直接承接流畅动作，不要定格静止。`,
+    )
+  }
+  if (isEmptyShot) {
+    lines.push('- 本段为纯环境空镜，画面中不出现任何人物。')
+  } else {
+    for (const ch of uniqueChars) {
+      const imgTag = charTagMap.get(ch.characterId)
+      const aTag = charAudioTagMap.get(ch.characterId)
+      const outfitNote = cleanText(ch.resolvedOutfitOverride)
+      const desc = sanitizeDirectorText(cleanText(ch.targetDescription))
+      const parts: string[] = []
+      if (imgTag) {
+        if (outfitNote) {
+          parts.push(`严格沿用 ${imgTag} 的演员五官、瞳色、发型、身形与适配服装（${outfitNote}）`)
+        } else {
+          parts.push(`严格沿用 ${imgTag} 的演员五官、瞳色、发型、身形与服装造型`)
+        }
+        parts.push('排除参考设定板的白底边框、多视图拼板布局与文字编号')
+      } else if (desc) {
+        parts.push(`角色形象为：${desc}`)
+      }
+      if (aTag) {
+        parts.push(`说话声线严格复刻 ${aTag} 的音色与质感`)
+      }
+      if (parts.length) {
+        lines.push(`- 【${ch.name}】：${parts.join('；')}。`)
+      }
+    }
+  }
+  if (sceneTag && input.scene) {
+    const sDesc = sanitizeDirectorText(cleanText(input.scene.targetDescription || input.scene.originalDescription))
+    lines.push(
+      `- 场景环境：严格沿用 ${sceneTag}（${input.scene.name}${sDesc ? `，${sDesc}` : ''}）的建筑空间结构、装饰材质、家具陈设与电影光影色温，不沿用参考空镜的无人静止状态。`,
+    )
+  }
+  for (const it of activeItems) {
+    const iTag = itemTagMap.get(it.itemId)
+    const iDesc = sanitizeDirectorText(cleanText(it.targetDescription))
+    if (iTag || iDesc) {
+      lines.push(
+        `- 关键${it.itemType === 'wardrobe' ? '服装' : '实体道具'}【${it.name}】：${iTag ? `精准复刻 ${iTag} 的外观比例与材质细节` : iDesc}${iTag && iDesc ? `（${iDesc}）` : ''}，排除白底棚拍背景。`,
+      )
+    }
+  }
+
+  // 三、整体设定与全局控制
+  lines.push('【整体设定】')
+  if (plan?.sceneSummary) lines.push(`- 空间环境：${sanitizeDirectorText(plan.sceneSummary)}`)
+  if (plan?.lightingAndPalette) lines.push(`- 光影与影调：${sanitizeDirectorText(plan.lightingAndPalette)}`)
+  if (plan?.blockingAndAxis && !isEmptyShot) lines.push(`- 人物站位与180°轴线：${sanitizeDirectorText(plan.blockingAndAxis)}`)
+  if (isNativeVoice) {
+    const soundBed = sanitizeDirectorText(cleanText(plan?.soundBedNote)) || '真实物理动作音效与克制环境底噪'
+    lines.push(
+      `- 声音控制：以地道自然的 ${targetLang} 演绎全部对白，开口角色唇齿开合与语音节奏严格同步；严禁生成背景音乐（无 BGM / 不要配乐），保留${soundBed}。`,
+    )
+  } else {
+    lines.push(
+      '- 声音与表演控制：静音成片输出（后续由外部母带对轨），开口角色按台词节奏做自然清晰唇部开合表演，非说话角色与内心独白严格闭嘴。',
+    )
+  }
+  lines.push(
+    `- 全局画面红线：跨所有镜头严格锁定人物面容、发型、服装与空间布局一致，严禁串脸或瞬移换装；${shots.length === 1 ? '一个连续镜头，不要切镜；' : '严格按下方时间戳切镜，节奏利落干脆，不要慢动作；'}不要字幕、无水印、不要任何屏幕文字/花字/2D全息系统弹窗/气泡框。`,
+  )
+
+  // 四、精确到 0.1s 的多镜头分镜设计
+  lines.push('【分镜设计】')
+  shots.forEach((ss, idx) => {
+    const t0 = idx === 0 ? 0 : Math.max(0, Number(ss.startSec) || 0)
+    const t1 = idx === shots.length - 1 ? dur : Math.min(dur, Math.max(t0 + 0.3, Number(ss.endSec) || dur))
+    const shotParts: string[] = []
+    shotParts.push(`镜头：${ss.shotSize || '中景'}，${ss.cameraAngleAndMove || '平拍自然稳定'}`)
+    if (ss.visualToneShift) {
+      shotParts.push(`影调变化：${ss.visualToneShift}`)
+    }
+    if (!isEmptyShot && ss.subjectsInFrame?.length) {
+      const subText = ss.subjectsInFrame.map(sub => {
+        const mouthHint = sub.mouthState === 'speaking'
+          ? '（开口说话）'
+          : (sub.mouthState === 'non_speech_action' ? '（自然非台词嘴部动作）' : '（紧闭双唇）')
+        return `${sub.screenPosition}的【${sub.name}】${sub.poseAndFacing ? `(${sub.poseAndFacing})` : ''}${mouthHint}`
+      }).join('；')
+      shotParts.push(`主体与站位：${subText}`)
+    }
+    if (ss.actionArc) shotParts.push(`动作与因果：${sanitizeDirectorText(ss.actionArc)}`)
+    if (ss.expressionAndGaze) shotParts.push(`表情与视线：${sanitizeDirectorText(ss.expressionAndGaze)}`)
+    if (ss.propsAndPhysics?.length) {
+      shotParts.push(`实体道具互动：${ss.propsAndPhysics.join('、')}`)
+    }
+    if (ss.mouthExemptions?.length) {
+      shotParts.push(`非台词动作：${ss.mouthExemptions.join('、')}`)
+    }
+
+    // 声音与逐句对白（精确绑定音色与口型保护）
+    const audioPieces: string[] = []
+    if (ss.dialogueLines?.length) {
+      for (const dl of ss.dialogueLines) {
+        const aTag = dl.speakerCharacterId ? charAudioTagMap.get(dl.speakerCharacterId) : null
+        const voiceBind = isNativeVoice && aTag ? `使用${aTag}` : ''
+        const toneMeta = [dl.emotionTone, dl.speechRate].filter(Boolean).join('、')
+        const metaWrap = [voiceBind, toneMeta].filter(Boolean).join('，')
+        if (dl.deliveryMode === 'os_inner') {
+          audioPieces.push(
+            `内心独白画外音（【${dl.speaker}】${metaWrap ? `，${metaWrap}` : ''}；画面中【${dl.speaker}】紧闭双唇绝不张嘴）："${dl.text}"`,
+          )
+        } else if (dl.deliveryMode === 'offscreen') {
+          audioPieces.push(
+            `画外音/旁白（${dl.speaker}${metaWrap ? `，${metaWrap}` : ''}；画面中所有出镜人物保持闭嘴倾听反应）："${dl.text}"`,
+          )
+        } else {
+          audioPieces.push(
+            `【${dl.speaker}】${metaWrap ? `（${metaWrap}）` : ''}开口说出："${dl.text}"`,
+          )
+        }
+      }
+    } else {
+      audioPieces.push('无台词对白，人物保持自然闭嘴呼吸与表情')
+    }
+    if (ss.sfxAndAmbience) {
+      audioPieces.push(`音效与环境声：${sanitizeDirectorText(ss.sfxAndAmbience)}`)
+    }
+    shotParts.push(`声音：${audioPieces.join('；')}`)
+
+    lines.push(`[${t0.toFixed(1)}s-${t1.toFixed(1)}s]（镜头${idx + 1}）${shotParts.join('。')}。`)
+  })
+
+  const extra = sanitizeDirectorText(cleanText(input.promptExtra))
+  if (extra) lines.push(`【导演补充指示】${extra}`)
+  const retry = sanitizeDirectorText(cleanText(input.retryHint))
+  if (retry) lines.push(`【重抽定向修正】${retry}`)
+
+  return {
+    prompt: sanitizeDirectorText(lines.join('\n')),
+    referenceVideoUrls,
+    referenceImageUrls,
+    referenceAudioUrls,
+    referenceLabels,
+  }
+}
+
+// ─── 以下保留历史函数导出以兼容既有单元测试与辅助工具 ───
 
 function formatCharacterLocator(ch: PromptCharacterBinding, includeTimestamp = true): string {
   const parts: string[] = []
@@ -98,10 +470,6 @@ function formatCharacterLocator(ch: PromptCharacterBinding, includeTimestamp = t
   return `${tsPrefix}${base}`
 }
 
-/**
- * 构建阶段 ②「关键帧定妆」图像编辑提示词与参考图列表
- * 仅对开场帧（anchorTimeSec < 0.8s）出场的人物进行首帧定妆替换，避免把后段才入画的角色硬塞进首帧
- */
 export function buildKeyframeEditPrompt(input: KeyframeEditPromptInput): KeyframeEditPromptResult {
   const referenceImages: string[] = [input.originalKeyframePath]
   const lines: string[] = []
@@ -150,22 +518,11 @@ export function buildKeyframeEditPrompt(input: KeyframeEditPromptInput): Keyfram
 
   const extra = cleanText(input.promptExtra)
   if (extra) lines.push(`【补充要求】${extra}`)
-
   lines.push('【画面约束】单幅完整实拍成片帧，不要分格拼图、不要角色设定板边框/编号/色卡、不要字幕或水印。')
 
-  return {
-    prompt: lines.join('\n'),
-    referenceImages,
-  }
+  return { prompt: lines.join('\n'), referenceImages }
 }
 
-/**
- * 构建阶段 ③ HappyWan 官方视频编辑（reference_task_type="edit"）提示词与参考素材数组
- *
- * 注意：
- * - 返回的提示词使用 `@视频1` / `@图片N` 标记，适配器提交时自动转为官方的 `视频1` / `图N`
- * - referenceImageUrls 与 `@图片1..N` 严格一一对应
- */
 export function buildHappyWanVideoEditPrompt(input: HappyWanEditPromptInput): HappyWanEditPromptResult {
   const referenceVideoUrls: string[] = [input.clipPath]
   const referenceImageUrls: string[] = []
@@ -192,7 +549,6 @@ export function buildHappyWanVideoEditPrompt(input: HappyWanEditPromptInput): Ha
   const subShots = Array.isArray(input.subShots) && input.subShots.length > 1 ? input.subShots : null
   const isMultiShot = Boolean(subShots)
 
-  // 1. 编辑总纲
   if (isMultiShot && subShots) {
     const cutList = subShots.slice(0, -1).map(s => `${s.endSec.toFixed(1)}s`).join('、')
     lines.push(
@@ -208,260 +564,62 @@ export function buildHappyWanVideoEditPrompt(input: HappyWanEditPromptInput): Ha
     )
   }
 
-  // 预整理有效的服装与道具项
-  const allItems = Array.isArray(input.items) ? input.items : []
-  const activeItems = allItems.filter(
-    it => it.replaceEnabled && (cleanText(it.targetImagePath) || cleanText(it.targetDescription)),
-  )
-  const appearingCharIds = new Set(input.characters.map(c => c.characterId))
-
-  // 绑定到当前出场角色的换装服装（itemType === 'wardrobe'）
-  const wardrobeByCharId = new Map<number, PromptItemBinding[]>()
-  const standaloneOrPropItems: PromptItemBinding[] = []
-  for (const it of activeItems) {
-    if (it.itemType === 'wardrobe' && it.boundCharacterId && appearingCharIds.has(it.boundCharacterId)) {
-      const list = wardrobeByCharId.get(it.boundCharacterId) || []
-      if (!list.some(x => x.itemId === it.itemId)) list.push(it)
-      wardrobeByCharId.set(it.boundCharacterId, list)
-    } else {
-      if (!standaloneOrPropItems.some(x => x.itemId === it.itemId && (x.anchorTimeSec ?? 0) === (it.anchorTimeSec ?? 0))) {
-        standaloneOrPropItems.push(it)
-      }
-    }
-  }
-
-  // 解析每位角色的最终生效模式：replace_actor（换人）/ wardrobe_only（仅换装保留原脸）/ keep（保留原貌）
-  const resolveEffectiveCharMode = (ch: PromptCharacterBinding): ReplaceCharacterMode => {
-    const mode = normalizeCharacterMode(ch.replaceMode, ch.replaceEnabled)
-    const boundWardrobes = wardrobeByCharId.get(ch.characterId) || []
-    const hasCharTarget = Boolean(cleanText(ch.targetImagePath) || cleanText(ch.targetDescription))
-    if (mode === 'replace_actor' && hasCharTarget) return 'replace_actor'
-    if (mode === 'wardrobe_only' && (boundWardrobes.length > 0 || hasCharTarget)) return 'wardrobe_only'
-    if (boundWardrobes.length > 0) return 'wardrobe_only'
-    return 'keep'
-  }
-
-  // 预先为所有替换角色与服装道具分配去重后的 @图片N 索引
   const charImgRefMap = new Map<number, string>()
-  const itemImgRefMap = new Map<number, string>()
-  const uniqueActorReplacedMap = new Map<number, PromptCharacterBinding>()
-  const uniqueWardrobeOnlyMap = new Map<number, PromptCharacterBinding>()
-  const uniqueKeptMap = new Map<number, PromptCharacterBinding>()
-
+  const uniqueReplaced: PromptCharacterBinding[] = []
+  const uniqueKept: PromptCharacterBinding[] = []
   for (const ch of input.characters) {
-    const effMode = resolveEffectiveCharMode(ch)
-    if (effMode === 'replace_actor') {
-      if (!uniqueActorReplacedMap.has(ch.characterId)) uniqueActorReplacedMap.set(ch.characterId, ch)
+    if (ch.replaceEnabled && (cleanText(ch.targetImagePath) || cleanText(ch.targetDescription))) {
+      if (!uniqueReplaced.some(x => x.characterId === ch.characterId)) uniqueReplaced.push(ch)
       const tag = addRefImage(ch.targetImagePath)
       if (tag && !charImgRefMap.has(ch.characterId)) charImgRefMap.set(ch.characterId, tag)
-      for (const w of wardrobeByCharId.get(ch.characterId) || []) {
-        const wTag = addRefImage(w.targetImagePath)
-        if (wTag && !itemImgRefMap.has(w.itemId)) itemImgRefMap.set(w.itemId, wTag)
-      }
-    } else if (effMode === 'wardrobe_only') {
-      if (!uniqueWardrobeOnlyMap.has(ch.characterId)) uniqueWardrobeOnlyMap.set(ch.characterId, ch)
-      const boundWardrobes = wardrobeByCharId.get(ch.characterId) || []
-      if (boundWardrobes.length) {
-        for (const w of boundWardrobes) {
-          const wTag = addRefImage(w.targetImagePath)
-          if (wTag && !itemImgRefMap.has(w.itemId)) itemImgRefMap.set(w.itemId, wTag)
-        }
-      } else {
-        const tag = addRefImage(ch.targetImagePath)
-        if (tag && !charImgRefMap.has(ch.characterId)) charImgRefMap.set(ch.characterId, tag)
-      }
-    } else {
-      if (!uniqueKeptMap.has(ch.characterId)) uniqueKeptMap.set(ch.characterId, ch)
+    } else if (!uniqueKept.some(x => x.characterId === ch.characterId)) {
+      uniqueKept.push(ch)
     }
   }
 
-  for (const it of standaloneOrPropItems) {
-    const tag = addRefImage(it.targetImagePath)
-    if (tag && !itemImgRefMap.has(it.itemId)) itemImgRefMap.set(it.itemId, tag)
-  }
-
-  const formatWardrobeTargetsForChar = (ch: PromptCharacterBinding): string => {
-    const boundWardrobes = wardrobeByCharId.get(ch.characterId) || []
-    if (boundWardrobes.length) {
-      return boundWardrobes
-        .map(w => {
-          const wTag = itemImgRefMap.get(w.itemId)
-          const wDesc = cleanText(w.targetDescription)
-          const label = wTag ? `${wTag} 所示服装（${w.name}）` : `服装【${w.name}】`
-          return [label, wDesc ? `（${wDesc}）` : ''].filter(Boolean).join('')
-        })
-        .join('、')
-    }
-    const imgTag = charImgRefMap.get(ch.characterId)
-    const desc = cleanText(ch.targetDescription)
-    return [imgTag ? `${imgTag} 所示服装` : '目标服装', desc ? `（${desc}）` : ''].filter(Boolean).join('')
-  }
-
-  const actorReplacedChars = Array.from(uniqueActorReplacedMap.values())
-  const wardrobeOnlyChars = Array.from(uniqueWardrobeOnlyMap.values())
-  const keptChars = Array.from(uniqueKeptMap.values())
-  const hasAnyCharEdit = actorReplacedChars.length > 0 || wardrobeOnlyChars.length > 0
-
-  // 2. 角色身份与换装绑定
   if (isMultiShot && subShots) {
-    if (actorReplacedChars.length || wardrobeOnlyChars.length || keptChars.length) {
-      lines.push('【全局角色与换装绑定（跨所有子镜头保持绝对一致）】')
-      for (const ch of actorReplacedChars) {
-        const imgTag = charImgRefMap.get(ch.characterId)
-        const desc = cleanText(ch.targetDescription)
-        const targetText = [imgTag ? `${imgTag} 所示角色` : '', desc ? `（${desc}）` : ''].filter(Boolean).join('')
-        const boundWardrobes = wardrobeByCharId.get(ch.characterId) || []
-        if (boundWardrobes.length) {
-          lines.push(
-            `- 【${ch.name}】 → 人物面容、发型与体态统一替换为 ${targetText}，同时将身上服装替换为 ${formatWardrobeTargetsForChar(ch)}，跨所有子镜头保持人物长相与服装款式一致。`,
-          )
-        } else {
-          lines.push(`- 【${ch.name}】 → 全程统一替换为 ${targetText}，跨所有子镜头保持五官、发型、身高体态与服装一致。`)
-        }
-      }
-      for (const ch of wardrobeOnlyChars) {
-        lines.push(
-          `- 【${ch.name}】（仅换装）→ 跨所有子镜头严格保留原片人物五官面容、肤色与发型不变，仅将身上服装统一替换为 ${formatWardrobeTargetsForChar(ch)}。`,
-        )
-      }
-      for (const ch of keptChars) {
-        lines.push(`- 【${ch.name}】 → 跨所有子镜头保持原貌、服装与表演不变。`)
-      }
-
-      // 3. 分镜头时间轴逐镜定位
-      lines.push('【分镜头时间轴逐镜定位】')
-      subShots.forEach((ss, sIdx) => {
-        const inShot = input.characters.filter(c => {
-          const t = Number(c.anchorTimeSec ?? 0)
-          if (sIdx === subShots.length - 1) return t >= ss.startSec - 0.05 && t <= ss.endSec + 0.1
-          return t >= ss.startSec - 0.05 && t < ss.endSec - 0.05
-        })
-        if (!inShot.length) {
-          lines.push(`- [${ss.startSec.toFixed(1)}s - ${ss.endSec.toFixed(1)}s]（子镜头${sIdx + 1}）：延续全局角色与换装绑定，保持原片机位与表演。`)
-          return
-        }
-        const parts = inShot.map(ch => {
-          const loc = formatCharacterLocator(ch, false)
-          const effMode = resolveEffectiveCharMode(ch)
-          if (effMode === 'replace_actor') {
-            const imgTag = charImgRefMap.get(ch.characterId)
-            const boundWardrobes = wardrobeByCharId.get(ch.characterId) || []
-            const wSuffix = boundWardrobes.length ? `并换穿 ${formatWardrobeTargetsForChar(ch)}` : ''
-            return `${loc} 替换为 ${imgTag ? `${imgTag} 所示角色` : `【${ch.name}】目标形象`}${wSuffix}`
-          }
-          if (effMode === 'wardrobe_only') {
-            return `${loc} 保留原脸仅换穿 ${formatWardrobeTargetsForChar(ch)}`
-          }
-          return `${loc} 保持原貌`
-        })
-        lines.push(`- [${ss.startSec.toFixed(1)}s - ${ss.endSec.toFixed(1)}s]（子镜头${sIdx + 1}）：${parts.join('；')}。`)
-      })
+    lines.push('【全局角色与换装绑定（跨所有子镜头保持绝对一致）】')
+    for (const ch of uniqueReplaced) {
+      const imgTag = charImgRefMap.get(ch.characterId)
+      const desc = cleanText(ch.targetDescription)
+      const targetText = [imgTag ? `${imgTag} 所示角色` : '', desc ? `（${desc}）` : ''].filter(Boolean).join('')
+      lines.push(`- 【${ch.name}】 → 全程统一替换为 ${targetText}。`)
     }
+    for (const ch of uniqueKept) lines.push(`- 【${ch.name}】 → 保持原貌。`)
+    lines.push('【分镜头时间轴逐镜定位】')
+    subShots.forEach((ss, sIdx) => {
+      const inShot = input.characters.filter(c => {
+        const t = Number(c.anchorTimeSec ?? 0)
+        return sIdx === subShots.length - 1
+          ? t >= ss.startSec - 0.05 && t <= ss.endSec + 0.1
+          : t >= ss.startSec - 0.05 && t < ss.endSec - 0.05
+      })
+      const parts = inShot.map(ch => `${formatCharacterLocator(ch, false)} → ${charImgRefMap.get(ch.characterId) || ch.name}`)
+      lines.push(`- [${ss.startSec.toFixed(1)}s - ${ss.endSec.toFixed(1)}s]（子镜头${sIdx + 1}）：${parts.join('；') || '延续全局绑定'}。`)
+    })
   } else {
-    // 单镜头模式（默认逐镜头精细切分）
-    const allActorBindings = input.characters.filter(c => resolveEffectiveCharMode(c) === 'replace_actor')
-    const allWardrobeBindings = input.characters.filter(c => resolveEffectiveCharMode(c) === 'wardrobe_only')
-    const allKeptBindings = input.characters.filter(c => resolveEffectiveCharMode(c) === 'keep')
-    if (allActorBindings.length || allWardrobeBindings.length || allKeptBindings.length) {
-      lines.push('【开场认人与角色/换装替换】')
-      lines.push('以观众看向画面的左右为准，在开场第一帧按位置与特征绑定各人物：')
-      for (const ch of allActorBindings) {
+    lines.push('【开场认人与角色/换装替换】')
+    for (const ch of input.characters) {
+      if (ch.replaceEnabled && (cleanText(ch.targetImagePath) || cleanText(ch.targetDescription))) {
         const imgTag = charImgRefMap.get(ch.characterId)
-        const desc = cleanText(ch.targetDescription)
-        const targetText = [imgTag ? `${imgTag} 所示角色` : '', desc ? `（${desc}）` : ''].filter(Boolean).join('')
-        const boundWardrobes = wardrobeByCharId.get(ch.characterId) || []
-        if (boundWardrobes.length) {
-          lines.push(
-            `- ${formatCharacterLocator(ch)} → 人物面容、发型与体态替换为 ${targetText}，同时将身上服装替换为 ${formatWardrobeTargetsForChar(ch)}；精准复刻参考服装的剪裁版型、领口袖口与面料垂坠感，地面接触影与倒影同步替换，人物轮廓周围露出的空隙自然补回背景纹理。`,
-          )
-        } else {
-          lines.push(
-            `- ${formatCharacterLocator(ch)} → 全程替换为 ${targetText}。从头到脚完整替换五官、发型与服装，地面接触影与镜面/水面倒影同步替换，人物轮廓周围露出的空隙自然补回背景纹理。`,
-          )
-        }
-      }
-      for (const ch of allWardrobeBindings) {
-        const origCloth = cleanText(
-          (wardrobeByCharId.get(ch.characterId) || []).map(w => cleanText(w.originalDescription)).filter(Boolean).join('、')
-            || ch.originalAppearance,
-        )
-        lines.push(
-          `- ${formatCharacterLocator(ch)} → 严格保留 @视频1 中该人物原有的五官面容、肤色、发型与身体姿态完全不变，仅将其身上的原服装${origCloth ? `（原：${origCloth}）` : ''}替换为 ${formatWardrobeTargetsForChar(ch)}；精准复刻参考服装的领型袖口、剪裁版型、印花配色与面料肌理，衣摆褶皱与受光明暗随人物动作逐帧自然贴合。`,
-        )
-      }
-      for (const ch of allKeptBindings) {
+        lines.push(`- ${formatCharacterLocator(ch)} → 替换为 ${imgTag ? `${imgTag} 所示角色` : ch.targetDescription}。`)
+      } else {
         lines.push(`- ${formatCharacterLocator(ch)} → 保持原貌、服装与表演不变。`)
       }
     }
   }
 
-  // 动作与身份连续性（官方核心约束）
-  if (hasAnyCharEdit) {
-    lines.push('【开场按位置绑定，之后始终跟人】')
-    lines.push(
-      '各替换身份与服装始终跟随 @视频1 中对应原人物的身体运动轨迹；人物转身、走位交叉、局部遮挡、切近切远或景别推拉时保持身份与服装款式锁定不串脸、不闪变，骨盆重心、胸肩朝向、视线、手势动作与口型开合逐帧贴合 @视频1。',
-    )
-  }
-
-  // 3. 电商商品 / 道具与独立展示服装替换
-  if (standaloneOrPropItems.length) {
-    lines.push('【商品与道具替换（电商级外观复刻）】')
-    for (const it of standaloneOrPropItems) {
-      const imgTag = itemImgRefMap.get(it.itemId)
-      const desc = cleanText(it.targetDescription)
-      const kindLabel = it.itemType === 'wardrobe' ? '服装' : '商品/道具'
-      const targetText = [
-        imgTag ? `${imgTag} 所示${kindLabel}（${it.name}）` : `目标${kindLabel}【${it.name}】`,
-        desc ? `（${desc}）` : '',
-      ].filter(Boolean).join('')
-
-      const origDesc = cleanText(it.originalDescription) || it.name
-      const tsPrefix = it.anchorTimeSec !== null && it.anchorTimeSec !== undefined && Number(it.anchorTimeSec) >= 0.4
-        ? `约 ${Number(it.anchorTimeSec).toFixed(1)}s 画面中`
-        : ''
-      const pos = cleanText(it.screenPosition)
-      const locator = it.boundCharacterName
-        ? `【${it.boundCharacterName}】手中持握/佩戴或正在交互的「${origDesc}」`
-        : `${tsPrefix}${pos ? `位于画面${pos}的` : ''}「${origDesc}」`
-
-      lines.push(
-        `- 将 @视频1 中${locator}精准替换为 ${targetText}：严格复刻参考图的外观轮廓比例、结构细节、材质光泽与配色，保持商品几何/包装结构稳定不变形；原片中手部抓握/展示的手指遮挡关系、交互动作轨迹、桌面接触阴影与环境反光逐帧自然贴合 @视频1。`,
-      )
-    }
-  }
-
-  // 4. 场景与摄影锁定
+  if (uniqueReplaced.length) lines.push('【开场按位置绑定，之后始终跟人】')
   lines.push('【场景与摄影控制】')
   if (input.scene?.replaceEnabled && (cleanText(input.scene.targetImagePath) || cleanText(input.scene.targetDescription))) {
     const sTag = addRefImage(input.scene.targetImagePath)
-    const sceneImgRef = sTag ? `${sTag} 所示场景` : ''
-    const sDesc = cleanText(input.scene.targetDescription)
-    const sceneTarget = [sceneImgRef, sDesc ? `（${sDesc}）` : ''].filter(Boolean).join('')
-    lines.push(
-      `将 @视频1 的背景环境整体替换为 ${sceneTarget}；空间透视随原视频机位推拉摇移同步变化，人物与商品的明暗、受光方向、色温、景深与运动模糊自然融入新环境。`,
-    )
+    lines.push(`将 @视频1 的背景环境整体替换为 ${sTag ? `${sTag} 所示场景` : input.scene.targetDescription}。`)
   } else {
-    lines.push('原视频 @视频1 的背景环境、空间陈设、光位、色温与景深全部保持不变；替换后的人物、服装与商品明暗、色温及运动模糊自然融入所在镜头。')
+    lines.push('原视频 @视频1 的背景环境、空间陈设、光位、色温与景深全部保持不变。')
   }
-
-  if (isMultiShot) {
-    lines.push(
-      '严格按 @视频1 原有切镜点切换机位，每个子镜头内部运镜、动作时序与口型开合逐帧贴合原片，不要慢动作；不要字幕、无水印、不要文字气泡，参考图设定板的边框、编号和色卡均不进入成片。',
-    )
-  } else {
-    lines.push(
-      '严格沿用 @视频1 的机位、景别、运镜轨迹与动作时序；一个连续镜头，不要新增切镜或慢动作；不要字幕、无水印、不要文字气泡，参考图设定板的边框、编号和色卡均不进入成片。',
-    )
-  }
-
+  if (!isMultiShot) lines.push('一个连续镜头，不要新增切镜或慢动作。')
   const extra = cleanText(input.promptExtra)
-  if (extra) {
-    lines.push(`【补充编辑指令】${extra}`)
-  }
+  if (extra) lines.push(`【补充编辑指令】${extra}`)
 
-  return {
-    prompt: lines.join('\n'),
-    referenceVideoUrls,
-    referenceImageUrls,
-  }
+  return { prompt: lines.join('\n'), referenceVideoUrls, referenceImageUrls }
 }

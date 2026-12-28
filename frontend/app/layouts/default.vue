@@ -21,12 +21,28 @@
           <span>{{ t('layout.nav.projects') }}</span>
         </NuxtLink>
         <NuxtLink
+          to="/assets"
+          class="nav-link"
+          :class="{ active: route.path.startsWith('/assets') }"
+        >
+          <Users :size="15" :stroke-width="1.9" />
+          <span>{{ t('layout.nav.assets') }}</span>
+        </NuxtLink>
+        <NuxtLink
           to="/replace"
           class="nav-link"
           :class="{ active: route.path.startsWith('/replace') }"
         >
           <Sparkles :size="15" :stroke-width="1.9" />
           <span>{{ t('layout.nav.replace') }}</span>
+        </NuxtLink>
+        <NuxtLink
+          to="/remake"
+          class="nav-link"
+          :class="{ active: route.path.startsWith('/remake') }"
+        >
+          <Repeat2 :size="15" :stroke-width="1.9" />
+          <span>{{ t('layout.nav.remake') }}</span>
         </NuxtLink>
         <NuxtLink
           to="/settings"
@@ -60,7 +76,7 @@
 </template>
 
 <script setup>
-import { Clapperboard, LayoutGrid, Settings, Sparkles, TriangleAlert } from 'lucide-vue-next'
+import { Clapperboard, LayoutGrid, Repeat2, Settings, Sparkles, TriangleAlert, Users } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import AppUpdateButton from '~/components/AppUpdateButton.vue'
 import { aiConfigAPI } from '~/composables/useApi'

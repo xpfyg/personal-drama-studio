@@ -57,7 +57,9 @@
   "layout": {
     "nav": {
       "projects": "プロジェクト",
+      "assets": "アセット庫",
       "replace": "置換スタジオ",
+      "remake": "リメイクスタジオ",
       "settings": "設定"
     },
     "banner": {

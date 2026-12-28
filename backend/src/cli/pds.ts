@@ -2385,6 +2385,636 @@ async function handleTranslateCommand(
   )
 }
 
+function readGlossaryFlag(flags: Record<string, string | boolean>): string | undefined {
+  const filePath = flagStr(flags, 'glossary-file')
+  if (filePath) {
+    const abs = path.resolve(filePath)
+    if (!fs.existsSync(abs)) throw new Error(`术语表文件不存在: ${abs}`)
+    return fs.readFileSync(abs, 'utf-8')
+  }
+  const raw = flagStr(flags, 'glossary')
+  if (raw !== undefined) {
+    return raw.replace(/\\n/g, '\n')
+  }
+  return undefined
+}
+
+async function handleCastAssetsCommand(
+  client: StudioClient,
+  sub: string | undefined,
+  arg3: string | undefined,
+  flags: Record<string, string | boolean>,
+) {
+  if (sub === 'list') {
+    const res = await client.request<any>('GET', '/cast-assets')
+    const roleFilter = flagStr(flags, 'role')?.trim().toLowerCase()
+    const seriesFilter = flagStr(flags, 'series')?.trim().toLowerCase()
+    const qFilter = flagStr(flags, 'q')?.trim().toLowerCase()
+    let assets: any[] = Array.isArray(res?.assets) ? res.assets : (Array.isArray(res?.items) ? res.items : [])
+    if (roleFilter) assets = assets.filter(a => String(a.role || '').toLowerCase().includes(roleFilter))
+    if (seriesFilter) assets = assets.filter(a => String(a.series || '').toLowerCase().includes(seriesFilter))
+    if (qFilter) {
+      assets = assets.filter(a => [a.name, a.en_name, a.role, a.series, a.variant_label, a.appearance, a.outfit, a.notes]
+        .some(v => String(v || '').toLowerCase().includes(qFilter)))
+    }
+    return {
+      total: assets.length,
+      assets,
+      lineups: res?.lineups || [],
+    }
+  }
+
+  if (sub === 'import-dir') {
+    const dir = flagStr(flags, 'dir') || arg3
+    if (!dir) throw new Error('请通过 --dir <absDir> 指定本地资产目录')
+    const body: Record<string, any> = {
+      source_dir: path.resolve(dir),
+      force_overwrite: flagBool(flags, 'force'),
+    }
+    const meta = flagStr(flags, 'metadata')
+    if (meta) body.metadata_file = path.resolve(meta)
+    return await client.request('POST', '/cast-assets/import-dir', body, 180_000)
+  }
+
+  if (sub === 'create') {
+    const filePath = flagStr(flags, 'file') || arg3
+    const name = flagStr(flags, 'name')
+    if (!filePath || !name) throw new Error('请提供 --file <imgPath> 与 --name <资产名称>')
+    const absImg = path.resolve(filePath)
+    if (!fs.existsSync(absImg)) throw new Error(`参考图不存在: ${absImg}`)
+    const url = `${client.baseUrl}/api/v1/cast-assets`
+    const form = new FormData()
+    form.append('file', await fs.openAsBlob(absImg), path.basename(absImg))
+    form.append('name', name)
+    for (const [flagKey, fieldName] of [
+      ['en-name', 'en_name'],
+      ['role', 'role'],
+      ['gender', 'gender'],
+      ['series', 'series'],
+      ['age-range', 'age_range'],
+      ['variant-group', 'variant_group'],
+      ['variant-label', 'variant_label'],
+      ['appearance', 'appearance'],
+      ['outfit', 'outfit'],
+      ['notes', 'notes'],
+    ] as const) {
+      const val = flagStr(flags, flagKey)
+      if (val !== undefined) form.append(fieldName, val)
+    }
+    const voicePath = flagStr(flags, 'voice')
+    if (voicePath) {
+      const absVoice = path.resolve(voicePath)
+      if (!fs.existsSync(absVoice)) throw new Error(`样音文件不存在: ${absVoice}`)
+      form.append('voice_file', await fs.openAsBlob(absVoice), path.basename(absVoice))
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: client.headers(false),
+      body: form,
+      signal: AbortSignal.timeout(120_000),
+    })
+    const text = await resp.text()
+    let json: any = null
+    try { json = JSON.parse(text) } catch {}
+    if (!resp.ok) throw new ApiError(json?.message || json?.error || text.slice(0, 300), resp.status, json)
+    return json && typeof json === 'object' && 'data' in json ? json.data : json
+  }
+
+  if (sub === 'update') {
+    const id = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'asset'))
+    if (!id) throw new Error('请指定要更新的资产 ID')
+    const body: Record<string, any> = {}
+    for (const [flagKey, fieldName] of [
+      ['name', 'name'],
+      ['en-name', 'en_name'],
+      ['role', 'role'],
+      ['gender', 'gender'],
+      ['series', 'series'],
+      ['age-range', 'age_range'],
+      ['variant-group', 'variant_group'],
+      ['variant-label', 'variant_label'],
+      ['appearance', 'appearance'],
+      ['outfit', 'outfit'],
+      ['notes', 'notes'],
+    ] as const) {
+      const val = flagStr(flags, flagKey)
+      if (val !== undefined) body[fieldName] = val
+    }
+    return await client.request('PATCH', `/cast-assets/${id}`, body)
+  }
+
+  if (sub === 'bind-voice') {
+    const id = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'asset'))
+    const filePath = flagStr(flags, 'file')
+    if (!id || !filePath) throw new Error('请提供资产 ID 与 --file <audioPath>')
+    const abs = path.resolve(filePath)
+    if (!fs.existsSync(abs)) throw new Error(`音频文件不存在: ${abs}`)
+    return await client.uploadMultipartFile(`/cast-assets/${id}/voice`, abs, 'file')
+  }
+
+  if (sub === 'delete') {
+    const id = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'asset'))
+    if (!id) throw new Error('请指定要删除的资产 ID')
+    return await client.request('DELETE', `/cast-assets/${id}`)
+  }
+
+  if (sub === 'lineup-create') {
+    const name = flagStr(flags, 'name')
+    const ids = parseNumberList(flagStr(flags, 'asset-ids')) || []
+    if (!name || !ids.length) throw new Error('请提供 --name <阵容名> 与 --asset-ids 26,27,13')
+    return await client.request('POST', '/cast-assets/lineups', {
+      name,
+      description: flagStr(flags, 'description') || flagStr(flags, 'notes') || '',
+      asset_ids: ids,
+    })
+  }
+
+  throw new Error(
+    `未知 cast-assets 子命令: ${sub}（支持 list | import-dir | create | update | bind-voice | delete | lineup-create）`,
+  )
+}
+
+async function waitForRemakeJobOrTakes(
+  client: StudioClient,
+  projectId: number,
+  episodeId: number,
+  targetTakeIds?: number[],
+  timeoutMs = 1_200_000,
+) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await sleep(3000)
+    const detail = await client.request<any>('GET', `/remake/${projectId}?episode_id=${episodeId}`)
+    const job = detail?.project?.job
+    const takes: any[] = detail?.takes || []
+    const relevantTakes = targetTakeIds?.length
+      ? takes.filter(t => targetTakeIds.includes(Number(t.id)))
+      : takes
+    const anyTakeRunning = relevantTakes.some(t => t.status === 'queued' || t.status === 'processing')
+    const jobRunning = job?.status === 'running'
+    if (!jobRunning && !anyTakeRunning) {
+      return detail
+    }
+  }
+  throw new Error(`等待复刻工作室任务超时（>${Math.round(timeoutMs / 1000)}s）`)
+}
+
+async function handleRemakeCommand(
+  client: StudioClient,
+  sub: string | undefined,
+  arg3: string | undefined,
+  flags: Record<string, string | boolean>,
+) {
+  if (sub === 'models') {
+    const list = await client.request<any>('GET', '/remake')
+    return {
+      director_models: list?.director_models || [],
+      video_models: list?.models || [],
+    }
+  }
+
+  if (sub === 'list') {
+    return await client.request('GET', '/remake')
+  }
+
+  if (sub === 'get') {
+    const projectId = Number(flagNum(flags, 'project') || arg3)
+    if (!projectId) throw new Error('请通过 --project <id> 指定复刻项目 ID')
+    const episodeId = flagNum(flags, 'episode')
+    return await client.request('GET', episodeId ? `/remake/${projectId}?episode_id=${episodeId}` : `/remake/${projectId}`)
+  }
+
+  if (sub === 'create') {
+    const title = flagStr(flags, 'title') || arg3
+    if (!title) throw new Error('请通过 --title <剧目名> 指定复刻剧目名称')
+    const body: Record<string, any> = {
+      title,
+      target_language: flagStr(flags, 'lang') || 'English',
+      target_locale: flagStr(flags, 'locale') || '欧美写实电影质感短剧',
+      director_model: flagStr(flags, 'director-model') || 'seed-2-2-turbo-261215',
+      video_model: flagStr(flags, 'video-model') || 'seedance-2-6-flash-261215',
+      audio_strategy: flagStr(flags, 'audio-strategy') || 'hybrid_native_spoken',
+      allow_privacy_fallback: false,
+    }
+    const style = flagStr(flags, 'scene-style')
+    if (style !== undefined) body.scene_style = style
+    const glossary = readGlossaryFlag(flags)
+    if (glossary !== undefined) body.glossary_text = glossary
+    const res = flagStr(flags, 'resolution')
+    if (res) body.settings = { resolution: res }
+    return await client.request('POST', '/remake', body)
+  }
+
+  if (sub === 'update') {
+    const projectId = Number(flagNum(flags, 'project') || arg3)
+    if (!projectId) throw new Error('请通过 --project <id> 指定复刻项目 ID')
+    const body: Record<string, any> = {}
+    if (flagStr(flags, 'title') !== undefined) body.title = flagStr(flags, 'title')
+    if (flagStr(flags, 'lang') !== undefined) body.target_language = flagStr(flags, 'lang')
+    if (flagStr(flags, 'locale') !== undefined) body.target_locale = flagStr(flags, 'locale')
+    if (flagStr(flags, 'scene-style') !== undefined) body.scene_style = flagStr(flags, 'scene-style')
+    if (flagStr(flags, 'director-model') !== undefined) body.director_model = flagStr(flags, 'director-model')
+    if (flagStr(flags, 'video-model') !== undefined) body.video_model = flagStr(flags, 'video-model')
+    if (flagStr(flags, 'audio-strategy') !== undefined) body.audio_strategy = flagStr(flags, 'audio-strategy')
+    const glossary = readGlossaryFlag(flags)
+    if (glossary !== undefined) body.glossary_text = glossary
+    const res = flagStr(flags, 'resolution')
+    const settingsJson = flagJson(flags, 'settings')
+    if (res || settingsJson) {
+      body.settings = { ...(settingsJson || {}), ...(res ? { resolution: res } : {}) }
+    }
+    return await client.request('PATCH', `/remake/${projectId}`, body)
+  }
+
+  if (sub === 'delete') {
+    const projectId = Number(flagNum(flags, 'project') || arg3)
+    if (!projectId) throw new Error('请通过 --project <id> 指定复刻项目 ID')
+    return await client.request('DELETE', `/remake/${projectId}`)
+  }
+
+  if (sub === 'cancel-job') {
+    const projectId = Number(flagNum(flags, 'project') || arg3)
+    if (!projectId) throw new Error('请通过 --project <id> 指定复刻项目 ID')
+    return await client.request('POST', `/remake/${projectId}/cancel-job`, {})
+  }
+
+  if (sub === 'memory') {
+    const projectId = Number(flagNum(flags, 'project') || arg3)
+    if (!projectId) throw new Error('请通过 --project <id> 指定复刻项目 ID')
+    const detail = await client.request<any>('GET', `/remake/${projectId}`)
+    const mem = detail?.project?.director_memory || null
+    const outPath = flagStr(flags, 'out')
+    if (outPath) {
+      const absOut = path.resolve(outPath)
+      fs.mkdirSync(path.dirname(absOut), { recursive: true })
+      fs.writeFileSync(absOut, JSON.stringify(mem, null, 2), 'utf-8')
+    }
+    return {
+      project_id: projectId,
+      director_model: detail?.project?.director_model,
+      memory_episodes: mem?.episodeLogs?.length || 0,
+      saved_to: outPath ? path.resolve(outPath) : null,
+      director_memory: mem,
+    }
+  }
+
+  if (sub === 'upload-episode') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const filePath = flagStr(flags, 'file') || arg3
+    if (!projectId || !filePath) throw new Error('请提供 --project <id> 与 --file <mp4Path>')
+    const abs = path.resolve(filePath)
+    if (!fs.existsSync(abs)) throw new Error(`原片视频不存在: ${abs}`)
+    const qs = new URLSearchParams()
+    const epNo = flagNum(flags, 'episode-no')
+    const title = flagStr(flags, 'title')
+    if (epNo) qs.set('episode_no', String(epNo))
+    if (title) qs.set('title', title)
+    const apiPath = `/remake/${projectId}/episodes${qs.size ? `?${qs.toString()}` : ''}`
+    return await client.uploadMultipartFile(apiPath, abs, 'video', 600_000)
+  }
+
+  if (sub === 'delete-episode') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode') || arg3)
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    return await client.request('DELETE', `/remake/${projectId}/episodes/${episodeId}`)
+  }
+
+  if (sub === 'upload-audio') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode'))
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    const body: Record<string, any> = {}
+    if (flagStr(flags, 'dub')) body.dubbed_audio_path = path.resolve(flagStr(flags, 'dub')!)
+    if (flagStr(flags, 'dry-vocal')) body.dry_vocal_path = path.resolve(flagStr(flags, 'dry-vocal')!)
+    if (flagStr(flags, 'bgm')) body.bgm_audio_path = path.resolve(flagStr(flags, 'bgm')!)
+    if (flagStr(flags, 'srt')) body.srt_path = path.resolve(flagStr(flags, 'srt')!)
+    if (!Object.keys(body).length) throw new Error('请至少提供 --dub / --dry-vocal / --bgm / --srt 之一')
+    return await client.request('POST', `/remake/${projectId}/episodes/${episodeId}/audio`, body)
+  }
+
+  if (sub === 'dub') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode') || arg3)
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    const sync = !flagBool(flags, 'async')
+    return await client.request('POST', `/remake/${projectId}/episodes/${episodeId}/dub`, { sync }, 600_000)
+  }
+
+  if (sub === 'analyze') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode') || arg3)
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    const sync = !flagBool(flags, 'async')
+    const body: Record<string, any> = {
+      sync,
+      force_retranscribe: flagBool(flags, 'force-retranscribe'),
+    }
+    const dm = flagStr(flags, 'director-model')
+    if (dm) body.director_model = dm
+    return await client.request('POST', `/remake/${projectId}/episodes/${episodeId}/analyze`, body, 600_000)
+  }
+
+  if (sub === 'prepare-assets') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode') || arg3)
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    const sync = !flagBool(flags, 'async')
+    return await client.request('POST', `/remake/${projectId}/episodes/${episodeId}/prepare-assets`, { sync }, 600_000)
+  }
+
+  if (sub === 'recompile') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode') || arg3)
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    return await client.request('POST', `/remake/${projectId}/episodes/${episodeId}/recompile-prompts`, {}, 120_000)
+  }
+
+  if (sub === 'prompts') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode') || arg3)
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    const md = await client.requestText('GET', `/remake/${projectId}/episodes/${episodeId}/prompts.md`, 60_000)
+    const outPath = flagStr(flags, 'out')
+    if (outPath) {
+      const absOut = path.resolve(outPath)
+      fs.mkdirSync(path.dirname(absOut), { recursive: true })
+      fs.writeFileSync(absOut, md, 'utf-8')
+    }
+    return {
+      project_id: projectId,
+      episode_id: episodeId,
+      chars: md.length,
+      saved_to: outPath ? path.resolve(outPath) : null,
+      markdown: outPath ? undefined : md,
+    }
+  }
+
+  if (sub === 'bind-character') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const cid = Number(flagNum(flags, 'character') || arg3)
+    if (!projectId || !cid) throw new Error('请提供 --project <id> 与 --character <cid>')
+    const body: Record<string, any> = {}
+    const assetId = flagNum(flags, 'asset')
+    if (assetId !== undefined) body.cast_asset_id = assetId
+    if (flagStr(flags, 'name') !== undefined) body.name = flagStr(flags, 'name')
+    if (flagStr(flags, 'speaker-label') !== undefined) body.speaker_label = flagStr(flags, 'speaker-label')
+    if (flagStr(flags, 'gender') !== undefined) body.gender = flagStr(flags, 'gender')
+    if (flagStr(flags, 'locator') !== undefined) body.original_visual_locator = flagStr(flags, 'locator')
+    if (flagBool(flags, 'keep-voice')) body.keep_existing_voice = true
+    return await client.request('PATCH', `/remake/${projectId}/characters/${cid}`, body)
+  }
+
+  if (sub === 'bind-voice') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const cid = Number(flagNum(flags, 'character') || arg3)
+    const filePath = flagStr(flags, 'file')
+    if (!projectId || !cid || !filePath) throw new Error('请提供 --project <id>、--character <cid> 与 --file <audioPath>')
+    const abs = path.resolve(filePath)
+    if (!fs.existsSync(abs)) throw new Error(`样音文件不存在: ${abs}`)
+    return await client.uploadMultipartFile(`/remake/${projectId}/characters/${cid}/voice`, abs, 'file')
+  }
+
+  if (sub === 'bind-look') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const cid = Number(flagNum(flags, 'character'))
+    const lookId = flagStr(flags, 'look-id') || arg3
+    if (!projectId || !cid || !lookId) throw new Error('请提供 --project <id>、--character <cid> 与 --look-id <lookId>')
+    const filePath = flagStr(flags, 'file')
+    if (filePath) {
+      const abs = path.resolve(filePath)
+      if (!fs.existsSync(abs)) throw new Error(`定妆图不存在: ${abs}`)
+      const url = `${client.baseUrl}/api/v1/remake/${projectId}/characters/${cid}/looks`
+      const form = new FormData()
+      form.append('file', await fs.openAsBlob(abs), path.basename(abs))
+      form.append('look_id', lookId)
+      if (flagStr(flags, 'label')) form.append('label', flagStr(flags, 'label')!)
+      if (flagStr(flags, 'outfit-desc')) form.append('outfit_desc', flagStr(flags, 'outfit-desc')!)
+      if (flagNum(flags, 'episode-no')) form.append('episode_no', String(flagNum(flags, 'episode-no')))
+      const resp = await fetch(url, { method: 'POST', headers: client.headers(false), body: form, signal: AbortSignal.timeout(120_000) })
+      const text = await resp.text()
+      let json: any = null
+      try { json = JSON.parse(text) } catch {}
+      if (!resp.ok) throw new ApiError(json?.message || json?.error || text.slice(0, 300), resp.status, json)
+      return json && typeof json === 'object' && 'data' in json ? json.data : json
+    }
+    const body: Record<string, any> = {
+      look_id: lookId,
+      label: flagStr(flags, 'label') || lookId,
+      episode_no: flagNum(flags, 'episode-no') || 1,
+    }
+    const assetId = flagNum(flags, 'asset')
+    if (assetId) body.cast_asset_id = assetId
+    if (flagStr(flags, 'outfit-desc') !== undefined) body.outfit_desc = flagStr(flags, 'outfit-desc')
+    if (flagStr(flags, 'explicit-outfit') !== undefined) body.explicit_outfit_override = flagStr(flags, 'explicit-outfit')
+    if (flagBool(flags, 'prefer-body-outfit')) body.prefer_body_outfit = true
+    if (flagStr(flags, 'source-ref') !== undefined) body.source_ref_path = flagStr(flags, 'source-ref')
+    return await client.request('POST', `/remake/${projectId}/characters/${cid}/looks`, body, 240_000)
+  }
+
+  if (sub === 'bind-scene') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const sid = Number(flagNum(flags, 'scene') || arg3)
+    if (!projectId || !sid) throw new Error('请提供 --project <id> 与 --scene <sid>')
+    const patchBody: Record<string, any> = {}
+    if (flagStr(flags, 'name') !== undefined) patchBody.name = flagStr(flags, 'name')
+    if (flagStr(flags, 'lighting-mood') !== undefined) patchBody.lighting_mood = flagStr(flags, 'lighting-mood')
+    if (flagStr(flags, 'en-prompt') !== undefined) patchBody.en_prompt = flagStr(flags, 'en-prompt')
+    let latest: any = null
+    if (Object.keys(patchBody).length) {
+      latest = await client.request('PATCH', `/remake/${projectId}/scenes/${sid}`, patchBody)
+    }
+    const filePath = flagStr(flags, 'file')
+    const assetId = flagNum(flags, 'asset')
+    if (filePath) {
+      const abs = path.resolve(filePath)
+      if (!fs.existsSync(abs)) throw new Error(`场景母版图不存在: ${abs}`)
+      return await client.uploadMultipartFile(`/remake/${projectId}/scenes/${sid}/master`, abs, 'file')
+    }
+    if (assetId) {
+      return await client.request('POST', `/remake/${projectId}/scenes/${sid}/master`, { cast_asset_id: assetId })
+    }
+    if (flagBool(flags, 'generate')) {
+      return await client.request('POST', `/remake/${projectId}/scenes/${sid}/master`, {}, 240_000)
+    }
+    return latest || { scene_id: sid, updated: false }
+  }
+
+  if (sub === 'create-prop') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const name = flagStr(flags, 'name') || arg3
+    if (!projectId || !name) throw new Error('请提供 --project <id> 与 --name <道具名>')
+    return await client.request('POST', `/remake/${projectId}/props`, {
+      name,
+      prop_key: flagStr(flags, 'prop-key') || undefined,
+      category: flagStr(flags, 'category') || 'prop',
+      description: flagStr(flags, 'description') || '',
+      state_notes: flagStr(flags, 'state-notes') || '',
+      first_episode_no: flagNum(flags, 'episode-no') || 1,
+    })
+  }
+
+  if (sub === 'bind-prop') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const pid = Number(flagNum(flags, 'prop') || arg3)
+    if (!projectId || !pid) throw new Error('请提供 --project <id> 与 --prop <pid>')
+    const patchBody: Record<string, any> = {}
+    if (flagStr(flags, 'name') !== undefined) patchBody.name = flagStr(flags, 'name')
+    if (flagStr(flags, 'description') !== undefined) patchBody.description = flagStr(flags, 'description')
+    if (flagStr(flags, 'state-notes') !== undefined) patchBody.state_notes = flagStr(flags, 'state-notes')
+    if (flagStr(flags, 'category') !== undefined) patchBody.category = flagStr(flags, 'category')
+    let latest: any = null
+    if (Object.keys(patchBody).length) {
+      latest = await client.request('PATCH', `/remake/${projectId}/props/${pid}`, patchBody)
+    }
+    const filePath = flagStr(flags, 'file')
+    const assetId = flagNum(flags, 'asset')
+    if (filePath) {
+      const abs = path.resolve(filePath)
+      if (!fs.existsSync(abs)) throw new Error(`道具参考图不存在: ${abs}`)
+      return await client.uploadMultipartFile(`/remake/${projectId}/props/${pid}/master`, abs, 'file')
+    }
+    if (assetId) {
+      return await client.request('POST', `/remake/${projectId}/props/${pid}/master`, { cast_asset_id: assetId })
+    }
+    if (flagBool(flags, 'generate')) {
+      return await client.request('POST', `/remake/${projectId}/props/${pid}/master`, {}, 240_000)
+    }
+    return latest || { prop_id: pid, updated: false }
+  }
+
+  if (sub === 'update-segment') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const segId = Number(flagNum(flags, 'segment') || arg3)
+    if (!projectId || !segId) throw new Error('请提供 --project <id> 与 --segment <segId>')
+    const extra = flagJson(flags, 'data') || {}
+    const body: Record<string, any> = { ...extra }
+    if (flagStr(flags, 'audio-mode') !== undefined) body.audio_mode = flagStr(flags, 'audio-mode')
+    if (flagStr(flags, 'reference-mode') !== undefined) body.reference_mode = flagStr(flags, 'reference-mode')
+    if (flagNum(flags, 'primary-scene') !== undefined) body.primary_scene_id = flagNum(flags, 'primary-scene')
+    if (flagNum(flags, 'secondary-scene') !== undefined) {
+      const v = flagNum(flags, 'secondary-scene')!
+      body.secondary_scene_id = v > 0 ? v : null
+    }
+    if (flagStr(flags, 'prompt-override') !== undefined) body.prompt_override = flagStr(flags, 'prompt-override')
+    return await client.request('PATCH', `/remake/${projectId}/segments/${segId}`, body)
+  }
+
+  if (sub === 'generate') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode'))
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    const segIds = parseNumberList(flagStr(flags, 'segments'))
+    const body: Record<string, any> = {
+      ...(segIds?.length ? { segment_ids: segIds } : {}),
+    }
+    if (flagStr(flags, 'video-model')) body.video_model = flagStr(flags, 'video-model')
+    if (flagStr(flags, 'mode') || flagStr(flags, 'reference-mode')) {
+      body.reference_mode = flagStr(flags, 'reference-mode') || flagStr(flags, 'mode')
+    }
+    const res = await client.request<any>('POST', `/remake/${projectId}/episodes/${episodeId}/generate`, body)
+    if (flagBool(flags, 'wait')) {
+      const detail = await waitForRemakeJobOrTakes(client, projectId, episodeId)
+      return { submitted: res, episode: detail?.active_episode, takes: detail?.takes || [] }
+    }
+    return res
+  }
+
+  if (sub === 'reroll') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const segId = Number(flagNum(flags, 'segment') || arg3)
+    if (!projectId || !segId) throw new Error('请提供 --project <id> 与 --segment <segId>')
+    const body: Record<string, any> = {}
+    if (flagStr(flags, 'video-model')) body.video_model = flagStr(flags, 'video-model')
+    if (flagStr(flags, 'mode') || flagStr(flags, 'reference-mode')) {
+      body.reference_mode = flagStr(flags, 'reference-mode') || flagStr(flags, 'mode')
+    }
+    if (flagStr(flags, 'prompt-override')) body.prompt_override = flagStr(flags, 'prompt-override')
+    if (flagStr(flags, 'prompt-append')) body.prompt_append = flagStr(flags, 'prompt-append')
+    if (flagStr(flags, 'retry-hint')) body.retry_hint = flagStr(flags, 'retry-hint')
+    const res = await client.request<any>('POST', `/remake/${projectId}/segments/${segId}/reroll`, body)
+    const firstTakeId = Number(res?.queued?.[0]?.takeId || res?.queued?.[0]?.take_id || res?.take_id || 0)
+    if (flagBool(flags, 'wait') && firstTakeId > 0) {
+      let epId = flagNum(flags, 'episode')
+      if (!epId) {
+        const projDetail = await client.request<any>('GET', `/remake/${projectId}`)
+        for (const ep of (projDetail?.episodes || [])) {
+          const epDetail = await client.request<any>('GET', `/remake/${projectId}?episode_id=${ep.id}`)
+          if ((epDetail?.segments || []).some((s: any) => Number(s.id) === segId)) {
+            epId = Number(ep.id)
+            break
+          }
+        }
+      }
+      if (epId) {
+        const detail = await waitForRemakeJobOrTakes(client, projectId, epId, [firstTakeId])
+        return { submitted: res, take: (detail?.takes || []).find((t: any) => Number(t.id) === firstTakeId) || null }
+      }
+    }
+    return res
+  }
+
+  if (sub === 'adopt-take') {
+    const tid = Number(flagNum(flags, 'take') || arg3)
+    if (!tid) throw new Error('请提供 --take <takeId>')
+    return await client.request('POST', `/remake/takes/${tid}/adopt`, {})
+  }
+
+  if (sub === 'audio-choice') {
+    const tid = Number(flagNum(flags, 'take') || arg3)
+    const choice = flagStr(flags, 'choice')
+    if (!tid || !choice) throw new Error('请提供 --take <takeId> 与 --choice native|external_dub')
+    return await client.request('PATCH', `/remake/takes/${tid}/audio-choice`, { audio_track_choice: choice })
+  }
+
+  if (sub === 'qa-take') {
+    const tid = Number(flagNum(flags, 'take') || arg3)
+    if (!tid) throw new Error('请提供 --take <takeId>')
+    const body: Record<string, any> = {}
+    if (flagBool(flags, 'no-visual')) body.visual = false
+    if (flagBool(flags, 'no-audio')) body.audio = false
+    return await client.request('POST', `/remake/takes/${tid}/qa`, body, 180_000)
+  }
+
+  if (sub === 'export') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode') || arg3)
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    const res = await client.request<any>('POST', `/remake/${projectId}/episodes/${episodeId}/export`, {
+      burn_subtitles: flagBool(flags, 'burn-subtitles'),
+    }, 600_000)
+    const exportRel = res?.exportPath || res?.export_path
+    const srtRel = res?.exportSrtPath || res?.export_srt_path
+    const outMp4 = flagStr(flags, 'out')
+    if (outMp4 && exportRel) {
+      await client.downloadStaticFile(exportRel, path.resolve(outMp4))
+    }
+    const srtOut = flagStr(flags, 'srt-out')
+    if (srtOut && srtRel) {
+      await client.downloadStaticFile(srtRel, path.resolve(srtOut))
+    }
+    const bundleOut = flagStr(flags, 'bundle-out')
+    if (bundleOut) {
+      const url = `${client.baseUrl}/api/v1/remake/${projectId}/episodes/${episodeId}/bundle.zip`
+      const resp = await fetch(url, { headers: client.headers(false), signal: AbortSignal.timeout(300_000) })
+      if (!resp.ok) throw new ApiError(`下载资产包失败 (${resp.status})`, resp.status)
+      const absZip = path.resolve(bundleOut)
+      fs.mkdirSync(path.dirname(absZip), { recursive: true })
+      fs.writeFileSync(absZip, Buffer.from(await resp.arrayBuffer()))
+    }
+    return {
+      ...res,
+      exported_to: outMp4 && exportRel ? path.resolve(outMp4) : null,
+      srt_exported_to: srtOut && srtRel ? path.resolve(srtOut) : null,
+      bundle_saved_to: bundleOut ? path.resolve(bundleOut) : null,
+    }
+  }
+
+  throw new Error(
+    `未知 remake 子命令: ${sub}（支持 models | list | get | create | update | delete | cancel-job | memory | upload-episode | delete-episode | upload-audio | dub | analyze | prepare-assets | recompile | prompts | bind-character | bind-voice | bind-look | bind-scene | create-prop | bind-prop | update-segment | generate | reroll | adopt-take | audio-choice | qa-take | export）`,
+  )
+}
+
 function printHelp() {
   console.log(`Tuotu Drama Studio CLI (pds)
 
@@ -2487,6 +3117,30 @@ function printHelp() {
   translate export --project <id> --dub <dubId> [--out <mp4>] [--srt-out <srt>] [--source-srt-out <srt>] [--ass-out <ass>] [--track target|source|bilingual] [--wait]
   translate run --file <mp4Path> --lang en[,es,ja] [--model dramadub|doubao-seed-audio-1-5-261128] [--channel direct|relay] [--erase off|smart_stroke|sttn_ai|auto] [--subtitle-mode target_only|bilingual|off] [--preset comic_cinema] [--scale 0.85] [--margin-v 15.5] [--out-dir <dir>]
                                                一步视频翻译配音 + 可选硬字幕擦除（默认 off，可选路线 A/B） + 烧录成片 MP4 & SRT/ASS 字幕导出
+  cast-assets list [--role <r>] [--series <s>] [--q <kw>]
+                                               查询独立资产库（演员多造型/场景/道具/样音/选角阵容）
+  cast-assets import-dir --dir <absDir> [--metadata <json>] [--force]
+                                               批量从本地目录导入演员、场景、道具参考图与样音入库
+  cast-assets create --file <imgPath> --name <n> [--en-name ...] [--role ...] [--gender ...] [--series ...] [--appearance "..."] [--outfit "..."] [--voice <audioPath>]
+  cast-assets update <assetId> [--name ...] [--appearance "..."] [--outfit "..."] | bind-voice <assetId> --file <audioPath> | delete <assetId>
+  cast-assets lineup-create --name <n> [--description "..."] --asset-ids 26,27,13
+  remake models                                查看复刻工作室支持的 4 款全模态拉片导演模型与全部视频编辑模型
+  remake list | get --project <id> [--episode <eid>] | create --title <t> [--director-model seed-2-2-turbo-261215|coze-2-2-turbo|qwen3.8-omni-flash|qwen3.5-omni-plus] [--video-model seedance-2-6-flash-261215] [--resolution 480p] [--glossary-file <txt>] | update --project <id> [...] | delete --project <id>
+  remake memory --project <id> [--out <director_memory.json>]
+                                               读取或导出复刻剧目的跨集拉片导演记忆（主线/人物/多造型/场景/道具演进/逐集衔接判定）
+  remake upload-episode --project <id> --file <mp4Path> [--episode-no <n>] [--title <t>]
+  remake upload-audio --project <id> --episode <eid> [--dub <mp3>] [--dry-vocal <wav>] [--bgm <mp3>] [--srt <srt>] | dub --project <id> --episode <eid>
+  remake analyze --project <id> --episode <eid> [--director-model <m>] [--force-retranscribe] [--async]
+                                               按集串行执行全模态拉片（细粒度对白避让分段 + 跨集衔接判定 + 导演记忆更新 + 1:1 槽位提示词编译）
+  remake prepare-assets --project <id> --episode <eid> | recompile --project <id> --episode <eid> | prompts --project <id> --episode <eid> [--out <prompts.md>]
+  remake bind-character --project <id> --character <cid> --asset <castAssetId> [--speaker-label <k>] | bind-voice --project <id> --character <cid> --file <audioPath>
+  remake bind-look --project <id> --character <cid> --look-id <id> [--asset <castAssetId> | --file <imgPath> | --generate] [--explicit-outfit "..."]
+  remake bind-scene --project <id> --scene <sid> [--name ...] [--en-prompt "..."] [--asset <castAssetId> | --file <imgPath> | --generate]
+  remake bind-prop --project <id> --prop <pid> [--name ...] [--state-notes "..."] [--asset <castAssetId> | --file <imgPath> | --generate]
+  remake update-segment --project <id> --segment <segId> [--audio-mode native_spoken|external_dub_os] [--reference-mode edit|reference] [--primary-scene <sid>] [--secondary-scene <sid>] [--prompt-override "..."]
+  remake generate --project <id> --episode <eid> [--segments 1,2] [--video-model <m>] [--reference-mode edit|reference] [--wait] | reroll --project <id> --segment <segId> [--episode <eid>] [--mode edit|reference] [--prompt-append "..."] [--wait]
+                                               所选模型直出（绝不自动降级，默认 480p；仅在用户确认提示词并要求渲染时调用）
+  remake adopt-take --take <tid> | audio-choice --take <tid> --choice native|external_dub | qa-take --take <tid> [--no-visual] [--no-audio] | export --project <id> --episode <eid> [--burn-subtitles] [--out <mp4>] [--srt-out <srt>] [--bundle-out <zip>]
   pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]
 `)
 }
@@ -3713,6 +4367,10 @@ async function main() {
     output = await handleAudioCommand(client, sub, arg3, flags)
   } else if (cmd === 'translate' || cmd === 'video-translate') {
     output = await handleTranslateCommand(client, sub, arg3, flags)
+  } else if (cmd === 'cast-assets' || cmd === 'cast') {
+    output = await handleCastAssetsCommand(client, sub, arg3, flags)
+  } else if (cmd === 'remake') {
+    output = await handleRemakeCommand(client, sub, arg3, flags)
   } else if (cmd === 'pipeline' && sub === 'run') {
     const epId = flagNum(flags, 'episode') || Number(arg3)
     output = await handlePipelineRun(client, epId, flags)

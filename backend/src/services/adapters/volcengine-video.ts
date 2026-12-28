@@ -17,8 +17,8 @@ import type {
 } from './types'
 import { joinProviderUrl } from './url'
 
-/** 支持 Seedance 2.0 与 2.5 系列（前缀匹配，兼容后续日期变体） */
-const SEEDANCE2_MODEL_PREFIXES = ['doubao-seedance-2-0', 'doubao-seedance-2-5'] as const
+/** 支持 Seedance 2.0 / 2.5 / 2.6 系列（前缀匹配，兼容后续日期变体） */
+const SEEDANCE2_MODEL_PREFIXES = ['doubao-seedance-2-0', 'doubao-seedance-2-5', 'doubao-seedance-2-6'] as const
 const DEFAULT_MODEL = 'doubao-seedance-2-5-flash-261115'
 
 function isSupportedSeedanceModel(model: string): boolean {
@@ -26,7 +26,7 @@ function isSupportedSeedanceModel(model: string): boolean {
 }
 
 function isSeedance25Model(model: string): boolean {
-  return model.startsWith('doubao-seedance-2-5')
+  return model.startsWith('doubao-seedance-2-5') || model.startsWith('doubao-seedance-2-6')
 }
 
 /** 多模态参考素材上限：图片 9、视频 3、音频 3 */
@@ -48,7 +48,7 @@ export class VolcEngineVideoAdapter implements VideoProviderAdapter {
   buildGenerateRequest(config: AIConfig, record: VideoGenerationRecord): ProviderRequest {
     const model = record.model || config.model || DEFAULT_MODEL
     if (!isSupportedSeedanceModel(model)) {
-      throw new Error(`仅支持 Seedance 2.0 / 2.5 系列模型（doubao-seedance-2-0-* / doubao-seedance-2-5-*），当前: ${model}`)
+      throw new Error(`仅支持 Seedance 2.0 / 2.5 / 2.6 系列模型（doubao-seedance-2-0-* / doubao-seedance-2-5-* / doubao-seedance-2-6-*），当前: ${model}`)
     }
     const is25 = isSeedance25Model(model)
 

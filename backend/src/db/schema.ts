@@ -453,6 +453,11 @@ export const replaceEpisodes = sqliteTable('replace_episodes', {
   subtitleEraseJson: text('subtitle_erase_json'),
   glossaryJson: text('glossary_json'),
   audioContextJson: text('audio_context_json'),
+  dubbedAudioPath: text('dubbed_audio_path'),
+  dryVocalPath: text('dry_vocal_path'),
+  bgmAudioPath: text('bgm_audio_path'),
+  dubCuesJson: text('dub_cues_json'),
+  episodeGenreAndTone: text('episode_genre_and_tone'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 })
@@ -471,6 +476,11 @@ export const replaceSegments = sqliteTable('replace_segments', {
   subShotsJson: text('sub_shots_json'),
   bindingsJson: text('bindings_json'),
   itemBindingsJson: text('item_bindings_json'),
+  directorPlanJson: text('director_plan_json'),
+  openingAnchorPath: text('opening_anchor_path'),
+  openingAnchorTaskId: integer('opening_anchor_task_id'),
+  compiledPromptOverride: text('compiled_prompt_override'),
+  sceneGroupsJson: text('scene_groups_json'),
   promptExtra: text('prompt_extra'),
   skipKeyframe: integer('skip_keyframe', { mode: 'boolean' }).default(false),
   adoptedKeyframeTakeId: integer('adopted_keyframe_take_id'),
@@ -492,8 +502,13 @@ export const replaceCharacters = sqliteTable('replace_characters', {
   replaceMode: text('replace_mode').default('replace_actor'), // 'replace_actor' | 'wardrobe_only' | 'keep'
   targetImagePath: text('target_image_path'),
   targetDescription: text('target_description'),
-  targetOrigin: text('target_origin'), // 'upload' | 'generated' | 'library'
+  targetOrigin: text('target_origin'), // 'upload' | 'generated' | 'library' | 'cast_asset'
   libraryCharacterId: integer('library_character_id'),
+  castAssetId: integer('cast_asset_id'),
+  gender: text('gender').default('unknown'), // 'male' | 'female' | 'unknown'
+  speakerLabel: text('speaker_label'),
+  voiceAudioPath: text('voice_audio_path'),
+  lookSheetsJson: text('look_sheets_json'),
   targetTaskId: integer('target_task_id'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
@@ -504,8 +519,9 @@ export const replaceScenes = sqliteTable('replace_scenes', {
   projectId: integer('project_id').notNull(),
   name: text('name').notNull(),
   thumbPath: text('thumb_path'),
+  sourceWideFramePath: text('source_wide_frame_path'),
   originalDescription: text('original_description'),
-  replaceEnabled: integer('replace_enabled', { mode: 'boolean' }).default(false),
+  replaceEnabled: integer('replace_enabled', { mode: 'boolean' }).default(true),
   targetImagePath: text('target_image_path'),
   targetDescription: text('target_description'),
   targetOrigin: text('target_origin'), // 'upload' | 'generated' | 'library'
@@ -576,6 +592,196 @@ export const replaceDubs = sqliteTable('replace_dubs', {
   assPath: text('ass_path'),
   upstreamTaskId: text('upstream_task_id'),
   durationMs: integer('duration_ms'),
+  errorMsg: text('error_msg'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+// 独立人物资产库（演职员表 / 选角库，供视觉替换与原创短剧全局复用）
+export const castAssets = sqliteTable('cast_assets', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  sourceKey: text('source_key').unique(),
+  role: text('role').notNull().default('未分类'),
+  name: text('name').notNull(),
+  enName: text('en_name').default(''),
+  series: text('series').default('通用'),
+  ageRange: text('age_range').default('未知'),
+  gender: text('gender').default('未知'),
+  variantGroup: text('variant_group').default(''),
+  variantLabel: text('variant_label').default(''),
+  tagsJson: text('tags_json').default('[]'),
+  appearance: text('appearance').default(''),
+  outfit: text('outfit').default(''),
+  notes: text('notes').default(''),
+  favorite: integer('favorite', { mode: 'boolean' }).default(false),
+  headshotPos: text('headshot_pos').default('79% 18%'),
+  imagePath: text('image_path').notNull(),
+  voiceAudioPath: text('voice_audio_path'),
+  width: integer('width').default(0),
+  height: integer('height').default(0),
+  sizeBytes: integer('size_bytes').default(0),
+  ext: text('ext').default('PNG'),
+  sourceAbsPath: text('source_abs_path'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const castLineups = sqliteTable('cast_lineups', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  slug: text('slug').unique(),
+  name: text('name').notNull(),
+  description: text('description').default(''),
+  assetIdsJson: text('asset_ids_json').notNull().default('[]'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+// ─── 复刻工作室（视频编辑本土化翻拍 · 跨集服饰/场景/道具/音色资产圣经） ───
+
+export const remakeProjects = sqliteTable('remake_projects', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  title: text('title').notNull(),
+  targetLanguage: text('target_language').notNull().default('English'),
+  targetLocale: text('target_locale').notNull().default('欧美写实电影质感短剧'),
+  sceneStyle: text('scene_style').default(''),
+  videoModel: text('video_model').notNull().default('seedance-2-0-fast-260128'),
+  directorModel: text('director_model').notNull().default('seed-2-2-turbo-261215'), // 全模态拉片导演模型：seed-2-2-turbo-261215 | coze-2-2-turbo | qwen3.8-omni-flash | qwen3.5-omni-plus
+  allowPrivacyFallback: integer('allow_privacy_fallback', { mode: 'boolean' }).notNull().default(false),
+  audioStrategy: text('audio_strategy').notNull().default('hybrid_native_spoken'), // 'hybrid_native_spoken' | 'native_all' | 'external_dub_all'
+  glossaryText: text('glossary_text').default(''),
+  directorMemoryJson: text('director_memory_json'), // 拉片导演对整部剧的持久跨集记忆（人物/造型/场景/道具/逐集衔接时间轴）
+  settingsJson: text('settings_json'),
+  jobJson: text('job_json'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const remakeEpisodes = sqliteTable('remake_episodes', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  episodeNo: integer('episode_no').notNull().default(1),
+  title: text('title').notNull(),
+  sourceVideoPath: text('source_video_path'),
+  posterPath: text('poster_path'),
+  durationSec: real('duration_sec'),
+  width: integer('width'),
+  height: integer('height'),
+  fps: real('fps'),
+  aspectRatio: text('aspect_ratio'),
+  dubbedAudioPath: text('dubbed_audio_path'),
+  dryVocalPath: text('dry_vocal_path'),
+  bgmAudioPath: text('bgm_audio_path'),
+  dubCuesJson: text('dub_cues_json'),
+  episodeGenreAndTone: text('episode_genre_and_tone'),
+  continuityLedgerJson: text('continuity_ledger_json'), // 跨集连续状态账本（伤痕/服装/损毁道具）
+  continuityLinkJson: text('continuity_link_json'), // 本集与前序集的衔接判定（seamless_continuation / scene_cut_non_contiguous / flashback_or_mixed）
+  directorModelUsed: text('director_model_used'), // 本集拉片实际使用的全模态导演模型
+  lastFramePath: text('last_frame_path'), // 本集尾帧（供下一集首段连贯参照）
+  exportPath: text('export_path'),
+  exportSrtPath: text('export_srt_path'),
+  status: text('status').notNull().default('draft'), // 'draft' | 'analyzed' | 'ready' | 'rendering' | 'exported'
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const remakeCharacters = sqliteTable('remake_characters', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  charKey: text('char_key').notNull(), // e.g. 'elena', 'pearl'
+  name: text('name').notNull(),
+  speakerLabel: text('speaker_label'),
+  gender: text('gender').default('unknown'), // 'male' | 'female' | 'unknown'
+  castAssetId: integer('cast_asset_id'), // 关联 /assets 独立演员库
+  originalVisualLocator: text('original_visual_locator').default(''),
+  sourceThumbPath: text('source_thumb_path'),
+  baseImagePath: text('base_image_path'), // 演员资产库基础定妆照
+  voiceSamplePath: text('voice_sample_path'), // 3-6s 纯净单人音色样音（跨集复用）
+  lookSheetsJson: text('look_sheets_json').default('[]'), // 跨集多造型定妆照数组 [{ lookId, label, sceneTags, outfitDesc, sourceRefPath, imagePath, createdInEpisodeNo }]
+  firstEpisodeNo: integer('first_episode_no').notNull().default(1),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const remakeScenes = sqliteTable('remake_scenes', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  sceneKey: text('scene_key').notNull(), // e.g. 'scene_ocean_underwater'
+  name: text('name').notNull(),
+  lightingMood: text('lighting_mood').default(''),
+  sourceAnchorPath: text('source_anchor_path'), // 原片宽景锚点帧（跨集 VLM 匹配用）
+  masterImagePath: text('master_image_path'), // 本土化欧美场景母版（跨集锁定复用）
+  enPrompt: text('en_prompt').default(''),
+  isCloseupOnly: integer('is_closeup_only', { mode: 'boolean' }).default(false),
+  firstEpisodeNo: integer('first_episode_no').notNull().default(1),
+  usedEpisodesJson: text('used_episodes_json').default('[]'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const remakeProps = sqliteTable('remake_props', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  propKey: text('prop_key').notNull(), // e.g. 'prop_surfboard'
+  name: text('name').notNull(),
+  category: text('category').notNull().default('prop'), // 'prop' | 'vehicle' | 'creature' | 'injury_state'
+  description: text('description').default(''),
+  sourceCropPath: text('source_crop_path'),
+  masterImagePath: text('master_image_path'), // 白底标准道具参考图（跨集锁定）
+  stateNotes: text('state_notes').default(''),
+  firstEpisodeNo: integer('first_episode_no').notNull().default(1),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const remakeSegments = sqliteTable('remake_segments', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  episodeId: integer('episode_id').notNull(),
+  segmentIndex: integer('segment_index').notNull(), // 1-based
+  startSec: real('start_sec').notNull(),
+  endSec: real('end_sec').notNull(),
+  durationSec: real('duration_sec').notNull(),
+  primarySceneId: integer('primary_scene_id'),
+  secondarySceneId: integer('secondary_scene_id'),
+  sourceClipPath: text('source_clip_path'), // 静音 -an 原片切片（供视频编辑避免音轨打架）
+  sourceDubClipPath: text('source_dub_clip_path'), // 本段外部配音切片（供 OS / 回退使用）
+  contactSheetPath: text('contact_sheet_path'),
+  subShotsJson: text('sub_shots_json').default('[]'),
+  activeCharactersJson: text('active_characters_json').default('[]'), // [{ characterId, lookId, originalLocator }]
+  activePropIdsJson: text('active_prop_ids_json').default('[]'),
+  dialogueLinesJson: text('dialogue_lines_json').default('[]'), // [{ id, startSec, endSec, speaker, mode, visibility, visibleSpeakerCharId, sourceText, targetText, isochronicText, emotion }]
+  directorPlanJson: text('director_plan_json'),
+  audioMode: text('audio_mode').notNull().default('external_dub_os'), // 'native_spoken' | 'external_dub_os'
+  compiledPrompt: text('compiled_prompt'),
+  compiledInputsJson: text('compiled_inputs_json'), // 与提示词 1:1 对照的参考图/视频/音频槽位清单及缺失资产告警
+  promptOverride: text('prompt_override'),
+  adoptedTakeId: integer('adopted_take_id'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const remakeTakes = sqliteTable('remake_takes', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id').notNull(),
+  episodeId: integer('episode_id').notNull(),
+  segmentId: integer('segment_id').notNull(),
+  sysTaskId: integer('sys_task_id'),
+  videoModelRequested: text('video_model_requested').notNull().default('seedance-2-0-fast-260128'),
+  videoModelActual: text('video_model_actual'),
+  referenceModeActual: text('reference_mode_actual').notNull().default('edit'), // 'edit' | 'reference'
+  fallbackReason: text('fallback_reason').default(''),
+  attemptNo: integer('attempt_no').notNull().default(1),
+  status: text('status').notNull().default('queued'), // 'queued' | 'processing' | 'completed' | 'failed'
+  prompt: text('prompt'),
+  refImagesJson: text('ref_images_json').default('[]'),
+  refVideoPath: text('ref_video_path'),
+  refAudiosJson: text('ref_audios_json').default('[]'),
+  rawVideoPath: text('raw_video_path'),
+  normVideoPath: text('norm_video_path'),
+  actualDurationSec: real('actual_duration_sec'),
+  visualQaJson: text('visual_qa_json'),
+  audioQaJson: text('audio_qa_json'), // Whisper/多模态原生英文语音听审 WER 报告
+  audioTrackChoice: text('audio_track_choice').notNull().default('native'), // 'native' | 'external_dub'
   errorMsg: text('error_msg'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),

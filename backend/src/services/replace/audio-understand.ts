@@ -356,14 +356,14 @@ function buildAudioPrompt(opts: {
 
   if (opts.mode === 'transcribe') {
     return [
-      '请仔细聆听这段音频，逐句准确转写全部人声对白，并区分说话人及起止时间（单位：秒，尽量精确到 0.1 秒）。',
+      '请仔细聆听这段音频，按**单句/短分句（每条约 1.5–6.0 秒）**逐句准确转写全部人声对白，严禁把多句话合并成超过 8 秒的整段长块！遇换人说话、停顿或句号/问号/感叹号处必须拆分新条目，并给出精确到 0.1 秒的起止时间。',
       customPrompt ? `补充要求：${customPrompt}` : '',
       '请仅输出严格合法的 JSON（不要输出 Markdown 代码块或任何多余解释），格式如下：',
       '{',
       '  "detected_language": "zh",',
       '  "episode_summary": "一句话概括本段剧情或主要对话内容",',
       '  "utterances": [',
-      '    { "index": 1, "start_sec": 0.5, "end_sec": 3.2, "speaker": "说话人1", "source_text": "原声台词" }',
+      '    { "index": 1, "start_sec": 0.5, "end_sec": 3.2, "speaker": "说话人1", "source_text": "原声单句台词" }',
       '  ]',
       '}',
     ].filter(Boolean).join('\n')
@@ -419,7 +419,7 @@ function buildAudioPrompt(opts: {
     customPrompt ? `【用户补充要求】${customPrompt}` : '',
     `【输出约束】`,
     `1. recommended_glossary 最多 ${MAX_EPISODE_GLOSSARY_ITEMS} 条，按本集重要度排序（优先本集出场角色人名、专属称谓、核心组织/道具/地名），每条仅含 source 和 target，严禁塞入普通高频日常词。`,
-    `2. utterances 逐句列出本段对白，提供尽量准确的 start_sec / end_sec（秒）、speaker、source_text（原声文本）和 target_text（自然口语化的 ${langOpt.shortLabel} 译文，且严格遵守 recommended_glossary 中的译名）。`,
+    `2. utterances 必须按**单句/短分句（每条约 1.5–6.0 秒）**细粒度切分列出全部对白，严禁把连续多句台词合并为 10–18 秒的长段落！每次换人说话、明显换气停顿或句末标点（。！？）均须独立成条，提供尽量准确的 start_sec / end_sec（秒）、speaker、source_text（原声文本）和 target_text（自然口语化的 ${langOpt.shortLabel} 译文，且严格遵守 recommended_glossary 中的译名）。`,
     '3. 请仅输出严格合法的 JSON（不要输出 Markdown 代码块或任何多余解释），结构如下：',
     '{',
     '  "detected_language": "zh",',

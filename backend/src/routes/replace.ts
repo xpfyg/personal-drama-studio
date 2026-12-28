@@ -17,9 +17,11 @@ import { createZipArchiveBuffer, type ZipEntryInput } from '../services/jianying
 import { estimateReplaceSubmission, listAvailableHappyWanConfigs, parseConfigModels } from '../services/replace/estimate.js'
 import {
   concatSegmentsAndMuxAudio,
+  concatSegmentsWithNativeAudioAndBgm,
   cropCharacterThumb,
   cropCharacterThumbFromVideoAtTime,
   cutSegmentClip,
+  detectBlackTransitions,
   detectHardSceneBreakCuts,
   detectSceneCuts,
   extractSegmentKeyframe,
@@ -28,6 +30,18 @@ import {
   probeSourceVideo,
   renderSubtitleErasePreview,
 } from '../services/replace/ffmpeg-ops.js'
+import { listCastAssetsAndLineups } from '../services/cast-assets.js'
+import { runEpisodeDirectorBreakdown } from '../services/replace/director-analysis.js'
+import {
+  autoExtractCharacterVoiceSamples,
+  autoTranscribeEpisodeDubTrack,
+  generateCharacterLookSheet,
+  generateLocalizedSceneMaster,
+  generateSegmentOpeningAnchor,
+  prepareEpisodeStoryboardAssets,
+} from '../services/replace/storyboard-assets.js'
+import { AudioUploadError, saveAudioUpload } from '../utils/audio-upload.js'
+import { parseSrt } from '../services/subtitle.js'
 import {
   extractAudioTrackFromMedia,
   getAudioUnderstandingCapabilityStatus,
@@ -67,6 +81,7 @@ import {
   DEFAULT_REPLACE_SETTINGS,
   isCopyrightRestrictionError,
   MAX_EPISODE_GLOSSARY_ITEMS,
+  normalizeCharacterGender,
   normalizeCharacterMode,
   normalizeItemType,
   normalizeOrientation8,
@@ -78,8 +93,10 @@ import {
   parseReplaceSettings,
   parseSubtitleEraseConfig,
   resolveDubLanguageOption,
+  type ReplaceCharacterLookSheet,
   type ReplaceDubCue,
   type ReplaceEpisodeAudioContext,
+  type ReplaceEpisodeDubCue,
   type ReplaceGlossaryItem,
   type ReplaceJobState,
   type ReplaceSegmentBinding,
@@ -87,6 +104,7 @@ import {
   type ReplaceSegmentMode,
   type ReplaceSubShot,
   type ReplaceSubtitleEraseMode,
+  type SegmentDirectorPlan,
 } from '../services/replace/types.js'
 import {
   computeRecommendedMarginVPct,
@@ -177,6 +195,11 @@ function formatEpisode(
     glossary: stats?.glossary ?? fallbackGlossary,
     glossary_inherited: Boolean(stats?.glossaryInherited),
     audio_context: parseEpisodeAudioContext(ep.audioContextJson),
+    dubbed_audio_path: ep.dubbedAudioPath || null,
+    dry_vocal_path: ep.dryVocalPath || null,
+    bgm_audio_path: ep.bgmAudioPath || null,
+    dub_cues: parseJsonSafe<ReplaceEpisodeDubCue[]>(ep.dubCuesJson, []),
+    episode_genre_and_tone: ep.episodeGenreAndTone || '',
     segment_count: stats?.segmentCount ?? 0,
     adopted_count: stats?.adoptedCount ?? 0,
     dub_count: stats?.dubCount ?? 0,
@@ -269,6 +292,11 @@ function formatSegment(row: typeof schema.replaceSegments.$inferSelect) {
     sub_shots: subShots,
     bindings: parseJsonSafe<ReplaceSegmentBinding[]>(row.bindingsJson, []),
     item_bindings: parseJsonSafe<ReplaceSegmentItemBinding[]>(row.itemBindingsJson, []),
+    director_plan: parseJsonSafe<SegmentDirectorPlan | null>(row.directorPlanJson, null),
+    opening_anchor_path: row.openingAnchorPath || null,
+    opening_anchor_task_id: row.openingAnchorTaskId ?? null,
+    compiled_prompt_override: row.compiledPromptOverride || '',
+    scene_groups: parseJsonSafe<number[]>(row.sceneGroupsJson, []),
     prompt_extra: row.promptExtra || '',
     skip_keyframe: Boolean(row.skipKeyframe),
     adopted_keyframe_take_id: row.adoptedKeyframeTakeId,
@@ -295,6 +323,11 @@ function formatCharacter(row: typeof schema.replaceCharacters.$inferSelect) {
     target_description: row.targetDescription || '',
     target_origin: row.targetOrigin,
     library_character_id: row.libraryCharacterId,
+    cast_asset_id: row.castAssetId ?? null,
+    gender: normalizeCharacterGender(row.gender),
+    speaker_label: row.speakerLabel || '',
+    voice_audio_path: row.voiceAudioPath || null,
+    look_sheets: parseJsonSafe<ReplaceCharacterLookSheet[]>(row.lookSheetsJson, []),
     target_task_id: row.targetTaskId,
     created_at: row.createdAt,
     updated_at: row.updatedAt,
@@ -328,6 +361,7 @@ function formatScene(row: typeof schema.replaceScenes.$inferSelect) {
     project_id: row.projectId,
     name: row.name,
     thumb_path: row.thumbPath,
+    source_wide_frame_path: row.sourceWideFramePath || null,
     original_description: row.originalDescription || '',
     replace_enabled: Boolean(row.replaceEnabled),
     target_image_path: row.targetImagePath,
@@ -498,11 +532,15 @@ app.get('/library/assets', async (c) => {
   const seedAudioConfigs = await listAvailableSeedAudioConfigs()
   const subtitleEraser = await getSubtitleEraserStatus()
   const audioUnderstanding = await getAudioUnderstandingCapabilityStatus()
+  const castLibrary = await listCastAssetsAndLineups()
   return success(c, {
     characters: chars,
     scenes,
     props,
     stylings,
+    cast_assets: castLibrary.characters,
+    cast_lineups: castLibrary.lineups,
+    cast_roles: castLibrary.roles,
     happywan_configs: happywanConfigs,
     image_configs: imageConfigs,
     seed_audio_configs: seedAudioConfigs,
@@ -1381,7 +1419,7 @@ async function executeAnalyzeProject(
   const settings = parseReplaceSettings(project.settingsJson)
   const maxSec = opts.maxSegmentSec ?? settings.maxSegmentSec
   const threshold = opts.threshold ?? settings.sceneThreshold ?? 0.22
-  const segmentMode: ReplaceSegmentMode = opts.segmentMode ?? settings.segmentMode ?? 'per_shot'
+  const segmentMode: ReplaceSegmentMode = opts.segmentMode ?? settings.segmentMode ?? 'merged'
   const ctl = startProjectJobToken(projectId)
 
   await setProjectJobIfActive(projectId, ctl.token, {
@@ -1389,14 +1427,17 @@ async function executeAnalyzeProject(
     status: 'running',
     progress: 10,
     episodeId: ep.id,
-    message: `正在检测 ${ep.title} 原片镜头切换点…`,
+    message: `正在检测 ${ep.title} 原片切镜点与黑场转场边界…`,
     updatedAt: now(),
   })
 
   try {
     const probe = await probeSourceVideo(sourceAbs)
     if (ctl.isCancelled()) return
-    const cuts = await detectSceneCuts(sourceAbs, threshold)
+    const [cuts, blackTransitions] = await Promise.all([
+      detectSceneCuts(sourceAbs, threshold),
+      detectBlackTransitions(sourceAbs),
+    ])
     if (ctl.isCancelled()) return
 
     let hardBreakCuts: number[] = []
@@ -1406,7 +1447,7 @@ async function executeAnalyzeProject(
         status: 'running',
         progress: 22,
         episodeId: ep.id,
-        message: `检测到 ${cuts.length} 处切镜，正在分析同场景镜头合并边界（目标 ≤${maxSec}s）…`,
+        message: `检测到 ${cuts.length} 处切镜与 ${blackTransitions.length} 处黑场转场，正在分析同场景分镜边界（目标 ≤${maxSec}s）…`,
         updatedAt: now(),
       })
       hardBreakCuts = await detectHardSceneBreakCuts(sourceAbs, cuts, probe.durationSec)
@@ -1416,6 +1457,7 @@ async function executeAnalyzeProject(
     const planned = planSegments(cuts, probe.durationSec, maxSec, {
       mode: segmentMode,
       hardBreakCutsSec: hardBreakCuts,
+      blackTransitions,
     })
 
     await setProjectJobIfActive(projectId, ctl.token, {
@@ -1954,6 +1996,12 @@ app.patch('/:id/characters/:cid', async (c) => {
       : 'keep'
   }
   if (typeof body.target_description === 'string') updates.targetDescription = body.target_description.trim()
+  if (typeof body.gender === 'string') updates.gender = normalizeCharacterGender(body.gender)
+  if (typeof body.speaker_label === 'string') updates.speakerLabel = body.speaker_label.trim().slice(0, 60)
+  if (body.voice_audio_path === null) updates.voiceAudioPath = null
+  else if (typeof body.voice_audio_path === 'string' && body.voice_audio_path.trim()) {
+    updates.voiceAudioPath = body.voice_audio_path.trim()
+  }
   if (body.target_image_path === null) {
     updates.targetImagePath = null
     updates.targetOrigin = null
@@ -2066,6 +2114,27 @@ app.post('/:id/characters/:cid/target', async (c) => {
         replaceEnabled: true,
         updatedAt: now(),
       }).where(eq(schema.replaceCharacters.id, cid))
+    } else if (mode === 'cast_asset') {
+      const castId = Number(body.cast_asset_id)
+      const [asset] = await db.select().from(schema.castAssets).where(eq(schema.castAssets.id, castId))
+      if (!asset || !asset.imagePath) return notFound(c, '人物资产库中不存在该角色')
+      const rel = await copyImageIntoProjectTargets(id, asset.imagePath, `char_${cid}_cast_${castId}`)
+      const descParts = [asset.enName || asset.name, asset.appearance, asset.outfit].filter(Boolean)
+      const updates: Record<string, any> = {
+        targetImagePath: rel,
+        targetDescription: String(body.target_description || descParts.join('；')).trim(),
+        targetOrigin: 'cast_asset',
+        castAssetId: asset.id,
+        targetTaskId: null,
+        replaceEnabled: true,
+        updatedAt: now(),
+      }
+      if (asset.gender) updates.gender = normalizeCharacterGender(asset.gender)
+      // 若人物资产绑定了默认音色样本，且角色尚未手动上传音色，自动一并带入！
+      if (asset.voiceAudioPath && !ch.voiceAudioPath) {
+        updates.voiceAudioPath = asset.voiceAudioPath
+      }
+      await db.update(schema.replaceCharacters).set(updates).where(eq(schema.replaceCharacters.id, cid))
     } else if (mode === 'generate') {
       const promptText = String(body.prompt || body.target_description || ch.targetDescription || '').trim()
       if (!promptText) return badRequest(c, '请先输入目标角色形象描述')
@@ -2073,7 +2142,7 @@ app.post('/:id/characters/:cid/target', async (c) => {
       const [updated] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
       return success(c, { character: formatCharacter(updated), task_id: res.taskId })
     } else {
-      return badRequest(c, '不支持的 mode，仅支持 upload / library / generate')
+      return badRequest(c, '不支持的 mode，仅支持 upload / library / cast_asset / generate')
     }
   } catch (err: any) {
     return badRequest(c, err?.message || '设置目标形象失败')
@@ -2113,6 +2182,12 @@ app.patch('/:id/scenes/:sid', async (c) => {
   if (typeof body.original_description === 'string') updates.originalDescription = body.original_description.trim()
   if (typeof body.replace_enabled === 'boolean') updates.replaceEnabled = body.replace_enabled
   if (typeof body.target_description === 'string') updates.targetDescription = body.target_description.trim()
+  if (typeof body.gender === 'string') updates.gender = normalizeCharacterGender(body.gender)
+  if (typeof body.speaker_label === 'string') updates.speakerLabel = body.speaker_label.trim().slice(0, 60)
+  if (body.voice_audio_path === null) updates.voiceAudioPath = null
+  else if (typeof body.voice_audio_path === 'string' && body.voice_audio_path.trim()) {
+    updates.voiceAudioPath = body.voice_audio_path.trim()
+  }
   if (body.target_image_path === null) {
     updates.targetImagePath = null
     updates.targetOrigin = null
@@ -2224,6 +2299,12 @@ app.patch('/:id/items/:iid', async (c) => {
   }
   if (typeof body.replace_enabled === 'boolean') updates.replaceEnabled = body.replace_enabled
   if (typeof body.target_description === 'string') updates.targetDescription = body.target_description.trim()
+  if (typeof body.gender === 'string') updates.gender = normalizeCharacterGender(body.gender)
+  if (typeof body.speaker_label === 'string') updates.speakerLabel = body.speaker_label.trim().slice(0, 60)
+  if (body.voice_audio_path === null) updates.voiceAudioPath = null
+  else if (typeof body.voice_audio_path === 'string' && body.voice_audio_path.trim()) {
+    updates.voiceAudioPath = body.voice_audio_path.trim()
+  }
   if (body.target_image_path === null) {
     updates.targetImagePath = null
     updates.targetOrigin = null
@@ -2361,6 +2442,12 @@ app.patch('/:id/segments/:sid', async (c) => {
     updates.sceneOverrideMode = body.scene_override_mode
   }
   if (typeof body.prompt_extra === 'string') updates.promptExtra = body.prompt_extra.trim()
+  if (typeof body.compiled_prompt_override === 'string') {
+    updates.compiledPromptOverride = body.compiled_prompt_override.trim() || null
+  }
+  if (body.director_plan && typeof body.director_plan === 'object') {
+    updates.directorPlanJson = JSON.stringify(body.director_plan)
+  }
   if (typeof body.skip_keyframe === 'boolean') updates.skipKeyframe = body.skip_keyframe
   if (typeof body.selected === 'boolean') updates.selected = body.selected
 
@@ -2742,7 +2829,7 @@ app.post('/:id/video-takes', async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => ({}))
   if (body.confirm !== true) {
-    return badRequest(c, '提交 HappyWan 视频编辑将按输入与输出双向计费，必须传 confirm: true 确认提交')
+    return badRequest(c, '提交 HappyWan 全模态参考分镜复刻将按输出时长计费，必须传 confirm: true 确认提交')
   }
   const segmentIds: number[] = Array.isArray(body.segment_ids)
     ? body.segment_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
@@ -2750,10 +2837,340 @@ app.post('/:id/video-takes', async (c) => {
   if (!segmentIds.length) return badRequest(c, '请至少勾选 1 个分段')
 
   try {
-    const queued = await enqueueVideoEditTakes(id, segmentIds)
+    const queued = await enqueueVideoEditTakes(id, segmentIds, {
+      promptOverride: typeof body.prompt_override === 'string' ? body.prompt_override : undefined,
+      retryHint: typeof body.retry_hint === 'string' ? body.retry_hint : undefined,
+    })
     return success(c, { queued })
   } catch (err: any) {
-    return badRequest(c, err?.message || '提交视频替换失败')
+    return badRequest(c, err?.message || '提交分镜复刻视频失败')
+  }
+})
+
+// ─── 分镜复刻 v2 专项接口：译制音轨/干声/BGM/台词导入、音色切片、资产矩阵生成、单段重抽 ───
+
+function parseImportedDubCues(rawContent: string, ext: string): ReplaceEpisodeDubCue[] {
+  const trimmed = String(rawContent || '').replace(/^\uFEFF/, '').trim()
+  if (!trimmed) return []
+  if (ext === '.json' || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const parsed = JSON.parse(trimmed)
+    const arr = Array.isArray(parsed)
+      ? parsed
+      : (Array.isArray(parsed?.segments) ? parsed.segments : (Array.isArray(parsed?.cues) ? parsed.cues : []))
+    const out: ReplaceEpisodeDubCue[] = []
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue
+      const st = Number(item.placed_start ?? item.target_start ?? item.startSec ?? item.start_sec ?? item.start ?? 0)
+      const en = Number(item.placed_end ?? item.target_max_end ?? item.endSec ?? item.end_sec ?? item.end ?? st + 1)
+      const targetText = String(item.en ?? item.targetText ?? item.target_text ?? item.target ?? item.text ?? '').trim()
+      const sourceText = String(item.zh ?? item.sourceText ?? item.source_text ?? item.source ?? '').trim()
+      if (!targetText && !sourceText) continue
+      out.push({
+        index: out.length + 1,
+        startSec: Math.max(0, Number.isFinite(st) ? Math.round(st * 1000) / 1000 : 0),
+        endSec: Math.max(st + 0.1, Number.isFinite(en) ? Math.round(en * 1000) / 1000 : st + 1),
+        speaker: String(item.speaker || item.role || '').trim() || undefined,
+        gender: item.gender ? normalizeCharacterGender(item.gender) : undefined,
+        sourceText: sourceText || undefined,
+        targetText: targetText || sourceText,
+      })
+    }
+    return out
+  }
+  const parsedSrt = parseSrt(trimmed)
+  return parsedSrt.map((s, idx) => ({
+    index: idx + 1,
+    startSec: Math.round(s.startSec * 1000) / 1000,
+    endSec: Math.round(Math.max(s.startSec + 0.1, s.endSec) * 1000) / 1000,
+    targetText: s.text.trim(),
+  }))
+}
+
+app.post('/:id/episodes/:eid/audio-tracks', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+  if (!ep || ep.projectId !== id) return notFound(c, '剧集不存在')
+
+  const audioDir = path.join(STORAGE_ROOT, 'replace', String(id), `ep_${eid}`, 'audio_tracks')
+  await fsp.mkdir(audioDir, { recursive: true })
+  const updates: Record<string, any> = { updatedAt: now() }
+  const ct = String(c.req.header('content-type') || '').toLowerCase()
+
+  try {
+    if (ct.includes('multipart/form-data')) {
+      const form = await c.req.parseBody()
+      const kind = String(form['kind'] || 'dubbed_audio').trim()
+      const file = form['file']
+      if (!file || !(file instanceof File)) return badRequest(c, '请选择文件')
+      if (kind === 'cues') {
+        const text = await file.text()
+        const ext = path.extname(file.name).toLowerCase()
+        const cues = parseImportedDubCues(text, ext)
+        if (!cues.length) return badRequest(c, '未能从字幕/报告文件中解析出有效台词')
+        updates.dubCuesJson = JSON.stringify(cues)
+      } else {
+        const uploaded = await saveAudioUpload(file)
+        const ext = path.extname(uploaded.path) || '.mp3'
+        const destAbs = path.join(audioDir, `${kind}_${Date.now()}${ext}`)
+        await fsp.copyFile(toAbsPath(uploaded.path), destAbs)
+        const rel = toRelPath(destAbs)
+        if (kind === 'dry_vocal') updates.dryVocalPath = rel
+        else if (kind === 'bgm_audio') updates.bgmAudioPath = rel
+        else updates.dubbedAudioPath = rel
+      }
+    } else {
+      const body = await c.req.json().catch(() => ({}))
+      if (body.from_dub_id) {
+        const [dub] = await db.select().from(schema.replaceDubs).where(eq(schema.replaceDubs.id, Number(body.from_dub_id)))
+        if (!dub || dub.projectId !== id) return notFound(c, '指定的译制任务不存在')
+        if (dub.dubbedAudioPath) updates.dubbedAudioPath = dub.dubbedAudioPath
+        if (dub.cuesJson) updates.dubCuesJson = dub.cuesJson
+      }
+      const copyLocalAudio = async (rawPath: unknown, prefix: string): Promise<string | null> => {
+        if (typeof rawPath !== 'string' || !rawPath.trim()) return null
+        const abs = path.resolve(rawPath.trim())
+        if (!fs.existsSync(abs)) throw new Error(`本地音频文件不存在: ${abs}`)
+        const ext = path.extname(abs) || '.mp3'
+        const destAbs = path.join(audioDir, `${prefix}_${Date.now()}${ext}`)
+        await fsp.copyFile(abs, destAbs)
+        return toRelPath(destAbs)
+      }
+      if ('dubbed_audio_path' in body) {
+        updates.dubbedAudioPath = body.dubbed_audio_path === null
+          ? null
+          : await copyLocalAudio(body.dubbed_audio_path, 'dubbed_audio')
+      }
+      if ('dry_vocal_path' in body) {
+        updates.dryVocalPath = body.dry_vocal_path === null
+          ? null
+          : await copyLocalAudio(body.dry_vocal_path, 'dry_vocal')
+      }
+      if ('bgm_audio_path' in body) {
+        updates.bgmAudioPath = body.bgm_audio_path === null
+          ? null
+          : await copyLocalAudio(body.bgm_audio_path, 'bgm_audio')
+      }
+      if (typeof body.cues_file_path === 'string' && body.cues_file_path.trim()) {
+        const abs = path.resolve(body.cues_file_path.trim())
+        if (!fs.existsSync(abs)) return badRequest(c, `台词/字幕文件不存在: ${abs}`)
+        const text = await fsp.readFile(abs, 'utf8')
+        const cues = parseImportedDubCues(text, path.extname(abs).toLowerCase())
+        updates.dubCuesJson = JSON.stringify(cues)
+      } else if (Array.isArray(body.cues)) {
+        updates.dubCuesJson = JSON.stringify(body.cues)
+      }
+    }
+
+    await db.update(schema.replaceEpisodes).set(updates).where(eq(schema.replaceEpisodes.id, eid))
+    const [updated] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, eid))
+    return success(c, formatEpisode(updated))
+  } catch (err: any) {
+    if (err instanceof AudioUploadError) return badRequest(c, err.message)
+    return badRequest(c, err?.message || '导入音频轨失败')
+  }
+})
+
+app.post('/:id/episodes/:eid/transcribe-dub', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  try {
+    const cues = await autoTranscribeEpisodeDubTrack(id, eid)
+    return success(c, { cues, count: cues.length })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '自动转写译制音轨失败')
+  }
+})
+
+app.post('/:id/episodes/:eid/director-analyze', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const body = await c.req.json().catch(() => ({}))
+  const segIds = Array.isArray(body.segment_ids)
+    ? body.segment_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+    : undefined
+  try {
+    if (body.sync === true) {
+      const res = await runEpisodeDirectorBreakdown(id, eid, segIds)
+      return success(c, res)
+    }
+    const ctl = startProjectJobToken(id)
+    await setProjectJobIfActive(id, ctl.token, {
+      type: 'detect',
+      status: 'running',
+      progress: 10,
+      episodeId: eid,
+      message: '正在执行多模态音画 7 维导演拉片分析…',
+      updatedAt: now(),
+    })
+    void runEpisodeDirectorBreakdown(
+      id,
+      eid,
+      segIds,
+      async (pct, msg) => {
+        await setProjectJobIfActive(id, ctl.token, {
+          type: 'detect',
+          status: 'running',
+          progress: pct,
+          episodeId: eid,
+          message: msg,
+          updatedAt: now(),
+        })
+      },
+      () => ctl.isCancelled(),
+    )
+      .then(async res => {
+        if (ctl.isCancelled()) return
+        await setProjectJobIfActive(id, ctl.token, {
+          type: 'detect',
+          status: 'completed',
+          progress: 100,
+          episodeId: eid,
+          message: `多模态导演拉片完成（${res.analyzedCount} 段）`,
+          updatedAt: now(),
+        })
+      })
+      .catch(async err => {
+        await setProjectJobIfActive(id, ctl.token, {
+          type: 'detect',
+          status: 'failed',
+          progress: 0,
+          episodeId: eid,
+          message: '多模态导演拉片失败',
+          error: err?.message || String(err),
+          updatedAt: now(),
+        })
+      })
+    return success(c, { started: true })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '启动导演拉片失败')
+  }
+})
+
+app.post('/:id/episodes/:eid/prepare-assets', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const body = await c.req.json().catch(() => ({}))
+  const opts = {
+    segmentIds: Array.isArray(body.segment_ids)
+      ? body.segment_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+      : undefined,
+    forceSceneMasters: Boolean(body.force_scene_masters),
+    forceLookSheets: Boolean(body.force_look_sheets),
+    forceOpeningAnchors: Boolean(body.force_opening_anchors),
+    forceVoiceExtract: Boolean(body.force_voice_extract),
+  }
+  try {
+    if (body.sync === true) {
+      const res = await prepareEpisodeStoryboardAssets(id, eid, opts)
+      return success(c, res)
+    }
+    void prepareEpisodeStoryboardAssets(id, eid, opts).catch(() => {})
+    return success(c, { started: true, episode_id: eid })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '启动资产矩阵准备失败')
+  }
+})
+
+app.post('/:id/characters/:cid/voice', async (c) => {
+  const id = Number(c.req.param('id'))
+  const cid = Number(c.req.param('cid'))
+  const [ch] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+  if (!ch || ch.projectId !== id) return notFound(c, '角色不存在')
+  const ct = String(c.req.header('content-type') || '').toLowerCase()
+  try {
+    if (ct.includes('multipart/form-data')) {
+      const form = await c.req.parseBody()
+      const file = form['file']
+      if (!file || !(file instanceof File)) return badRequest(c, '请上传 MP3/WAV/M4A 音色文件')
+      const uploaded = await saveAudioUpload(file)
+      const vDir = path.join(STORAGE_ROOT, 'replace', String(id), 'voices')
+      await fsp.mkdir(vDir, { recursive: true })
+      const ext = path.extname(uploaded.path) || '.mp3'
+      const destAbs = path.join(vDir, `char_${cid}_voice_${Date.now()}${ext}`)
+      await fsp.copyFile(toAbsPath(uploaded.path), destAbs)
+      const rel = toRelPath(destAbs)
+      await db.update(schema.replaceCharacters).set({ voiceAudioPath: rel, updatedAt: now() }).where(eq(schema.replaceCharacters.id, cid))
+    } else {
+      const body = await c.req.json().catch(() => ({}))
+      if (body.clear === true) {
+        await db.update(schema.replaceCharacters).set({ voiceAudioPath: null, updatedAt: now() }).where(eq(schema.replaceCharacters.id, cid))
+      } else if (body.auto_extract === true && body.episode_id) {
+        await autoExtractCharacterVoiceSamples(id, Number(body.episode_id), true)
+      } else if (typeof body.file_path === 'string' && body.file_path.trim()) {
+        const abs = path.resolve(body.file_path.trim())
+        if (!fs.existsSync(abs)) return badRequest(c, '音色文件不存在')
+        const vDir = path.join(STORAGE_ROOT, 'replace', String(id), 'voices')
+        await fsp.mkdir(vDir, { recursive: true })
+        const destAbs = path.join(vDir, `char_${cid}_voice_${Date.now()}${path.extname(abs) || '.mp3'}`)
+        await fsp.copyFile(abs, destAbs)
+        await db.update(schema.replaceCharacters).set({ voiceAudioPath: toRelPath(destAbs), updatedAt: now() }).where(eq(schema.replaceCharacters.id, cid))
+      } else {
+        return badRequest(c, '请上传音色文件或指定 clear / auto_extract')
+      }
+    }
+    const [updated] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+    return success(c, formatCharacter(updated))
+  } catch (err: any) {
+    if (err instanceof AudioUploadError) return badRequest(c, err.message)
+    return badRequest(c, err?.message || '角色音色设置失败')
+  }
+})
+
+app.post('/:id/characters/:cid/look-sheet', async (c) => {
+  const id = Number(c.req.param('id'))
+  const cid = Number(c.req.param('cid'))
+  const body = await c.req.json().catch(() => ({}))
+  const tag = String(body.tag || `look_${Date.now()}`).trim()
+  const label = String(body.label || '适配造型').trim()
+  const outfitDesc = String(body.outfit_desc || '').trim()
+  if (!outfitDesc) return badRequest(c, '请提供适配服装描述 outfit_desc')
+  try {
+    const sheet = await generateCharacterLookSheet(id, cid, { tag, label, outfitDesc })
+    const [updated] = await db.select().from(schema.replaceCharacters).where(eq(schema.replaceCharacters.id, cid))
+    return success(c, { look_sheet: sheet, character: formatCharacter(updated) })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '生成适配造型定妆图失败')
+  }
+})
+
+app.post('/:id/scenes/:sid/master', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const rel = await generateLocalizedSceneMaster(id, sid, body.episode_id ? Number(body.episode_id) : null)
+    const [updated] = await db.select().from(schema.replaceScenes).where(eq(schema.replaceScenes.id, sid))
+    return success(c, { target_image_path: rel, scene: formatScene(updated) })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '生成本土化场景母版失败')
+  }
+})
+
+app.post('/:id/segments/:sid/opening-anchor', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  try {
+    const rel = await generateSegmentOpeningAnchor(id, sid)
+    const [updated] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, sid))
+    return success(c, { opening_anchor_path: rel, segment: formatSegment(updated) })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '生成开场构图锚点图失败')
+  }
+})
+
+app.post('/:id/segments/:sid/reroll', async (c) => {
+  const id = Number(c.req.param('id'))
+  const sid = Number(c.req.param('sid'))
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const queued = await enqueueVideoEditTakes(id, [sid], {
+      promptOverride: typeof body.prompt_override === 'string' ? body.prompt_override : undefined,
+      retryHint: typeof body.retry_hint === 'string' ? body.retry_hint : undefined,
+    })
+    return success(c, { queued })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '单段重抽失败')
   }
 })
 
@@ -2830,14 +3247,17 @@ async function executeExportProject(projectId: number, episodeId: number, includ
       : []
     const takeMap = new Map(takes.map(t => [t.id, t]))
 
-    const resolvedClips: Array<{ idx: number; absPath: string; source: 'replaced' | 'original' }> = []
+    const settings = parseReplaceSettings(project.settingsJson)
+    const isNativeVoice = settings.audioOutputMode === 'native_voice'
+    const resolvedClips: Array<{ idx: number; absPath: string; durationSec: number; source: 'replaced' | 'original' }> = []
     for (const seg of segments) {
       const adopted = seg.adoptedVideoTakeId ? takeMap.get(seg.adoptedVideoTakeId) : null
       const repRel = adopted?.normalizedPath || adopted?.rawPath
+      const dur = Math.max(0.2, seg.endSec - seg.startSec)
       if (repRel && fs.existsSync(toAbsPath(repRel))) {
-        resolvedClips.push({ idx: seg.idx, absPath: toAbsPath(repRel), source: 'replaced' })
+        resolvedClips.push({ idx: seg.idx, absPath: toAbsPath(repRel), durationSec: dur, source: 'replaced' })
       } else if (seg.clipPath && fs.existsSync(toAbsPath(seg.clipPath))) {
-        resolvedClips.push({ idx: seg.idx, absPath: toAbsPath(seg.clipPath), source: 'original' })
+        resolvedClips.push({ idx: seg.idx, absPath: toAbsPath(seg.clipPath), durationSec: dur, source: 'original' })
       } else {
         throw new Error(`分段 #${seg.idx} 缺少可用视频文件`)
       }
@@ -2855,20 +3275,47 @@ async function executeExportProject(projectId: number, episodeId: number, includ
       status: 'running',
       progress: 50,
       episodeId: ep.id,
-      message: `正在无缝拼接 ${ep.title} 的 ${resolvedClips.length} 段视频并铺回原片音轨…`,
+      message: isNativeVoice
+        ? `正在无缝拼接 ${ep.title} 的 ${resolvedClips.length} 段 HappyWan 原生配音片段${settings.mixOriginalBgm && ep.bgmAudioPath ? '并轻柔铺底原片 BGM' : ''}…`
+        : `正在无缝拼接 ${ep.title} 的 ${resolvedClips.length} 段视频并铺回译制/原片音轨…`,
       updatedAt: now(),
     })
 
-    const audioAbs = ep.sourceAudioPath && fs.existsSync(toAbsPath(ep.sourceAudioPath))
+    const dubAudioAbs = ep.dubbedAudioPath && fs.existsSync(toAbsPath(ep.dubbedAudioPath))
+      ? toAbsPath(ep.dubbedAudioPath)
+      : null
+    const sourceAudioAbs = ep.sourceAudioPath && fs.existsSync(toAbsPath(ep.sourceAudioPath))
       ? toAbsPath(ep.sourceAudioPath)
       : null
+    const bgmAudioAbs = ep.bgmAudioPath && fs.existsSync(toAbsPath(ep.bgmAudioPath))
+      ? toAbsPath(ep.bgmAudioPath)
+      : null
+    const audioAbs = dubAudioAbs || sourceAudioAbs
 
-    await concatSegmentsAndMuxAudio({
-      segmentVideoAbsPaths: resolvedClips.map(c => c.absPath),
-      absAudioPath: audioAbs,
-      totalDurationSec: ep.durationSec,
-      absOutputMp4: finalAbs,
-    })
+    const hasAnyNativeTake = resolvedClips.some(c => c.source === 'replaced')
+    if (isNativeVoice && hasAnyNativeTake) {
+      await concatSegmentsWithNativeAudioAndBgm({
+        segmentItems: resolvedClips.map(c => ({
+          absPath: c.absPath,
+          durationSec: c.durationSec,
+          isNativeTake: c.source === 'replaced',
+        })),
+        absBgmPath: bgmAudioAbs,
+        mixOriginalBgm: settings.mixOriginalBgm,
+        totalDurationSec: ep.durationSec,
+        width: ep.width || project.width || 720,
+        height: ep.height || project.height || 1280,
+        fps: ep.fps || project.fps || 24,
+        absOutputMp4: finalAbs,
+      })
+    } else {
+      await concatSegmentsAndMuxAudio({
+        segmentVideoAbsPaths: resolvedClips.map(c => c.absPath),
+        absAudioPath: audioAbs,
+        totalDurationSec: ep.durationSec,
+        absOutputMp4: finalAbs,
+      })
+    }
 
     if (ctl.isCancelled()) return { export_path: null, export_zip_path: null }
 
@@ -2881,7 +3328,7 @@ async function executeExportProject(projectId: number, episodeId: number, includ
         status: 'running',
         progress: 82,
         episodeId: ep.id,
-        message: '正在打包分段素材 ZIP…',
+        message: '正在打包成片、分段独立视频、资产锚点与分镜提示词 ZIP…',
         updatedAt: now(),
       })
 
@@ -2890,16 +3337,49 @@ async function executeExportProject(projectId: number, episodeId: number, includ
         name: 'final_merged.mp4',
         data: await fsp.readFile(finalAbs),
       })
-      for (const clip of resolvedClips) {
+      const promptLines: string[] = [`# ${project.title} · ${ep.title} 分镜复刻提示词总表\n`]
+      const manifestSegments: any[] = []
+      for (let idx = 0; idx < resolvedClips.length; idx++) {
+        const clip = resolvedClips[idx]
+        const seg = segments[idx]
+        const adopted = seg.adoptedVideoTakeId ? takeMap.get(seg.adoptedVideoTakeId) : null
         const tag = clip.source === 'replaced' ? 'replaced' : 'original'
         entries.push({
           name: `segments/seg_${String(clip.idx).padStart(3, '0')}_${tag}.mp4`,
           data: await fsp.readFile(clip.absPath),
         })
+        if (seg.openingAnchorPath && fs.existsSync(toAbsPath(seg.openingAnchorPath))) {
+          entries.push({
+            name: `assets/anchors/seg_${String(clip.idx).padStart(3, '0')}_anchor${path.extname(seg.openingAnchorPath) || '.jpg'}`,
+            data: await fsp.readFile(toAbsPath(seg.openingAnchorPath)),
+          })
+        }
+        promptLines.push(`## Seg #${String(seg.idx).padStart(2, '0')} (${seg.startSec.toFixed(2)}s - ${seg.endSec.toFixed(2)}s)\n\n\`\`\`\n${adopted?.prompt || seg.compiledPromptOverride || '(尚未生成)'}\n\`\`\`\n`)
+        manifestSegments.push({
+          idx: seg.idx,
+          start_sec: seg.startSec,
+          end_sec: seg.endSec,
+          source: clip.source,
+          opening_anchor_path: seg.openingAnchorPath,
+          director_plan: parseJsonSafe(seg.directorPlanJson, null),
+        })
       }
+      entries.push({ name: 'storyboard_prompts.md', data: Buffer.from(promptLines.join('\n'), 'utf8') })
+      entries.push({
+        name: 'manifest.json',
+        data: Buffer.from(JSON.stringify({
+          project_id: projectId,
+          episode_id: ep.id,
+          title: project.title,
+          episode_title: ep.title,
+          audio_output_mode: settings.audioOutputMode,
+          episode_genre_and_tone: ep.episodeGenreAndTone || '',
+          segments: manifestSegments,
+        }, null, 2), 'utf8'),
+      })
       if (audioAbs) {
         entries.push({
-          name: 'source_audio.m4a',
+          name: `audio${path.extname(audioAbs) || '.m4a'}`,
           data: await fsp.readFile(audioAbs),
         })
       }

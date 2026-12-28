@@ -3183,7 +3183,7 @@ const resolutionProvider = computed(() => {
   const provider = selectedVideoConfig.value?.provider || 'volcengine'
   const activeModel = (effectiveVideoModelLabel.value || '').toLowerCase()
   if (provider === 'aliyun' || /^(?:wan3\.0-video|happywan)/i.test(activeModel)) return 'aliyun'
-  if ((provider === 'volcengine' || provider === 'openai') && /^(?:doubao-)?seedance-(?:2-5|2-0-\d{6})/.test(activeModel)) return 'volcengine-25'
+  if ((provider === 'volcengine' || provider === 'openai') && /^(?:doubao-)?seedance-(?:2-[56]|2-0-\d{6})/.test(activeModel)) return 'volcengine-25'
   if (provider === 'minimax' && /^minimax-h3-(max|highspeed|lite)/i.test(activeModel)) return 'minimax-max'
   return RESOLUTION_TIERS[provider] ? provider : 'volcengine'
 })

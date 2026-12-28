@@ -64,7 +64,7 @@ export function resolveVideoModelCapabilityBySpec(
       clayPrevisMaxSec: 45,
     }
   }
-  if (/(?:doubao-)?seedance-2-5/i.test(m)) {
+  if (/(?:doubao-)?seedance-2-[56]/i.test(m)) {
     return {
       family: 'seedance-2-5',
       promptSkillId: VIDEO_MODEL_PROMPT_SKILL_MAP['seedance-2-5'],

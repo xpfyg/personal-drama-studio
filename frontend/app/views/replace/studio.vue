@@ -129,9 +129,9 @@
 
       <!-- 右侧按步骤切换的属性面板 -->
       <aside class="studio-inspector">
-        <!-- 步骤 ①：素材上传、切镜与 AI 识别 -->
+        <!-- 步骤 ①：素材上传、音轨导入与智能分镜 -->
         <div v-if="activeStep === 1" class="panel-stack">
-          <h4 class="panel-title">① {{ activeEpisode?.title || '第 1 集' }} · 素材设定与智能切镜</h4>
+          <h4 class="panel-title">① {{ activeEpisode?.title || '第 1 集' }} · 素材、音轨与分镜</h4>
           <label class="upload-zone" :class="{ busy: uploading }">
             <UploadCloud :size="24" />
             <span>{{ uploading ? `正在流式上传… ${uploadPct}%` : (project?.source_path ? `重新上传 ${activeEpisode?.title || '本集'} 原片（最大 2GB）` : `点击选择 ${activeEpisode?.title || '本集'} 原片 MP4 / MOV（上限 2GB）`) }}</span>
@@ -141,39 +141,114 @@
           <div v-if="project?.source_path" class="spec-card">
             <div>时长：<strong>{{ formatSec(project.duration_sec) }}</strong></div>
             <div>规格：{{ project.width }}×{{ project.height }} · {{ project.fps }}fps · {{ project.aspect_ratio }}</div>
-            <div>音轨：{{ project.has_audio ? '含原声（导出自动保留）' : '无音轨' }}</div>
+            <div v-if="activeEpisode?.episode_genre_and_tone" class="genre-line">
+              题材影调：<strong>{{ activeEpisode.episode_genre_and_tone }}</strong>
+            </div>
           </div>
 
+          <!-- 译制音轨 / 干声 / BGM / 字幕导入（支撑模式 A 音色自动切片 & 模式 B 音轨锁定） -->
+          <div v-if="activeEpisode" class="audio-import-card">
+            <div class="audio-card-head">
+              <strong>🎙 译制音轨与台词导入（分镜复刻输入）</strong>
+              <span v-if="activeEpisode.dub_cues?.length" class="mini-badge ok">{{ activeEpisode.dub_cues.length }} 句台词</span>
+            </div>
+            <div class="audio-upload-grid">
+              <label class="mini-upload-btn" :class="{ ready: Boolean(activeEpisode.dubbed_audio_path) }">
+                <span>{{ activeEpisode.dubbed_audio_path ? '✓ 已传译制混音' : '+ 译制混音轨' }}</span>
+                <input type="file" accept="audio/*,.mp3,.wav,.m4a,.aac" hidden @change="e => onUploadEpAudio('dubbed_audio', e)" />
+              </label>
+              <label class="mini-upload-btn" :class="{ ready: Boolean(activeEpisode.dry_vocal_path) }">
+                <span>{{ activeEpisode.dry_vocal_path ? '✓ 已传纯配音干声' : '+ 配音干声(切音色)' }}</span>
+                <input type="file" accept="audio/*,.mp3,.wav,.m4a,.aac" hidden @change="e => onUploadEpAudio('dry_vocal', e)" />
+              </label>
+              <label class="mini-upload-btn" :class="{ ready: Boolean(activeEpisode.bgm_audio_path) }">
+                <span>{{ activeEpisode.bgm_audio_path ? '✓ 已传纯净BGM' : '+ 纯净BGM(闪避铺底)' }}</span>
+                <input type="file" accept="audio/*,.mp3,.wav,.m4a,.aac" hidden @change="e => onUploadEpAudio('bgm_audio', e)" />
+              </label>
+              <label class="mini-upload-btn" :class="{ ready: Boolean(activeEpisode.dub_cues?.length) }">
+                <span>{{ activeEpisode.dub_cues?.length ? `✓ 字幕/报告(${activeEpisode.dub_cues.length})` : '+ SRT / 译制JSON' }}</span>
+                <input type="file" accept=".srt,.json,application/json,text/plain" hidden @change="e => onUploadEpAudio('cues', e)" />
+              </label>
+            </div>
+            <div class="audio-helper-row" v-if="(activeEpisode.dubbed_audio_path || activeEpisode.dry_vocal_path) && !activeEpisode.dub_cues?.length">
+              <button
+                type="button"
+                class="mini-btn full-mini"
+                :disabled="transcribingDub"
+                @click="handleTranscribeDub"
+              >
+                {{ transcribingDub ? 'AI 转写对齐中…' : '无字幕？AI 自动听音转写台词时间轴' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 音频演绎模式选择（模式 A 默认） -->
           <div class="field-group">
-            <label>切段策略</label>
+            <label>音频与口型演绎模式</label>
             <div class="mode-grid">
               <button
                 type="button"
                 class="mode-card"
-                :class="{ on: segmentMode === 'per_shot' }"
-                @click="segmentMode = 'per_shot'"
+                :class="{ on: (project?.settings?.audioOutputMode || 'native_voice') === 'native_voice' }"
+                @click="updateSettings({ audioOutputMode: 'native_voice' })"
               >
-                <strong>逐镜头精细切分（推荐）</strong>
-                <span>一镜一段，人物动作与换脸稳定度更高</span>
+                <strong>模式 A · 原生音色克隆（推荐）</strong>
+                <span>HappyWan 按角色音色直接说台词+拟音，口型物理咬合</span>
               </button>
+              <button
+                type="button"
+                class="mode-card"
+                :class="{ on: project?.settings?.audioOutputMode === 'external_dub_sync' }"
+                @click="updateSettings({ audioOutputMode: 'external_dub_sync' })"
+              >
+                <strong>模式 B · 外部译制音轨锁定</strong>
+                <span>模型静音出画，导出时精确铺回已定稿译制混音轨</span>
+              </button>
+            </div>
+            <label
+              v-if="(project?.settings?.audioOutputMode || 'native_voice') === 'native_voice'"
+              class="switch-row"
+              style="margin-top: 6px"
+            >
+              <input
+                type="checkbox"
+                :checked="project?.settings?.mixOriginalBgm !== false"
+                @change="e => updateSettings({ mixOriginalBgm: (e.target as HTMLInputElement).checked })"
+              />
+              <span>成片导出时将无声人声剥离 BGM 侧链闪避铺底</span>
+            </label>
+          </div>
+
+          <div class="field-group">
+            <label>分镜切段策略（自动黑场转场吸附）</label>
+            <div class="mode-grid">
               <button
                 type="button"
                 class="mode-card"
                 :class="{ on: segmentMode === 'merged' }"
                 @click="segmentMode = 'merged'"
               >
-                <strong>同场景合并长段</strong>
-                <span>将同场景短镜合至 ~{{ maxSegSec }}s 批量替换</span>
+                <strong>同场景 10–15s 分镜（推荐）</strong>
+                <span>保留全部子镜头切点，黑场吸附杜绝跨场景串镜</span>
+              </button>
+              <button
+                type="button"
+                class="mode-card"
+                :class="{ on: segmentMode === 'per_shot' }"
+                @click="segmentMode = 'per_shot'"
+              >
+                <strong>逐镜头精细切分</strong>
+                <span>一镜一段，适合高难度单镜动作精修</span>
               </button>
             </div>
           </div>
 
           <div class="field-group">
             <label>
-              {{ segmentMode === 'merged' ? '目标合并时长上限（推荐 12–18s，可调 4–45s）' : '单镜头最大拆分上限（HappyWan 2–45s）' }}
+              {{ segmentMode === 'merged' ? '目标分段时长上限（推荐 10–15s，可调 6–25s）' : '单镜头最大拆分上限（HappyWan 2–45s）' }}
             </label>
             <div class="range-row">
-              <input v-model.number="maxSegSec" type="range" min="4" max="45" step="1" />
+              <input v-model.number="maxSegSec" type="range" min="4" max="30" step="1" />
               <span>{{ maxSegSec }}s</span>
             </div>
           </div>
@@ -192,7 +267,7 @@
             @click="handleAnalyze"
           >
             <Scissors :size="15" />
-            智能切镜分析与切段
+            智能切镜（黑场吸附 + 子镜头骨架）
           </button>
 
           <button
@@ -201,24 +276,46 @@
             @click="handleDetect"
           >
             <ScanFace :size="15" />
-            <template v-if="!segments.length">AI 识别人物与场景</template>
-            <template v-else-if="selectedSegmentIdList.length === 0">请先在左侧勾选要识别的分段</template>
+            <template v-if="!segments.length">多模态音画拉片与选角建档</template>
+            <template v-else-if="selectedSegmentIdList.length === 0">请先在左侧勾选要拉片的分段</template>
             <template v-else-if="selectedSegmentIdList.length === segments.length">
-              AI 识别勾选分段（全部 {{ segments.length }} 段）
+              多模态音画拉片（全部 {{ segments.length }} 段）
             </template>
             <template v-else>
-              AI 识别勾选分段（{{ selectedSegmentIdList.length }} / {{ segments.length }} 段）
+              多模态音画拉片（{{ selectedSegmentIdList.length }} / {{ segments.length }} 段）
             </template>
           </button>
 
           <p class="panel-note">
-            提示：不足 2 秒的碎镜头会自动并入相邻段，超过 {{ maxSegSec }} 秒的长镜头会均分；可在底部时间轴微调切点。
+            提示：多模态拉片会联合听音频与看分镜帧，自动输出 7 维导演分镜拆解、识别题材影调与跨场换装需求。
           </p>
         </div>
 
-        <!-- 步骤 ②：角色、服装道具与场景设定 -->
+        <!-- 步骤 ②：选角、音色、场景母版与资产矩阵 -->
         <div v-else-if="activeStep === 2" class="panel-stack">
-          <h4 class="panel-title">② 角色 · 服装道具 · 场景</h4>
+          <h4 class="panel-title">② 选角 · 音色 · 资产矩阵</h4>
+
+          <div class="asset-matrix-banner">
+            <div class="asset-matrix-stats">
+              <span>场景母版 <strong>{{ readySceneMasterCount }}/{{ scenes.length }}</strong></span>
+              <span>·</span>
+              <span>开场锚点图1 <strong>{{ readyAnchorCount }}/{{ segments.length }}</strong></span>
+              <span>·</span>
+              <span>音色 <strong>{{ voiceReadyCharCount }}/{{ characters.length }}</strong></span>
+            </div>
+            <button
+              class="btn btn-primary full-btn"
+              :disabled="!segments.length || isJobRunning"
+              @click="handlePrepareAssets(false)"
+            >
+              <Sparkles :size="15" />
+              一键准备视觉与音色资产矩阵
+            </button>
+            <p class="asset-matrix-tip">
+              自动并行生成：本土化空景母版 + 场次适配服装定妆图 + 每段开场构图锚点图（图1）+ 干声角色音色切片。
+            </p>
+          </div>
+
           <ReplaceCastScenePanel
             :project-id="projectId"
             :active-episode-id="activeEpisodeId"
@@ -242,12 +339,12 @@
           />
         </div>
 
-        <!-- 步骤 ③：HappyWan 视频替换与多版本验收 -->
+        <!-- 步骤 ③：导演分镜提示词、HappyWan 全模态参考生成与单段重抽 -->
         <div v-else-if="activeStep === 3" class="panel-stack">
-          <h4 class="panel-title">③ HappyWan 视频替换</h4>
+          <h4 class="panel-title">③ HappyWan 全模态参考分镜复刻</h4>
 
           <div class="field-group">
-            <label>HappyWan 视频模型配置</label>
+            <label>HappyWan 视频模型（reference 单向输出计费）</label>
             <select
               class="mini-select"
               :value="project?.settings?.videoConfigId || ''"
@@ -260,17 +357,77 @@
             </select>
           </div>
 
+          <!-- 当前段开场构图锚点（图1）与 7 维导演拉片摘要 -->
+          <div v-if="activeSegment" class="anchor-card">
+            <div class="anchor-head">
+              <strong>分段 #{{ activeSegment.idx }} 开场构图锚点（图1）</strong>
+              <button
+                type="button"
+                class="mini-btn"
+                :disabled="generatingAnchorSegId === activeSegment.id || Boolean(activeSegment.opening_anchor_task_id)"
+                @click="handleGenerateOpeningAnchor(activeSegment.id)"
+              >
+                {{ generatingAnchorSegId === activeSegment.id || activeSegment.opening_anchor_task_id ? '合成中…' : (activeSegment.opening_anchor_path ? '重绘锚点图1' : '生成锚点图1') }}
+              </button>
+            </div>
+            <div class="anchor-body">
+              <div
+                v-if="activeSegment.opening_anchor_path"
+                class="anchor-img-wrap"
+                title="点击放大查看开场锚点图1"
+                @click="studioLightboxItem = { kind: 'image', src: activeSegment.opening_anchor_path, title: `分段 #${activeSegment.idx} 开场构图锚点（图1）` }"
+              >
+                <img :src="mediaUrl(activeSegment.opening_anchor_path)" class="anchor-thumb" />
+              </div>
+              <div v-else class="anchor-empty">尚未生成开场锚点图（建议先在步骤 ② 一键准备资产矩阵或点击右上角生成）</div>
+              <div class="anchor-plan-meta" v-if="activeSegment.director_plan">
+                <div><strong>7维导演拉片已就绪</strong> · {{ activeSegment.director_plan.subShots?.length || 1 }} 镜 {{ activeSegment.director_plan.audioUsed ? '· 🎧音画联合' : '' }}</div>
+                <div class="muted-small" v-if="activeSegment.director_plan.sceneSummary">{{ activeSegment.director_plan.sceneSummary }}</div>
+                <div class="muted-small" v-if="activeSegment.director_plan.wardrobeNeeds?.some((w: any) => !w.compatible)">
+                  👗 已触发场景换装适配：{{ activeSegment.director_plan.wardrobeNeeds.filter((w: any) => !w.compatible).map((w: any) => `${w.characterName}(${w.lookLabel})`).join('、') }}
+                </div>
+              </div>
+              <div v-else class="anchor-plan-meta muted-small">
+                尚未执行 7 维导演拉片（可点击上方步骤 ①「多模态音画拉片」）
+              </div>
+            </div>
+          </div>
+
           <div v-if="activeSegment" class="field-group">
-            <label>片段 #{{ activeSegment.idx }} 额外编辑指令（可选）</label>
+            <label>片段 #{{ activeSegment.idx }} 导演补充指示 / 单段重抽修正要求</label>
             <textarea
               :value="activeSegment.prompt_extra"
               rows="2"
               class="field-textarea"
-              placeholder="例如：保留眼镜反光、衣摆随动作自然摆动"
+              placeholder="例如：镜头2反打女主微抬下巴保持冷漠眼神，不要微笑"
               @blur="e => handlePatchSegment(activeSegment.id, { prompt_extra: (e.target as HTMLTextAreaElement).value })"
             />
-            <button class="link-btn" @click="loadPromptPreview">查看 HappyWan 实际编辑提示词</button>
-            <pre v-if="promptPreviewText" class="prompt-pre">{{ promptPreviewText }}</pre>
+            <div class="prompt-toolbar-row">
+              <button class="link-btn" @click="loadPromptPreview">查看/编辑 HappyWan 完整分镜脚本</button>
+              <button
+                v-if="activeSegment.compiled_prompt_override"
+                class="link-btn warn-link"
+                @click="handlePatchSegment(activeSegment.id, { compiled_prompt_override: '' }); promptPreviewText = ''"
+              >
+                恢复自动编译
+              </button>
+            </div>
+            <div v-if="promptPreviewMeta" class="ref-badges-row">
+              <span v-for="rf in promptPreviewMeta.referenceLabels || []" :key="`${rf.tag}-${rf.label}`" class="ref-pill" :class="rf.kind">
+                {{ rf.tag }} {{ rf.label }}
+              </span>
+            </div>
+            <template v-if="promptPreviewOpen">
+              <textarea
+                v-model="promptEditDraft"
+                rows="9"
+                class="field-textarea mono-prompt"
+              />
+              <div class="btn-row" style="margin-top: 4px">
+                <button class="mini-btn" @click="saveCompiledPromptOverride">保存自定义脚本</button>
+                <button class="mini-btn" @click="promptPreviewOpen = false">收起</button>
+              </div>
+            </template>
           </div>
 
           <div class="btn-row">
@@ -279,20 +436,20 @@
               :disabled="!activeSegment"
               @click="openSubmitConfirm([activeSegment.id])"
             >
-              提交当前段
+              生成/重抽当前段
             </button>
             <button
               class="btn btn-secondary"
               :disabled="selectedIds.size === 0"
               @click="openSubmitConfirm(Array.from(selectedIds))"
             >
-              批量提交勾选 ({{ selectedIds.size }})
+              批量生成勾选 ({{ selectedIds.size }})
             </button>
           </div>
 
           <div v-if="activeSegment" class="take-list">
-            <div class="sub-head">片段 #{{ activeSegment.idx }} 视频版本 ({{ activeVideoTakes.length }})</div>
-            <div v-if="!activeVideoTakes.length" class="empty-mini">暂无替换视频版本</div>
+            <div class="sub-head">片段 #{{ activeSegment.idx }} 分镜复刻版本 ({{ activeVideoTakes.length }})</div>
+            <div v-if="!activeVideoTakes.length" class="empty-mini">暂无已生成的分镜视频版本</div>
             <div
               v-for="tk in activeVideoTakes"
               :key="tk.id"
@@ -309,7 +466,7 @@
 
                 <div v-if="tk.qa" class="qa-card">
                   <div class="qa-score">
-                    AI 质检：<strong>{{ tk.qa.score }}/10</strong>（身份 {{ tk.qa.identityScore }} · 动作 {{ tk.qa.motionFidelityScore }} · 光影 {{ tk.qa.lightingBlendScore }}）
+                    6格并排 QA：<strong>{{ tk.qa.score }}/10</strong>（身份 {{ tk.qa.identityScore }} · 分镜 {{ tk.qa.motionFidelityScore }} · 质感 {{ tk.qa.lightingBlendScore }}）
                   </div>
                   <div class="qa-sum">{{ tk.qa.summary }}</div>
                   <ul v-if="tk.qa.issues?.length" class="qa-issues">
@@ -332,26 +489,32 @@
                     class="mini-btn"
                     :disabled="qaRunningId === tk.id"
                     @click.stop="handleRunQa(tk.id)"
-                  >{{ qaRunningId === tk.id ? '质检中…' : 'AI 视觉质检' }}</button>
+                  >{{ qaRunningId === tk.id ? '质检中…' : '6格并排 QA' }}</button>
+                  <button
+                    class="mini-btn"
+                    @click.stop="handleQuickReroll(activeSegment.id, tk.qa?.issues?.join('；'))"
+                  >单段重抽</button>
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- 步骤 ④：拼接合成与验收导出 -->
+        <!-- 步骤 ④：拼接混音与成片导出 -->
         <div v-else class="panel-stack">
-          <h4 class="panel-title">④ 拼接合成与导出</h4>
+          <h4 class="panel-title">④ 拼接混音与验收导出</h4>
           <div class="spec-card">
             <div>总分段数：<strong>{{ segments.length }}</strong></div>
-            <div>已采用替换版：<strong>{{ adoptedCount }}</strong> 段</div>
+            <div>已采用复刻版：<strong>{{ adoptedCount }}</strong> 段</div>
             <div>自动回退原片：<strong>{{ Math.max(0, segments.length - adoptedCount) }}</strong> 段</div>
-            <div>音轨策略：<strong>原片音轨精确铺回</strong></div>
+            <div>
+              音轨策略：<strong>{{ (project?.settings?.audioOutputMode || 'native_voice') === 'native_voice' ? (project?.settings?.mixOriginalBgm !== false && activeEpisode?.bgm_audio_path ? '模式 A · 原生克隆语音 + BGM 闪避铺底' : '模式 A · HappyWan 原生克隆语音 + 拟音') : '模式 B · 外部译制音轨精准铺回' }}</strong>
+            </div>
           </div>
 
           <label class="switch-row">
             <input v-model="includeZip" type="checkbox" />
-            <span>同时打包导出各段素材 ZIP</span>
+            <span>同时打包导出每段独立视频 + 锚点图 + 提示词总表 ZIP</span>
           </label>
 
           <button
@@ -368,7 +531,7 @@
             <video :src="mediaUrl(project.export_path)" controls class="export-video" />
             <div class="btn-row">
               <a :href="mediaUrl(project.export_path)" download class="btn btn-primary btn-sm">下载成片 MP4</a>
-              <a v-if="project.export_zip_path" :href="mediaUrl(project.export_zip_path)" download class="btn btn-secondary btn-sm">下载素材 ZIP</a>
+              <a v-if="project.export_zip_path" :href="mediaUrl(project.export_zip_path)" download class="btn btn-secondary btn-sm">下载完整交付包 ZIP</a>
             </div>
           </div>
         </div>
@@ -387,7 +550,32 @@
     <!-- 参数设置弹窗 -->
     <div v-if="showSettings" class="modal-mask" @click.self="showSettings = false">
       <div class="modal-box">
-        <h3>工作台参数设置</h3>
+        <h3>分镜复刻工作台参数设置</h3>
+        <div class="field-group">
+          <label>目标本土化定位</label>
+          <input
+            class="field-input"
+            :value="project?.settings?.targetLocale || '欧美真人短剧（好莱坞电影质感）'"
+            @blur="e => updateSettings({ targetLocale: (e.target as HTMLInputElement).value })"
+          />
+        </div>
+        <div class="field-group">
+          <label>目标对白语种</label>
+          <input
+            class="field-input"
+            :value="project?.settings?.targetLanguage || 'English'"
+            @blur="e => updateSettings({ targetLanguage: (e.target as HTMLInputElement).value })"
+          />
+        </div>
+        <div class="field-group">
+          <label>自定义画面质感覆盖（留空则自动跟随多模态识别出的原片题材影调）</label>
+          <input
+            class="field-input"
+            placeholder="留空自动顺应各题材（都市/荒岛/古装/悬疑…）"
+            :value="project?.settings?.sceneStyle || ''"
+            @blur="e => updateSettings({ sceneStyle: (e.target as HTMLInputElement).value })"
+          />
+        </div>
         <div class="field-group">
           <label>分辨率档位（HappyWan）</label>
           <select
@@ -401,16 +589,32 @@
           </select>
         </div>
         <div class="field-group">
-          <label>后台并发生成上限（1–6，默认 2）</label>
+          <label>后台并发生成上限（1–8，默认 4）</label>
           <input
             type="number"
             min="1"
-            max="6"
+            max="8"
             class="field-input"
-            :value="project?.settings?.concurrency || 2"
-            @change="e => updateSettings({ concurrency: Number((e.target as HTMLInputElement).value) || 2 })"
+            :value="project?.settings?.concurrency || 4"
+            @change="e => updateSettings({ concurrency: Number((e.target as HTMLInputElement).value) || 4 })"
           />
         </div>
+        <label class="switch-row">
+          <input
+            type="checkbox"
+            :checked="project?.settings?.autoAdaptCostumes !== false"
+            @change="e => updateSettings({ autoAdaptCostumes: (e.target as HTMLInputElement).checked })"
+          />
+          <span>自动合成场次适配服装定妆图（如卧室睡衣 / 荒岛求生装 / 露腿及膝裙）</span>
+        </label>
+        <label class="switch-row" style="margin-top: 6px">
+          <input
+            type="checkbox"
+            :checked="project?.settings?.autoOpeningAnchor !== false"
+            @change="e => updateSettings({ autoOpeningAnchor: (e.target as HTMLInputElement).checked })"
+          />
+          <span>自动合成每段开场构图锚点图（图1）锁定首镜机位与站位</span>
+        </label>
         <div class="modal-actions">
           <button class="btn btn-primary" @click="showSettings = false">完成</button>
         </div>
@@ -427,7 +631,7 @@
 </template>
 
 <script setup lang="ts">
-import { Download, Loader2, Plus, ScanFace, Scissors, UploadCloud } from 'lucide-vue-next'
+import { Download, Loader2, Plus, ScanFace, Scissors, Sparkles, UploadCloud } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import ReplaceCastScenePanel from '~/components/replace/ReplaceCastScenePanel.vue'
 import ReplaceComparePlayer from '~/components/replace/ReplaceComparePlayer.vue'
@@ -471,9 +675,14 @@ const previewVideoTakeId = ref<number | null>(null)
 
 const uploading = ref(false)
 const uploadPct = ref(0)
-const segmentMode = ref<'merged' | 'per_shot'>('per_shot')
+const segmentMode = ref<'merged' | 'per_shot'>('merged')
 const maxSegSec = ref(15)
 const sceneThreshold = ref(0.22)
+const transcribingDub = ref(false)
+const generatingAnchorSegId = ref<number | null>(null)
+const promptPreviewOpen = ref(false)
+const promptEditDraft = ref('')
+const promptPreviewMeta = ref<any>(null)
 const playerRef = ref<any>(null)
 const playerTimeSec = ref(0)
 const savingCuts = ref(false)
@@ -504,23 +713,32 @@ const configuredCharCount = computed(() =>
 const configuredItemCount = computed(() =>
   items.value.filter(it => it.replace_enabled && Boolean(it.target_image_path || it.target_description)).length,
 )
+const readySceneMasterCount = computed(() =>
+  scenes.value.filter(s => Boolean(s.target_image_path)).length,
+)
+const readyAnchorCount = computed(() =>
+  segments.value.filter(s => Boolean(s.opening_anchor_path)).length,
+)
+const voiceReadyCharCount = computed(() =>
+  characters.value.filter(c => Boolean(c.voice_audio_path)).length,
+)
 const adoptedCount = computed(() => segments.value.filter(s => Boolean(s.adopted_video_take_id)).length)
 const selectedSegmentIdList = computed(() =>
   segments.value.filter(s => selectedIds.value.has(s.id)).map(s => s.id),
 )
 
 const stepItems = computed(() => [
-  { id: 1, num: '①', label: '素材与切镜', badge: segments.value.length ? `${segments.value.length}段` : undefined },
+  { id: 1, num: '①', label: '素材·音轨·分镜', badge: segments.value.length ? `${segments.value.length}段` : undefined },
   {
     id: 2,
     num: '②',
-    label: '角色·服装·道具',
-    badge: characters.value.length || items.value.length
-      ? `${characters.value.length}人${items.value.length ? `·${items.value.length}物` : ''}`
+    label: '选角·音色·资产',
+    badge: characters.value.length || scenes.value.length
+      ? `${characters.value.length}人·${readyAnchorCount.value}/${segments.value.length}锚`
       : undefined,
   },
-  { id: 3, num: '③', label: '视频替换', badge: segments.value.length ? `${adoptedCount.value}/${segments.value.length}` : undefined },
-  { id: 4, num: '④', label: '验收与导出' },
+  { id: 3, num: '③', label: '分镜复刻', badge: segments.value.length ? `${adoptedCount.value}/${segments.value.length}` : undefined },
+  { id: 4, num: '④', label: '混音与导出' },
 ])
 
 const activeSegment = computed(() => segments.value.find(s => s.id === activeSegmentId.value) || null)
@@ -660,6 +878,88 @@ function onSelectSegment(id: number) {
   activeSegmentId.value = id
   previewVideoTakeId.value = null
   promptPreviewText.value = ''
+  promptPreviewOpen.value = false
+  promptPreviewMeta.value = null
+}
+
+async function onUploadEpAudio(kind: 'dubbed_audio' | 'dry_vocal' | 'bgm_audio' | 'cues', ev: Event) {
+  const file = (ev.target as HTMLInputElement).files?.[0]
+  if (!file || !activeEpisodeId.value) return
+  try {
+    await replaceAPI.uploadEpisodeAudioTrack(projectId.value, activeEpisodeId.value, kind, file)
+    const labels: Record<string, string> = {
+      dubbed_audio: '译制混音轨',
+      dry_vocal: '纯配音干声',
+      bgm_audio: '纯净 BGM 伴奏轨',
+      cues: '字幕/译制台词报告',
+    }
+    toast.success(`${labels[kind] || '音频'}已上传绑定`)
+    await loadProject(false)
+  } catch (err: any) {
+    toast.error(err?.message || '上传失败')
+  }
+}
+
+async function handleTranscribeDub() {
+  if (!activeEpisodeId.value) return
+  transcribingDub.value = true
+  try {
+    const res = await replaceAPI.transcribeEpisodeDub(projectId.value, activeEpisodeId.value)
+    toast.success(`已自动转写识别 ${res.count} 句台词时间轴`)
+    await loadProject(false)
+  } catch (err: any) {
+    toast.error(err?.message || '自动转写失败')
+  } finally {
+    transcribingDub.value = false
+  }
+}
+
+async function handlePrepareAssets(forceAll = false) {
+  if (!activeEpisodeId.value) return
+  try {
+    await replaceAPI.prepareEpisodeAssets(projectId.value, activeEpisodeId.value, {
+      force_scene_masters: forceAll,
+      force_look_sheets: forceAll,
+      force_opening_anchors: forceAll,
+    })
+    toast.success('已启动后台视觉与音色资产矩阵准备（场景母版 + 适配造型 + 开场锚点图1 + 音色切片）')
+    await loadProject(false)
+  } catch (err: any) {
+    toast.error(err?.message || '启动资产准备失败')
+  }
+}
+
+async function handleGenerateOpeningAnchor(sid: number) {
+  generatingAnchorSegId.value = sid
+  try {
+    await replaceAPI.generateOpeningAnchor(projectId.value, sid)
+    toast.success('分段开场构图锚点图（图1）已生成')
+    await loadProject(false)
+  } catch (err: any) {
+    toast.error(err?.message || '生成开场锚点图失败')
+  } finally {
+    generatingAnchorSegId.value = null
+  }
+}
+
+async function saveCompiledPromptOverride() {
+  if (!activeSegment.value) return
+  await handlePatchSegment(activeSegment.value.id, { compiled_prompt_override: promptEditDraft.value })
+  toast.success('已保存本段自定义 HappyWan 分镜脚本')
+}
+
+async function handleQuickReroll(sid: number, qaIssues?: string) {
+  const hint = window.prompt('请输入单段重抽修正指令（留空则直接重抽）：', qaIssues || '')
+  if (hint === null) return
+  try {
+    await replaceAPI.rerollSegment(projectId.value, sid, {
+      retry_hint: hint.trim() || undefined,
+    })
+    toast.success('已提交单段 HappyWan 全模态参考重抽')
+    await loadProject(false)
+  } catch (err: any) {
+    toast.error(err?.message || '单段重抽失败')
+  }
 }
 
 async function handleJumpToAppearance(segId: number, timeSec: number, epId?: number) {
@@ -923,9 +1223,12 @@ async function loadPromptPreview() {
   if (!activeSegment.value) return
   try {
     const res = await replaceAPI.promptPreview(projectId.value, activeSegment.value.id)
-    promptPreviewText.value = `${res.prompt}\n\n[参考视频] ${res.referenceVideoUrls.length} 段\n[参考图片] ${res.referenceImageUrls.length} 张`
+    promptPreviewMeta.value = res
+    promptEditDraft.value = res.prompt
+    promptPreviewText.value = res.prompt
+    promptPreviewOpen.value = true
   } catch (err: any) {
-    toast.error(err?.message || '获取提示词预览失败')
+    toast.error(err?.message || '获取分镜脚本预览失败')
   }
 }
 
@@ -1147,6 +1450,184 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+.genre-line {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--accent);
+}
+.audio-import-card {
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.audio-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-1);
+}
+.mini-badge.ok {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(22, 163, 74, 0.14);
+  color: #16a34a;
+  font-weight: 600;
+}
+.audio-upload-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.mini-upload-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 6px;
+  border-radius: 7px;
+  border: 1px dashed var(--border);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: center;
+}
+.mini-upload-btn.ready {
+  border-style: solid;
+  border-color: rgba(22, 163, 74, 0.45);
+  background: rgba(22, 163, 74, 0.08);
+  color: #16a34a;
+  font-weight: 600;
+}
+.full-mini {
+  width: 100%;
+  text-align: center;
+}
+.asset-matrix-banner {
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(79, 70, 229, 0.06);
+  border: 1px solid rgba(79, 70, 229, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.asset-matrix-stats {
+  display: flex;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  flex-wrap: wrap;
+}
+.asset-matrix-stats strong {
+  color: var(--accent);
+}
+.asset-matrix-tip {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+.anchor-card {
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.anchor-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-1);
+}
+.anchor-body {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+}
+.anchor-img-wrap {
+  width: 58px;
+  height: 92px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.anchor-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.anchor-empty {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.45;
+}
+.anchor-plan-meta {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-1);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.muted-small {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+.prompt-toolbar-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 4px;
+}
+.warn-link {
+  color: #d97706 !important;
+}
+.ref-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0;
+}
+.ref-pill {
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  color: var(--text-1);
+}
+.ref-pill.opening_anchor {
+  background: rgba(79, 70, 229, 0.14);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ref-pill.voice {
+  background: rgba(16, 185, 129, 0.15);
+  color: #059669;
+  font-weight: 600;
+}
+.ref-pill.scene {
+  background: rgba(14, 165, 233, 0.14);
+  color: #0284c7;
+}
+.mono-prompt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 .banner-btn {
   border: 1px solid currentColor;

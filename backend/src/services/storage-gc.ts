@@ -191,6 +191,9 @@ export async function collectActiveMediaReferences(keepRecentTaskDays = 7): Prom
   for (const ep of rEpisodes) {
     addRefWithCompanions(ep.sourcePath, refs)
     addRefWithCompanions(ep.sourceAudioPath, refs)
+    addRefWithCompanions(ep.dubbedAudioPath, refs)
+    addRefWithCompanions(ep.dryVocalPath, refs)
+    addRefWithCompanions(ep.bgmAudioPath, refs)
     addRefWithCompanions(ep.posterPath, refs)
     addRefWithCompanions(ep.exportPath, refs)
     addRefWithCompanions(ep.exportZipPath, refs)
@@ -199,15 +202,28 @@ export async function collectActiveMediaReferences(keepRecentTaskDays = 7): Prom
   for (const s of rSegments) {
     addRefWithCompanions(s.clipPath, refs)
     addRefWithCompanions(s.keyframePath, refs)
+    addRefWithCompanions(s.openingAnchorPath, refs)
   }
   const rChars = await db.select().from(schema.replaceCharacters)
   for (const c of rChars) {
     addRefWithCompanions(c.thumbPath, refs)
     addRefWithCompanions(c.targetImagePath, refs)
+    addRefWithCompanions(c.voiceAudioPath, refs)
+    if (c.lookSheetsJson) {
+      try {
+        const sheets = JSON.parse(c.lookSheetsJson)
+        if (Array.isArray(sheets)) {
+          for (const sh of sheets) {
+            if (sh && typeof sh.imagePath === 'string') addRefWithCompanions(sh.imagePath, refs)
+          }
+        }
+      } catch {}
+    }
   }
   const rScenes = await db.select().from(schema.replaceScenes)
   for (const sc of rScenes) {
     addRefWithCompanions(sc.thumbPath, refs)
+    addRefWithCompanions(sc.sourceWideFramePath, refs)
     addRefWithCompanions(sc.targetImagePath, refs)
   }
   const rItems = await db.select().from(schema.replaceItems)
@@ -219,6 +235,65 @@ export async function collectActiveMediaReferences(keepRecentTaskDays = 7): Prom
   for (const tk of rTakes) {
     addRefWithCompanions(tk.rawPath, refs)
     addRefWithCompanions(tk.normalizedPath, refs)
+  }
+  const cAssets = await db.select().from(schema.castAssets)
+  for (const ca of cAssets) {
+    addRefWithCompanions(ca.imagePath, refs)
+    addRefWithCompanions(ca.voiceAudioPath, refs)
+  }
+
+  // 复刻工作室（视频编辑翻拍 + 跨集资产圣经）活跃媒体保护
+  const rmEps = await db.select().from(schema.remakeEpisodes)
+  for (const ep of rmEps) {
+    addRefWithCompanions(ep.sourceVideoPath, refs)
+    addRefWithCompanions(ep.posterPath, refs)
+    addRefWithCompanions(ep.dubbedAudioPath, refs)
+    addRefWithCompanions(ep.dryVocalPath, refs)
+    addRefWithCompanions(ep.bgmAudioPath, refs)
+    addRefWithCompanions(ep.lastFramePath, refs)
+    addRefWithCompanions(ep.exportPath, refs)
+    addRefWithCompanions(ep.exportSrtPath, refs)
+  }
+  const rmChars = await db.select().from(schema.remakeCharacters)
+  for (const c of rmChars) {
+    addRefWithCompanions(c.sourceThumbPath, refs)
+    addRefWithCompanions(c.baseImagePath, refs)
+    addRefWithCompanions(c.voiceSamplePath, refs)
+    if (c.lookSheetsJson) {
+      try {
+        const looks = JSON.parse(c.lookSheetsJson)
+        if (Array.isArray(looks)) {
+          for (const lk of looks) {
+            if (lk && typeof lk.imagePath === 'string') addRefWithCompanions(lk.imagePath, refs)
+            if (lk && typeof lk.sourceRefPath === 'string') addRefWithCompanions(lk.sourceRefPath, refs)
+          }
+        }
+      } catch {}
+    }
+  }
+  const rmScenes = await db.select().from(schema.remakeScenes)
+  for (const sc of rmScenes) {
+    addRefWithCompanions(sc.sourceAnchorPath, refs)
+    addRefWithCompanions(sc.masterImagePath, refs)
+  }
+  const rmProps = await db.select().from(schema.remakeProps)
+  for (const pr of rmProps) {
+    addRefWithCompanions(pr.sourceCropPath, refs)
+    addRefWithCompanions(pr.masterImagePath, refs)
+  }
+  const rmSegs = await db.select().from(schema.remakeSegments)
+  for (const s of rmSegs) {
+    addRefWithCompanions(s.sourceClipPath, refs)
+    addRefWithCompanions(s.sourceDubClipPath, refs)
+    addRefWithCompanions(s.contactSheetPath, refs)
+  }
+  const rmTakes = await db.select().from(schema.remakeTakes)
+  for (const tk of rmTakes) {
+    addRefWithCompanions(tk.refVideoPath, refs)
+    addRefWithCompanions(tk.rawVideoPath, refs)
+    addRefWithCompanions(tk.normVideoPath, refs)
+    collectJsonRefs(tk.refImagesJson, refs)
+    collectJsonRefs(tk.refAudiosJson, refs)
   }
 
   return refs

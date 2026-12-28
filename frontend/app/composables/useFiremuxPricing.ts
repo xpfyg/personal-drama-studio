@@ -127,7 +127,7 @@ function normalizeBillingRes(model: string, resolution?: string | null): string 
   if (m.startsWith('wan3.0-video') || m.startsWith('happywan')) {
     return r === '480p' ? '480P' : r === '1080p' ? '1080P' : '720P'
   }
-  if (/^(?:doubao-)?seedance-(?:2-5|2-0-\d{6})$/i.test(m) || m.startsWith('doubao-seedance-2-5') || m.startsWith('seedance-2-5')) {
+  if (/^(?:doubao-)?seedance-(?:2-[56]|2-0-\d{6})$/i.test(m) || /^(?:doubao-)?seedance-2-[56]/.test(m)) {
     return r === '480p' ? '480p' : r === '1080p' ? '1080p' : '720p'
   }
   return r === '480p' ? '480p' : '720p'

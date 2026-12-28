@@ -57,7 +57,9 @@
   "layout": {
     "nav": {
       "projects": "프로젝트",
+      "assets": "에셋 라이브러리",
       "replace": "교체 스튜디오",
+      "remake": "리메이크 스튜디오",
       "settings": "설정"
     },
     "banner": {

@@ -169,6 +169,7 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   // 校验规范目录（含内部 references/ 与 scripts/）、各检测到的 Agent 目录及全局 pds CLI
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'SKILL.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'video-translate.md')), true)
+  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'remake-studio.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'audio-understand.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'clay-3d-modeling.md')), true)
   assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'seed-audio-pe.md')), true)
@@ -193,6 +194,8 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
     assert.match(directSymHelp, /pds|doctor|storyboards/i)
     const pathLookupHelp = execFileSync('pds', ['help'], { encoding: 'utf8', env: testEnv })
     assert.match(pathLookupHelp, /pds|doctor|storyboards/i)
+    assert.match(pathLookupHelp, /cast-assets/)
+    assert.match(pathLookupHelp, /remake analyze/)
   }
 
   const expectedManifest = JSON.parse(
@@ -208,6 +211,13 @@ test('GET/POST /skills/external detects agents, installs skills + pds CLI, and d
   assert.match(installedVideoTranslateMd, /translate extract-audio/)
   assert.match(installedVideoTranslateMd, /COPYRIGHT_RESTRICTED/)
   assert.match(installedVideoTranslateMd, /严禁先全局理解/)
+  const installedRemakeMd = fs.readFileSync(
+    path.join(fakeHome, '.agents', 'skills', 'personal-drama-studio', 'references', 'remake-studio.md'),
+    'utf8',
+  )
+  assert.match(installedRemakeMd, /pds remake analyze/)
+  assert.match(installedRemakeMd, /pds cast-assets/)
+  assert.match(installedRemakeMd, /480p/)
   assert.equal(installed.status.skills.every((s: any) => s.status === 'up_to_date'), true)
   assert.equal(installed.status.cli.installed, true)
 

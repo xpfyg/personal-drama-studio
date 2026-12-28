@@ -86,6 +86,18 @@ function roundCny(v: number): number {
 /** 内置 Firemux 价格快照（兜底使用，与线上 /sys/model/page 同步时以线上为准） */
 const FALLBACK_CATALOG: Record<string, FiremuxModelPricing> = {
   // === Video ===
+  'doubao-seedance-2-6-flash-261215': {
+    name: 'doubao-seedance-2-6-flash-261215', fullName: 'Doubao Seedance 2.6 Flash', serviceType: 'video', factory: 'volcengine',
+    billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 1,
+    price: null, inputPrice: null, outputPrice: 4.117647,
+    pricingConfig: { conversionRate: 6.8, inputVideoOutputPrice: 2.5, maxDuration: 30, defaultFps: 24, defaultResolution: '720p', pricingBasis: 'official_video_token_dual_tier' },
+  },
+  'doubao-seedance-2-6-261215': {
+    name: 'doubao-seedance-2-6-261215', fullName: 'Doubao Seedance 2.6', serviceType: 'video', factory: 'volcengine',
+    billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 1,
+    price: null, inputPrice: null, outputPrice: 10.44776119,
+    pricingConfig: { conversionRate: 6.8, inputVideoOutputPrice: 6.26865672, maxDuration: 30, defaultFps: 24, defaultResolution: '720p', pricingBasis: 'official_video_token_dual_tier' },
+  },
   'doubao-seedance-2-5-flash-261115': {
     name: 'doubao-seedance-2-5-flash-261115', fullName: 'Doubao Seedance 2.5 Flash', serviceType: 'video', factory: 'volcengine',
     billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 1,
@@ -288,6 +300,8 @@ const FALLBACK_CATALOG: Record<string, FiremuxModelPricing> = {
   'seedream-5-0-pro-260628': { name: 'seedream-5-0-pro-260628', fullName: 'Seedream 5.0 Pro', serviceType: 'image', factory: 'volcengine', billingType: 'unified', priceUnit: 'image', currency: 'USD', discountRate: 0.95, price: 0.044118, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
   'seedream-5-0-flash-260915': { name: 'seedream-5-0-flash-260915', fullName: 'Seedream 5.0 Flash', serviceType: 'image', factory: 'volcengine', billingType: 'unified', priceUnit: 'image', currency: 'USD', discountRate: 0.95, price: 0.017647, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
 
+  'seedance-2-6-flash-261215': { name: 'seedance-2-6-flash-261215', fullName: 'Seedance 2.6 Flash', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 4.117647, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, maxDuration: 30, inputVideoOutputPrice: 2.5 } },
+  'seedance-2-6-261215': { name: 'seedance-2-6-261215', fullName: 'Seedance 2.6', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 10.447761, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, maxDuration: 30, inputVideoOutputPrice: 6.268657 } },
   'seedance-2-5-260628': { name: 'seedance-2-5-260628', fullName: 'Seedance 2.5', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 5.441176, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 3.235294 } },
   'seedance-2-0-fast-260128': { name: 'seedance-2-0-fast-260128', fullName: 'Seedance 2.0 Fast', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 5.441176, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 3.235294 } },
   'seedance-2-0-260128': { name: 'seedance-2-0-260128', fullName: 'Seedance 2.0', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 6.764706, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 6.764706 } },
@@ -889,7 +903,7 @@ function normalizeBillingVideoResolution(model: string, resolution?: string | nu
     if (r === '1080p') return '1080P'
     return '720P'
   }
-  if (/^(?:doubao-)?seedance-(?:2-5|2-0-\d{6})$/i.test(m) || m.startsWith('doubao-seedance-2-5') || m.startsWith('seedance-2-5')) {
+  if (/^(?:doubao-)?seedance-(?:2-[56]|2-0-\d{6})$/i.test(m) || /^(?:doubao-)?seedance-2-[56]/.test(m)) {
     if (r === '480p') return '480p'
     if (r === '1080p') return '1080p'
     return '720p'

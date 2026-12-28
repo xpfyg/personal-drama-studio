@@ -1,9 +1,10 @@
 /**
- * 替换工作室异步任务编排与后台 Watcher（关键帧定妆 / HappyWan 视频编辑 / 角色场景目标生图）
+ * 替换工作室异步任务编排与后台 Watcher（分镜复刻 v2 · HappyWan 全模态参考生成）
  *
- * - 复用现有 generateImage / generateVideo，不传 storyboardId / dramaId，避免污染剧集业务表
- * - 按项目 concurrency（默认 2）控制 HappyWan 视频编辑并发度
- * - 完成后将产物复制到 static/replace/<projectId>/，并对视频执行 FFmpeg 时长/帧率/分辨率归一化
+ * - 纯 HappyWan 全模态参考模式（reference_task_type="reference"，零 reference_video，单向输出计费省 50%）
+ * - 图1=开场构图锚点 + 图2..K=角色适配造型图/外部定妆图 + 图M=本土化场景母版 + 音频1..P=角色参考音色
+ * - 模式 A（native_voice 默认）：启用模型原生多角色克隆配音与物理拟音，归一化时完整保留并同步对齐音频流
+ * - 模式 B（external_dub_sync）：静音生成，导出时精确铺回外部译制音轨
  * - 进程重启时由 resumeInterruptedReplaceTasks() 自动恢复监控
  */
 import fs from 'node:fs'
@@ -19,12 +20,13 @@ import { extractVideoPoster } from '../../utils/video-poster.js'
 import { resolveHappyWanVideoConfig } from './estimate.js'
 import { normalizeVideoTake } from './ffmpeg-ops.js'
 import {
-  buildHappyWanVideoEditPrompt,
+  buildHappyWanStoryboardReferencePrompt,
   buildKeyframeEditPrompt,
   type PromptCharacterBinding,
   type PromptItemBinding,
   type PromptSceneConfig,
 } from './prompt-builder.js'
+import { resolveCharacterImageForSegment } from './storyboard-assets.js'
 import {
   normalizeCharacterMode,
   normalizeItemType,
@@ -33,6 +35,7 @@ import {
   type ReplaceSegmentBinding,
   type ReplaceSegmentItemBinding,
   type ReplaceSubShot,
+  type SegmentDirectorPlan,
 } from './types.js'
 
 function toAbsPath(rel: string): string {
@@ -115,22 +118,40 @@ function inferImageSize(width?: number | null, height?: number | null): string {
   return '1920x1080'
 }
 
+function parseDirectorPlan(raw?: string | null): SegmentDirectorPlan | null {
+  if (!raw) return null
+  try {
+    const p = JSON.parse(raw)
+    if (p && typeof p === 'object' && Array.isArray(p.subShots)) return p as SegmentDirectorPlan
+    return null
+  } catch {
+    return null
+  }
+}
+
 /**
- * 组装某分段当前的绑定角色与场景配置，供关键帧、视频编辑与前端提示词预览共用
+ * 组装某分段当前的绑定角色、适配服装造型图、参考音色、导演拉片与场景配置，供预览、开场锚点与 HappyWan 参考生成共用
  */
 export async function buildSegmentPromptContext(segmentId: number): Promise<{
   project: typeof schema.replaceProjects.$inferSelect
+  episode: typeof schema.replaceEpisodes.$inferSelect | null
   segment: typeof schema.replaceSegments.$inferSelect
+  directorPlan: SegmentDirectorPlan | null
   characters: PromptCharacterBinding[]
   items: PromptItemBinding[]
   scene: PromptSceneConfig | null
   adoptedKeyframePath: string | null
+  openingAnchorPath: string | null
 }> {
   const [segment] = await db.select().from(schema.replaceSegments).where(eq(schema.replaceSegments.id, segmentId))
   if (!segment) throw new Error('分段不存在')
   const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, segment.projectId))
   if (!project) throw new Error('替换项目不存在')
+  const episode = segment.episodeId
+    ? ((await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, segment.episodeId)))[0] ?? null)
+    : null
 
+  const directorPlan = parseDirectorPlan(segment.directorPlanJson)
   const allChars = await db.select().from(schema.replaceCharacters)
     .where(eq(schema.replaceCharacters.projectId, project.id))
   const charMap = new Map(allChars.map(c => [c.id, c]))
@@ -138,26 +159,56 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
   const bindings = parseBindings(segment.bindingsJson)
   const characters: PromptCharacterBinding[] = []
   const appearingCharIds = new Set<number>()
-  for (const b of bindings) {
-    const ch = charMap.get(b.characterId)
-    if (!ch) continue
+
+  const pushChar = (ch: typeof allChars[number], b?: ReplaceSegmentBinding) => {
     appearingCharIds.add(ch.id)
     const replaceMode = normalizeCharacterMode(ch.replaceMode, ch.replaceEnabled)
+    const resolvedLook = resolveCharacterImageForSegment(ch, directorPlan)
     characters.push({
       characterId: ch.id,
       name: ch.name,
-      orientation: b.orientation,
-      originalAppearance: b.originalAppearance || ch.originalAppearance,
-      screenPosition: b.screenPosition || '画面中',
+      orientation: b?.orientation || 'front',
+      originalAppearance: b?.originalAppearance || ch.originalAppearance,
+      screenPosition: b?.screenPosition || '画面中',
       replaceEnabled: replaceMode !== 'keep',
       replaceMode,
       targetImagePath: ch.targetImagePath,
+      resolvedImagePath: resolvedLook.imagePath,
+      resolvedLookLabel: resolvedLook.lookLabel,
+      resolvedOutfitOverride: resolvedLook.outfitOverride,
       targetDescription: ch.targetDescription,
-      anchorTimeSec: b.anchorTimeSec,
+      voiceAudioPath: ch.voiceAudioPath && fs.existsSync(toAbsPath(ch.voiceAudioPath)) ? ch.voiceAudioPath : null,
+      gender: ch.gender,
+      speakerLabel: ch.speakerLabel,
+      anchorTimeSec: b?.anchorTimeSec,
     })
   }
 
-  // 组装本段生效的服装与道具（自动带出本段出场角色绑定的服装/手持商品 + 本段显式绑定的独立商品/道具）
+  for (const b of bindings) {
+    const ch = charMap.get(b.characterId)
+    if (!ch) continue
+    pushChar(ch, b)
+  }
+
+  // 若导演拉片里的子镜头出现了额外角色（但 bindingsJson 漏绑），一并补齐避免缺参考图或音色
+  if (directorPlan && !directorPlan.isEmptyShot) {
+    for (const ss of directorPlan.subShots || []) {
+      for (const sub of ss.subjectsInFrame || []) {
+        if (sub.characterId && !appearingCharIds.has(sub.characterId)) {
+          const ch = charMap.get(sub.characterId)
+          if (ch) pushChar(ch)
+        }
+      }
+      for (const dl of ss.dialogueLines || []) {
+        if (dl.speakerCharacterId && !appearingCharIds.has(dl.speakerCharacterId)) {
+          const ch = charMap.get(dl.speakerCharacterId)
+          if (ch) pushChar(ch)
+        }
+      }
+    }
+  }
+
+  // 组装本段生效的服装与道具
   const allItems = await db.select().from(schema.replaceItems)
     .where(eq(schema.replaceItems.projectId, project.id))
   const itemMap = new Map(allItems.map(it => [it.id, it]))
@@ -166,7 +217,6 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
   const includedItemIds = new Set<number>()
   const items: PromptItemBinding[] = []
 
-  // 1) 本段显式绑定且未禁用的服装/道具
   for (const b of explicitItemBindings) {
     if (b.disabled) continue
     const it = itemMap.get(b.itemId)
@@ -188,7 +238,6 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
     })
   }
 
-  // 2) 自动继承本段出场角色名下已启用且未被本段禁用的服装/手持道具
   for (const it of allItems) {
     if (includedItemIds.has(it.id) || disabledItemIds.has(it.id)) continue
     if (!it.replaceEnabled) continue
@@ -215,6 +264,7 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
     const [sc] = await db.select().from(schema.replaceScenes).where(eq(schema.replaceScenes.id, segment.sceneId))
     if (sc) {
       scene = {
+        id: sc.id,
         name: sc.name,
         originalDescription: sc.originalDescription,
         replaceEnabled: Boolean(sc.replaceEnabled),
@@ -224,24 +274,50 @@ export async function buildSegmentPromptContext(segmentId: number): Promise<{
     }
   }
 
-  return { project, segment, characters, items, scene, adoptedKeyframePath: null }
+  let adoptedKeyframePath: string | null = null
+  if (segment.adoptedKeyframeTakeId) {
+    const [kfTake] = await db.select().from(schema.replaceTakes).where(eq(schema.replaceTakes.id, segment.adoptedKeyframeTakeId))
+    if (kfTake?.normalizedPath && fs.existsSync(toAbsPath(kfTake.normalizedPath))) {
+      adoptedKeyframePath = kfTake.normalizedPath
+    }
+  }
+  const openingAnchorPath = (segment.openingAnchorPath && fs.existsSync(toAbsPath(segment.openingAnchorPath)))
+    ? segment.openingAnchorPath
+    : adoptedKeyframePath
+
+  return { project, episode, segment, directorPlan, characters, items, scene, adoptedKeyframePath, openingAnchorPath }
 }
 
 /**
- * 预览某分段即将发给 HappyWan 的视频编辑提示词与参考素材列表
+ * 预览某分段即将发给 HappyWan 全模态参考模式（reference）的完整电影级提示词、参考图与音色列表
  */
-export async function previewSegmentVideoEditPrompt(segmentId: number) {
+export async function previewSegmentVideoEditPrompt(segmentId: number, retryHint?: string | null) {
   const ctx = await buildSegmentPromptContext(segmentId)
-  if (!ctx.segment.clipPath) throw new Error('分段视频尚未切出')
-  return buildHappyWanVideoEditPrompt({
-    clipPath: ctx.segment.clipPath,
-    skipKeyframe: true,
+  const settings = parseReplaceSettings(ctx.project.settingsJson)
+  const segDur = Math.max(2, ctx.segment.endSec - ctx.segment.startSec)
+  const built = buildHappyWanStoryboardReferencePrompt({
+    durationSec: segDur,
+    aspectRatio: ctx.episode?.aspectRatio || ctx.project.aspectRatio || '9:16',
+    targetLocale: settings.targetLocale,
+    targetLanguage: settings.targetLanguage,
+    sceneStyle: settings.sceneStyle,
+    episodeGenreAndTone: ctx.episode?.episodeGenreAndTone,
+    audioOutputMode: settings.audioOutputMode,
+    openingAnchorPath: ctx.openingAnchorPath,
+    directorPlan: ctx.directorPlan,
     subShots: parseSubShots(ctx.segment.subShotsJson),
     characters: ctx.characters,
     items: ctx.items,
     scene: ctx.scene,
     promptExtra: ctx.segment.promptExtra,
+    promptOverride: ctx.segment.compiledPromptOverride,
+    retryHint,
   })
+  return {
+    ...built,
+    audioOutputMode: settings.audioOutputMode,
+    directorPlan: ctx.directorPlan,
+  }
 }
 
 /**
@@ -400,16 +476,20 @@ export async function submitKeyframeTakes(projectId: number, segmentIds: number[
 }
 
 /**
- * 阶段 ③ 批量入队 HappyWan 视频编辑任务
+ * 阶段 ③ 批量入队（或单段重抽）HappyWan 全模态参考分镜复刻视频任务（零 reference_video！）
  */
-export async function enqueueVideoEditTakes(projectId: number, segmentIds: number[]) {
+export async function enqueueVideoEditTakes(
+  projectId: number,
+  segmentIds: number[],
+  opts?: { promptOverride?: string | null; retryHint?: string | null },
+) {
   const [project] = await db.select().from(schema.replaceProjects).where(eq(schema.replaceProjects.id, projectId))
   if (!project) throw new Error('替换项目不存在')
   const settings = parseReplaceSettings(project.settingsJson)
 
   const happyWan = await resolveHappyWanVideoConfig(settings.videoConfigId)
   if (!happyWan) {
-    throw new Error('替换工作室当前仅支持 HappyWan 模型（happywan / happywan-prime），请先在「设置 → 视频模型」中添加或启用阿里云百炼 / 兼容网关的 happywan 配置')
+    throw new Error('视觉替换分镜复刻引擎需要 HappyWan 模型（happywan / happywan-prime），请先在「设置 → 视频模型」中添加或启用阿里云百炼 / 兼容网关的 happywan 配置')
   }
 
   const uniqueIds = Array.from(new Set(segmentIds.map(Number).filter(n => Number.isInteger(n) && n > 0)))
@@ -430,16 +510,25 @@ export async function enqueueVideoEditTakes(projectId: number, segmentIds: numbe
     if (busySegIds.has(segId)) continue
     const ctx = await buildSegmentPromptContext(segId)
     if (ctx.segment.projectId !== projectId) continue
-    if (!ctx.segment.clipPath) continue
 
-    const built = buildHappyWanVideoEditPrompt({
-      clipPath: ctx.segment.clipPath,
-      skipKeyframe: true,
+    const segDur = Math.max(2, ctx.segment.endSec - ctx.segment.startSec)
+    const built = buildHappyWanStoryboardReferencePrompt({
+      durationSec: segDur,
+      aspectRatio: ctx.episode?.aspectRatio || ctx.project.aspectRatio || '9:16',
+      targetLocale: settings.targetLocale,
+      targetLanguage: settings.targetLanguage,
+      sceneStyle: settings.sceneStyle,
+      episodeGenreAndTone: ctx.episode?.episodeGenreAndTone,
+      audioOutputMode: settings.audioOutputMode,
+      openingAnchorPath: ctx.openingAnchorPath,
+      directorPlan: ctx.directorPlan,
       subShots: parseSubShots(ctx.segment.subShotsJson),
       characters: ctx.characters,
       items: ctx.items,
       scene: ctx.scene,
       promptExtra: ctx.segment.promptExtra,
+      promptOverride: opts?.promptOverride ?? ctx.segment.compiledPromptOverride,
+      retryHint: opts?.retryHint,
     })
 
     const ts = now()
@@ -640,11 +729,13 @@ async function syncProcessingTakes(): Promise<boolean> {
           const normAbs = path.join(STORAGE_ROOT, 'replace', String(take.projectId), 'takes', `vid_${take.id}_norm.mp4`)
           const targetDur = Math.max(0.5, segment.endSec - segment.startSec)
           const workingFps = Math.min(60, Math.max(24, Math.round(ep?.fps || project.fps || 24)))
+          const projSettings = parseReplaceSettings(project.settingsJson)
           const { actualDurationSec, decision } = await normalizeVideoTake(toAbsPath(rawRel), normAbs, {
             targetDurationSec: targetDur,
             width: ep?.width || project.width || 1280,
             height: ep?.height || project.height || 720,
             fps: workingFps,
+            preserveAudio: projSettings.audioOutputMode === 'native_voice',
           })
           const normRel = toRelPath(normAbs)
           await extractVideoPoster(normRel).catch(() => {})
@@ -718,28 +809,40 @@ async function promoteQueuedVideoTakes(): Promise<boolean> {
         throw new Error('未找到可用的 HappyWan 视频模型配置')
       }
       const ctx = await buildSegmentPromptContext(take.segmentId)
-      if (!ctx.segment.clipPath) throw new Error('分段视频文件不存在')
+      const segDur = Math.max(2, ctx.segment.endSec - ctx.segment.startSec)
+      const targetIntDuration = Math.min(45, Math.max(2, Math.round(segDur)))
+      const targetAspectRatio = ctx.episode?.aspectRatio || ctx.project.aspectRatio || '9:16'
+      const isNativeVoice = settings.audioOutputMode === 'native_voice'
 
-      const built = buildHappyWanVideoEditPrompt({
-        clipPath: ctx.segment.clipPath,
-        skipKeyframe: true,
+      const built = buildHappyWanStoryboardReferencePrompt({
+        durationSec: targetIntDuration,
+        aspectRatio: targetAspectRatio,
+        targetLocale: settings.targetLocale,
+        targetLanguage: settings.targetLanguage,
+        sceneStyle: settings.sceneStyle,
+        episodeGenreAndTone: ctx.episode?.episodeGenreAndTone,
+        audioOutputMode: settings.audioOutputMode,
+        openingAnchorPath: ctx.openingAnchorPath,
+        directorPlan: ctx.directorPlan,
         subShots: parseSubShots(ctx.segment.subShotsJson),
         characters: ctx.characters,
         items: ctx.items,
         scene: ctx.scene,
         promptExtra: ctx.segment.promptExtra,
+        promptOverride: take.prompt || ctx.segment.compiledPromptOverride,
       })
 
       const sysTaskId = await generateVideo({
-        prompt: built.prompt,
+        prompt: take.prompt || built.prompt,
         model: happyWan.config.model,
         configId: happyWan.config.id,
-        referenceMode: 'edit',
-        referenceVideoUrls: built.referenceVideoUrls,
+        referenceMode: 'reference',
+        // 严格零 referenceVideoUrls：彻底走纯全模态参考分镜复刻路线（单向计费省 50%，杜绝东亚原脸与中文字幕直透）
         referenceImageUrls: built.referenceImageUrls.length ? built.referenceImageUrls : undefined,
-        generateAudio: false,
-        duration: -1,
-        aspectRatio: 'adaptive',
+        referenceAudioUrls: isNativeVoice && built.referenceAudioUrls.length ? built.referenceAudioUrls : undefined,
+        generateAudio: isNativeVoice,
+        duration: targetIntDuration,
+        aspectRatio: targetAspectRatio,
         resolution: settings.resolution,
         watermark: false,
       })
@@ -748,7 +851,7 @@ async function promoteQueuedVideoTakes(): Promise<boolean> {
         .set({
           sysTaskId,
           status: 'processing',
-          prompt: built.prompt,
+          prompt: take.prompt || built.prompt,
           updatedAt: now(),
         })
         .where(eq(schema.replaceTakes.id, take.id))

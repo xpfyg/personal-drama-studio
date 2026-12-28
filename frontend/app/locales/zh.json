@@ -79,7 +79,9 @@
   "layout": {
     "nav": {
       "projects": "项目",
+      "assets": "资产库",
       "replace": "替换工作室",
+      "remake": "复刻工作室",
       "settings": "设置"
     },
     "banner": {

@@ -880,20 +880,24 @@ export async function recoverVideoTask(id: number): Promise<void> {
 
 export async function resumeInterruptedTasks() {
   const tasks = await db.select().from(schema.sysTask).where(eq(schema.sysTask.status, 'processing')).orderBy(desc(schema.sysTask.id))
+  const queuedToReenqueue: Array<typeof schema.sysTask.$inferSelect> = []
   for (const task of tasks) {
     if (task.type === 'video' && (task.taskId || task.resultUrl)) {
       try { await recoverVideoTask(task.id) } catch (error) { await failTask(task.id, safeTaskError(error), 'recovery_failed') }
     } else if (task.stage === 'queued' && task.configId && !task.taskId && !task.resultUrl) {
-      // 排队中尚未向上游发送请求即重启的任务：安全重新入队，不会重复计费
-      const cfg = await getConfigById(task.configId)
-      if (cfg) {
-        enqueueGenerationTask(task.id, task.type as TaskType, cfg, () => processTask(task.id, cfg))
-      } else {
-        await failTask(task.id, '服务重启且原服务配置已停用，排队任务已取消', 'interrupted')
-      }
+      queuedToReenqueue.push(task)
     } else {
       await failTask(task.id, task.type === 'video' ? '服务中断，提交结果待确认，请先核对上游记录' : '服务重启，生成任务中断，请重试',
         task.type === 'video' ? 'submission_unknown' : 'interrupted')
+    }
+  }
+  // 排队中尚未向上游发送请求即重启的任务：按原始入队先后顺序（id 升序）安全重新入队，不会重复计费
+  for (const task of queuedToReenqueue.reverse()) {
+    const cfg = await getConfigById(task.configId!)
+    if (cfg) {
+      enqueueGenerationTask(task.id, task.type as TaskType, cfg, () => processTask(task.id, cfg))
+    } else {
+      await failTask(task.id, '服务重启且原服务配置已停用，排队任务已取消', 'interrupted')
     }
   }
 }

@@ -47,7 +47,7 @@ function isWan3Model(model: string): boolean {
 }
 
 function isSeedance25Model(model: string): boolean {
-  return /^(?:doubao-)?seedance-2-5/i.test(model)
+  return /^(?:doubao-)?seedance-2-[56]/i.test(model)
 }
 
 function supports1080pModel(model: string): boolean {

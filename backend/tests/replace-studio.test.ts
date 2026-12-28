@@ -461,7 +461,7 @@ test('end-to-end Replace Studio API: synthetic video upload → analyze → manu
   })
   assert.equal(emptyDetectResp.status, 400)
 
-  // 6. 费用预估接口返回双向计费秒数
+  // 6. 费用预估接口返回单向输出计费秒数（全模态参考分镜复刻模式：零输入视频计费，省 50%）
   const estResp = await app.request(`/api/v1/replace/${projectId}/estimate`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -470,7 +470,9 @@ test('end-to-end Replace Studio API: synthetic video upload → analyze → manu
   assert.equal(estResp.status, 200)
   const estJson: any = await estResp.json()
   assert.equal(estJson.data.segmentCount, 2)
-  assert.ok(estJson.data.totalBilledSec >= 11.5)
+  assert.equal(estJson.data.inputVideoSec, 0)
+  assert.equal(estJson.data.billingMode, 'reference_output_only')
+  assert.ok(estJson.data.totalBilledSec >= 5 && estJson.data.totalBilledSec <= 8)
 
   // 7. 同步导出成片 MP4 + 分段 ZIP（全部回退原片）
   const exportResp = await app.request(`/api/v1/replace/${projectId}/export`, {
@@ -574,8 +576,8 @@ test('resumeInterruptedReplaceTasks recovers stale running jobJson and POST /:id
   assert.equal(cancelJson.data.project.job, null)
 })
 
-test('multi-episode Replace Studio defaults to per_shot, isolates episode segments/files, and preserves shared bound characters across episodes', async () => {
-  assert.equal(DEFAULT_REPLACE_SETTINGS.segmentMode, 'per_shot')
+test('multi-episode Replace Studio defaults to merged (10-15s), isolates episode segments/files, and preserves shared bound characters across episodes', async () => {
+  assert.equal(DEFAULT_REPLACE_SETTINGS.segmentMode, 'merged')
 
   const synthPath = path.join(root, 'synthetic_ep_4s.mp4')
   await runFfmpegArgs([
@@ -677,10 +679,12 @@ test('multi-episode Replace Studio defaults to per_shot, isolates episode segmen
 })
 
 test('e-commerce wardrobe_only, actor+wardrobe+prop, pure product closeup prompts & draw-item API', async () => {
-  // 1. 模特仅换装（保留原脸）+ 手持电商商品
-  const ecomPrompt = buildHappyWanVideoEditPrompt({
-    clipPath: 'static/replace/1/clips/seg_001.mp4',
-    skipKeyframe: true,
+  const { buildHappyWanStoryboardReferencePrompt } = await import('../src/services/replace/prompt-builder.ts')
+  // 1. 角色 + 服装 + 手持商品（分镜复刻全模态参考模式，零 reference_video）
+  const ecomPrompt = buildHappyWanStoryboardReferencePrompt({
+    durationSec: 6,
+    aspectRatio: '9:16',
+    audioOutputMode: 'native_voice',
     characters: [
       {
         characterId: 10,
@@ -716,19 +720,21 @@ test('e-commerce wardrobe_only, actor+wardrobe+prop, pure product closeup prompt
       },
     ],
   })
+  assert.deepEqual(ecomPrompt.referenceVideoUrls, [])
   assert.deepEqual(ecomPrompt.referenceImageUrls, [
     'static/replace/1/targets/dress_101.png',
     'static/replace/1/targets/cup_102.png',
   ])
-  assert.match(ecomPrompt.prompt, /严格保留 @视频1 中该人物原有的五官面容、肤色、发型与身体姿态完全不变/)
-  assert.match(ecomPrompt.prompt, /@图片1 所示服装（米白法式连衣裙）/)
-  assert.match(ecomPrompt.prompt, /【商品与道具替换（电商级外观复刻）】/)
-  assert.match(ecomPrompt.prompt, /@图片2 所示商品\/道具（极简磨砂保温杯）/)
+  assert.match(ecomPrompt.prompt, /@图片1/)
+  assert.match(ecomPrompt.prompt, /米白法式连衣裙/)
+  assert.match(ecomPrompt.prompt, /极简磨砂保温杯/)
+  assert.match(ecomPrompt.prompt, /@图片2/)
 
   // 2. 纯桌面商品特写（无人物，仅商品道具）
-  const pureProduct = buildHappyWanVideoEditPrompt({
-    clipPath: 'static/replace/1/clips/seg_002.mp4',
-    skipKeyframe: true,
+  const pureProduct = buildHappyWanStoryboardReferencePrompt({
+    durationSec: 4,
+    aspectRatio: '9:16',
+    audioOutputMode: 'external_dub_sync',
     characters: [],
     items: [
       {
@@ -743,8 +749,9 @@ test('e-commerce wardrobe_only, actor+wardrobe+prop, pure product closeup prompt
       },
     ],
   })
+  assert.deepEqual(pureProduct.referenceVideoUrls, [])
   assert.deepEqual(pureProduct.referenceImageUrls, ['static/replace/1/targets/cream_201.png'])
-  assert.match(pureProduct.prompt, /位于画面居中的「桌上的蓝色面霜罐」精准替换为 @图片1 所示商品\/道具（新款面霜瓶）/)
+  assert.match(pureProduct.prompt, /新款面霜瓶/)
 
   // 3. 端到端 API：创建服装/道具 + 框选商品 + 预览提示词
   const synthPath = path.join(root, 'synthetic_ecom_4s.mp4')
@@ -803,6 +810,7 @@ test('e-commerce wardrobe_only, actor+wardrobe+prop, pure product closeup prompt
   })
 
   const previewJson: any = await (await app.request(`/api/v1/replace/${projId}/segments/${segId}/prompt-preview`)).json()
+  assert.deepEqual(previewJson.data.referenceVideoUrls, [])
   assert.match(previewJson.data.prompt, /极简保温杯/)
-  assert.match(previewJson.data.prompt, /商品与道具替换/)
+  assert.match(previewJson.data.prompt, /关键实体道具【极简保温杯】/)
 })

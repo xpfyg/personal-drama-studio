@@ -79,7 +79,9 @@
   "layout": {
     "nav": {
       "projects": "Projects",
+      "assets": "Asset Library",
       "replace": "Replace Studio",
+      "remake": "Remake Studio",
       "settings": "Settings"
     },
     "banner": {

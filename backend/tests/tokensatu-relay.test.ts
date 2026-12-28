@@ -75,6 +75,31 @@ test('OpenAIVideoAdapter is registered for openai video configs and builds /v1/v
     ['text', 'reference_image', 'reference_image', 'reference_video', 'reference_audio'],
   )
 
+  // Seedance 2.6 Flash & 2.6 Standard support up to 30s & 480p/720p/1080p
+  const req26Flash = adapter.buildGenerateRequest(tokensatuCfg('seedance-2-6-flash-261215'), {
+    id: 4,
+    model: 'seedance-2-6-flash-261215',
+    prompt: '深海追逐',
+    duration: 28,
+    resolution: '480p',
+    aspectRatio: '9:16',
+  })
+  assert.equal(req26Flash.body.model, 'seedance-2-6-flash-261215')
+  assert.equal(req26Flash.body.duration, 28)
+  assert.equal(req26Flash.body.resolution, '480p')
+
+  const req26Std = adapter.buildGenerateRequest(tokensatuCfg('seedance-2-6-261215'), {
+    id: 5,
+    model: 'seedance-2-6-261215',
+    prompt: '高燃结局',
+    duration: 35,
+    resolution: '1080p',
+    aspectRatio: '16:9',
+  })
+  assert.equal(req26Std.body.model, 'seedance-2-6-261215')
+  assert.equal(req26Std.body.duration, 30)
+  assert.equal(req26Std.body.resolution, '1080p')
+
   // Seedance 2.0-fast / mini clamp to 15s & 720p; 2.0-260128 keeps 1080p
   const reqFast = adapter.buildGenerateRequest(tokensatuCfg('seedance-2-0-fast-260128'), {
     id: 2,

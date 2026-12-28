@@ -20,10 +20,12 @@ import { DATA_ROOT, STORAGE_ROOT } from '../../utils/paths.js'
 import { now } from '../../utils/response.js'
 import {
   buildContactSheet3x3,
+  buildSideBySide6FrameCompare,
   cropCharacterThumb,
   cropCharacterThumbFromVideoAtTime,
   extractTimestampedFramesForVision,
 } from './ffmpeg-ops.js'
+import { runEpisodeDirectorBreakdown } from './director-analysis.js'
 import { setProjectJobIfActive, startProjectJobToken } from './job-control.js'
 import {
   normalizeItemType,
@@ -687,7 +689,7 @@ export async function runProjectDetection(
         name: sc.name,
         thumbPath: sc.thumbPath,
         originalDescription: sc.originalDescription,
-        replaceEnabled: false,
+        replaceEnabled: true,
         createdAt: ts,
         updatedAt: ts,
       }).returning().get()
@@ -1013,6 +1015,40 @@ export async function runProjectDetection(
     const finalScenes = await db.select({ id: schema.replaceScenes.id }).from(schema.replaceScenes)
       .where(eq(schema.replaceScenes.projectId, projectId))
 
+    // 5. 自动串联多模态音画 7 维导演拉片分析（产出每段 director_plan_json、题材影调与场景宽景帧）
+    if (activeEpisode && !ctl.isCancelled()) {
+      await setProjectJobIfActive(projectId, ctl.token, {
+        type: 'detect',
+        status: 'running',
+        progress: 86,
+        episodeId: activeEpisode.id,
+        message: '正在执行多模态音画 7 维导演拉片（景别/走位/口型/换装需求）…',
+        updatedAt: now(),
+      })
+      try {
+        await runEpisodeDirectorBreakdown(
+          projectId,
+          activeEpisode.id,
+          segments.map(s => s.id),
+          async (pct, msg) => {
+            await setProjectJobIfActive(projectId, ctl.token, {
+              type: 'detect',
+              status: 'running',
+              progress: pct,
+              episodeId: activeEpisode!.id,
+              message: msg,
+              updatedAt: now(),
+            })
+          },
+          () => ctl.isCancelled(),
+        )
+      } catch (dirErr: any) {
+        console.warn('[ReplaceDetect] director breakdown fallback:', dirErr?.message || dirErr)
+      }
+    }
+
+    if (ctl.isCancelled()) return
+
     const reuseSummary = reusedCharIds.size > 0
       ? `自动复用 ${reusedCharIds.size} 位已有角色，新增 ${newCharClusters.length} 位角色`
       : `发现 ${finalChars.length} 位角色、${finalScenes.length} 个场景`
@@ -1022,7 +1058,7 @@ export async function runProjectDetection(
       status: 'completed',
       progress: 100,
       episodeId: activeEpisode?.id,
-      message: `${epLabel}所选 ${segments.length} 段识别完成：${reuseSummary}（全剧共 ${finalChars.length} 人）`,
+      message: `${epLabel}所选 ${segments.length} 段多模态音画拉片完成：${reuseSummary}（全剧共 ${finalChars.length} 人）`,
       updatedAt: now(),
     })
   } catch (err: any) {
@@ -1274,7 +1310,9 @@ export async function redetectSegmentWithCast(segmentId: number): Promise<{
 }
 
 /**
- * 阶段 ④ 可选 AI 视觉质检：对比原片与替换版 3×3 网格图，返回结构化评分与问题说明（不自动重抽）
+ * 阶段 ④ 分镜复刻 AI 视觉质检：
+ * 使用 6 格原片 vs 翻拍版并排对照图（4%/20%/40%/60%/80%/96%），严格验收身份、服装、构图切镜与本土化净化，
+ * 显式豁免「原片中文字幕/竖排花字/2D中文系统浮窗已彻底消失」（彻底消除误判）！
  */
 export async function runVideoTakeVisionQa(takeId: number): Promise<ReplaceQaReport> {
   const [take] = await db.select().from(schema.replaceTakes).where(eq(schema.replaceTakes.id, takeId))
@@ -1293,28 +1331,34 @@ export async function runVideoTakeVisionQa(takeId: number): Promise<ReplaceQaRep
 
   const tempDir = path.join(STORAGE_ROOT, 'temp')
   await fsp.mkdir(tempDir, { recursive: true })
-  const origSheet = path.join(tempDir, `qa_orig_${takeId}_${uuid()}.jpg`)
-  const repSheet = path.join(tempDir, `qa_rep_${takeId}_${uuid()}.jpg`)
+  const compareSheet = path.join(tempDir, `qa6_cmp_${takeId}_${uuid()}.jpg`)
 
   try {
     const dur = Math.max(1, segment.endSec - segment.startSec)
-    await buildContactSheet3x3(toAbsPath(segment.clipPath), dur, origSheet)
-    await buildContactSheet3x3(toAbsPath(videoRel), take.actualDurationSec || dur, repSheet)
+    await buildSideBySide6FrameCompare(
+      toAbsPath(segment.clipPath),
+      toAbsPath(videoRel),
+      dur,
+      take.actualDurationSec || dur,
+      compareSheet,
+    )
 
-    const origB64 = (await fsp.readFile(origSheet)).toString('base64')
-    const repB64 = (await fsp.readFile(repSheet)).toString('base64')
+    const cmpB64 = (await fsp.readFile(compareSheet)).toString('base64')
 
     const qaPrompt = [
-      '你是AI短剧视频替换质检专家。图1是原片分段的 3×3 关键帧网格，图2是替换生成版的 3×3 关键帧网格。',
-      `本次编辑提示词摘要：${(take.prompt || '').slice(0, 500)}`,
+      '你是 AI 短剧出海分镜复刻质检专家。图片包含 6 组按时间轴（4%/20%/40%/60%/80%/96%）并排对比的画面：每组左侧(ORIG)是原片参考，右侧(NEW)是 HappyWan 全模态参考分镜复刻生成的海外版视频帧。',
+      `本次分镜提示词摘要：${(take.prompt || '').slice(0, 700)}`,
+      '【重要正向豁免规则（严禁误杀）】',
+      '- 原片(ORIG)中的底部中文字幕、竖排花字、人物名牌、2D 中文系统扫描浮窗/全息面板在翻拍版(NEW)中必须彻底消失；这些中文与 2D 浮窗在 NEW 中完全不存在属于【完全正确/加分项】，严禁把“缺少原片字幕或2D系统浮窗”判为信息缺失或问题！',
+      '- 若原片(ORIG)是淡化/双人叠化转场，NEW 自然呈现类似转场不算重影穿帮。',
       '请从 3 个维度（1-10分）严格验收：',
-      '1. identityScore：目标人物外观/服装在 9 帧中是否一致、无串脸或崩坏；',
-      '2. motionFidelityScore：运镜、景别、构图与人物动作轨迹是否忠实对齐原片；',
-      '3. lightingBlendScore：光影融合、边缘干净度、是否无多余字幕/水印/闪烁穿帮。',
+      '1. identityScore：目标演员五官/发型/服装在 6 组画面中是否高度一致、无串脸、无退回东亚原演员面孔、无设定板白底边框入画；',
+      '2. motionFidelityScore：景别、构图、人物站位、切镜节奏与动作表演是否忠实复刻 ORIG 叙事（非空镜偷懒顶替人物）；',
+      '3. lightingBlendScore：本地化场景一致性、真实电影光影质感、画面无中文文字/水印/畸形肢体或严重重影穿帮。',
       '严格只输出一行 JSON：{"score":1-10,"usable":true或false,"identityScore":1-10,"motionFidelityScore":1-10,"lightingBlendScore":1-10,"issues":["问题1","问题2"],"summary":"30字以内中文总评"}',
     ].join('\n')
 
-    const parsed = await callVisionJson<any>(qaPrompt, [origB64, repB64], settings.visionConfigId)
+    const parsed = await callVisionJson<any>(qaPrompt, [cmpB64], settings.visionConfigId)
     const clamp10 = (v: any) => Math.min(10, Math.max(1, Math.round(Number(v) || 7)))
     const report: ReplaceQaReport = {
       score: clamp10(parsed.score),
@@ -1333,7 +1377,6 @@ export async function runVideoTakeVisionQa(takeId: number): Promise<ReplaceQaRep
 
     return report
   } finally {
-    await fsp.rm(origSheet, { force: true }).catch(() => {})
-    await fsp.rm(repSheet, { force: true }).catch(() => {})
+    await fsp.rm(compareSheet, { force: true }).catch(() => {})
   }
 }

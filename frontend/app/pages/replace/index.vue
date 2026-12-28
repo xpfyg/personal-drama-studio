@@ -4,7 +4,7 @@
       <header class="list-hero">
         <div>
           <h1 class="hero-title">替换工作室</h1>
-          <p class="hero-sub">支持 HappyWan 角色 / 服装 / 商品一致性视觉替换，以及 SeedAudio 1.5 / DramaDub 原声克隆多语种视频翻译与短剧字幕烧录。</p>
+          <p class="hero-sub">支持 HappyWan 全模态参考分镜复刻（多模态音画拉片 · 资产矩阵 · 角色音色克隆 · 单向输出计费），以及 SeedAudio 1.5 / DramaDub 多语种视频翻译与字幕烧录。</p>
         </div>
         <button class="btn btn-primary btn-lg" @click="openCreateModal">
           <Plus :size="16" :stroke-width="2.2" />
@@ -107,9 +107,9 @@
           >
             <div class="mode-head">
               <Sparkles :size="18" />
-              <span>视觉替换</span>
+              <span>视觉替换 · 分镜复刻</span>
             </div>
-            <p class="mode-desc">HappyWan 换人 · 换装 · 换商品 · 换场景，保留原片运镜与动作。</p>
+            <p class="mode-desc">HappyWan 全模态参考分镜复刻（零输入视频计费省 50%），自动多模态音画拉片、生成适配造型与开场锚点、绑定角色音色原生演绎海外剧集。</p>
           </button>
           <button
             type="button"

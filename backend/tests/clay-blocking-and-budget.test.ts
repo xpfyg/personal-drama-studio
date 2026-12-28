@@ -115,13 +115,17 @@ test('personal-drama-studio enforces single-skill progressive routing, 2 core ch
     path.join(REPO_ROOT, '.agents/skills/personal-drama-studio/SKILL.md'),
     'utf8',
   )
-  assert.match(pdsSkill, /skill_version:\s*"2\.1\.1"/)
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, '.agents/skills/manifest.json'), 'utf8'),
+  )
+  assert.match(pdsSkill, new RegExp(`skill_version:\\s*"${manifest.pack_version.replace(/\./g, '\\.')}"`))
   assert.match(pdsSkill, /核心审阅卡点 ①/)
   assert.match(pdsSkill, /核心审阅卡点 ②/)
   assert.match(pdsSkill, /--prompts-file/)
   assert.match(pdsSkill, /episode_3d_plan\.md/)
   assert.match(pdsSkill, /env_<sceneId>\.py/)
   assert.match(pdsSkill, /\.\/references\/video-translate\.md/)
+  assert.match(pdsSkill, /\.\/references\/remake-studio\.md/)
   assert.match(pdsSkill, /\.\/references\/seed-audio-pe\.md/)
   assert.match(pdsSkill, /\.\/references\/clay-3d-modeling\.md/)
   assert.match(pdsSkill, /\.\/references\/short-drama-fast-edit\.md/)
@@ -146,6 +150,7 @@ test('personal-drama-studio enforces single-skill progressive routing, 2 core ch
     'short-drama-camera-choreography.md',
     'short-drama-fast-edit.md',
     'video-translate.md',
+    'remake-studio.md',
   ]) {
     assert.equal(fs.existsSync(path.join(refsDir, refFile)), true, `missing reference ${refFile}`)
   }

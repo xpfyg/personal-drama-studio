@@ -39,6 +39,22 @@ test('VolcEngineVideoAdapter supports Seedance 2.5 (up to 30s & 1080p) and Seeda
   assert.equal((req25Std.body as any).duration, 30)
   assert.equal((req25Std.body as any).resolution, '720p')
 
+  const req26Flash = adapter.buildGenerateRequest(
+    baseCfg('volcengine', 'https://ark.cn-beijing.volces.com', 'doubao-seedance-2-6-flash-261215'),
+    { id: 4, model: 'doubao-seedance-2-6-flash-261215', prompt: 'ocean chase', duration: 28, resolution: '480p', aspectRatio: '9:16' },
+  )
+  assert.equal((req26Flash.body as any).model, 'doubao-seedance-2-6-flash-261215')
+  assert.equal((req26Flash.body as any).duration, 28)
+  assert.equal((req26Flash.body as any).resolution, '480p')
+
+  const req26Std = adapter.buildGenerateRequest(
+    baseCfg('volcengine', 'https://ark.cn-beijing.volces.com', 'doubao-seedance-2-6-261215'),
+    { id: 5, model: 'doubao-seedance-2-6-261215', prompt: 'cinematic finale', duration: 35, resolution: '1080p', aspectRatio: '16:9' },
+  )
+  assert.equal((req26Std.body as any).model, 'doubao-seedance-2-6-261215')
+  assert.equal((req26Std.body as any).duration, 30)
+  assert.equal((req26Std.body as any).resolution, '1080p')
+
   const req20 = adapter.buildGenerateRequest(
     baseCfg('volcengine', 'https://api.firemux.com/volcengine', 'doubao-seedance-2-0-mini-260615'),
     { id: 3, model: 'doubao-seedance-2-0-mini-260615', prompt: 'short scene', duration: 25, resolution: '1080p', aspectRatio: '16:9' },
@@ -159,8 +175,8 @@ test('Firemux pricing engine computes text, image, and video costs accurately an
     resolution: '720p',
   })
   assert.ok(vidMinimax)
-  // 10s * 768P ($0.08/s) = $0.80
-  assert.equal(vidMinimax.cost_usd, 0.8)
+  // 10s * 768P ($0.08/s) * live discountRate (e.g. 0.9 or 1.0) => $0.72 ~ $0.80
+  assert.ok(vidMinimax.cost_usd >= 0.5 && vidMinimax.cost_usd <= 0.85, `unexpected MiniMax cost: ${vidMinimax.cost_usd}`)
 
   const vidSeedance25 = await calculateFiremuxVideoCost({
     baseUrl: 'https://api.firemux.com/volcengine',

@@ -1,8 +1,9 @@
 /**
- * 替换工作室 HappyWan 费用与时长预估服务
+ * 替换工作室 HappyWan 费用与时长预估服务（分镜复刻 v2 · 单向输出计费）
  *
- * HappyWan 视频编辑（reference_task_type="edit"）官方按「输入参考视频秒数 + 输出生成视频秒数」双向计费。
- * 提交前向用户清晰展示段数、输入秒数、预计输出秒数、总计费秒数、Firemux 预估金额（若适用）以及公网中转状态。
+ * 新版视觉替换全面采用 HappyWan 全模态参考生成（reference_task_type="reference"，不传 reference_video）：
+ * - 仅按「输出生成视频秒数」单向计费（相比视频编辑双向计费直接节省 50%！）；
+ * - 支持模式 A（native_voice 原生角色音色克隆 + 物理拟音）与模式 B（external_dub_sync 外部译制音轨对轨）。
  */
 import { eq, inArray } from 'drizzle-orm'
 import { db, schema } from '../../db/index.js'
@@ -15,9 +16,13 @@ import { parseReplaceSettings } from './types.js'
 export interface ReplaceSubmissionEstimate {
   segmentCount: number
   segmentIds: number[]
+  billingMode: 'reference_output_only'
+  audioOutputMode: 'native_voice' | 'external_dub_sync'
   inputVideoSec: number
   estimatedOutputVideoSec: number
   totalBilledSec: number
+  openingAnchorReadyCount: number
+  voiceRefBoundCount: number
   resolution: string
   model: string | null
   provider: string | null
@@ -126,24 +131,31 @@ export async function estimateReplaceSubmission(
     : []
   const projectSegments = segments.filter(s => s.projectId === projectId)
 
-  const inputVideoSec = Math.round(
-    projectSegments.reduce((sum, s) => sum + Math.max(0, s.endSec - s.startSec), 0) * 100,
+  const inputVideoSec = 0 // 纯全模态参考分镜复刻模式：零输入参考视频，节省 50% 视频计费！
+  const estimatedOutputVideoSec = Math.round(
+    projectSegments.reduce((sum, s) => sum + Math.min(45, Math.max(2, Math.round(s.endSec - s.startSec))), 0) * 100,
   ) / 100
-  const estimatedOutputVideoSec = inputVideoSec
-  const totalBilledSec = Math.round((inputVideoSec + estimatedOutputVideoSec) * 100) / 100
+  const totalBilledSec = estimatedOutputVideoSec
+
+  const openingAnchorReadyCount = projectSegments.filter(s => Boolean(s.openingAnchorPath)).length
+  const projectChars = await db.select({ voiceAudioPath: schema.replaceCharacters.voiceAudioPath })
+    .from(schema.replaceCharacters)
+    .where(eq(schema.replaceCharacters.projectId, projectId))
+  const voiceRefBoundCount = projectChars.filter(c => Boolean(c.voiceAudioPath)).length
 
   const resolved = await resolveHappyWanVideoConfig(settings.videoConfigId)
   const hasPublicBase = Boolean((process.env.PUBLIC_BASE_URL || '').trim())
   const hasMediaRelayOrPublicUrl = hasPublicBase || isMediaRelayReady()
-  const relayWarning = hasMediaRelayOrPublicUrl
+  const needsAudioRelay = settings.audioOutputMode === 'native_voice' && voiceRefBoundCount > 0
+  const relayWarning = (hasMediaRelayOrPublicUrl || !needsAudioRelay)
     ? null
-    : '当前未配置 PUBLIC_BASE_URL 且未启用云存储临时中转（R2/OSS/COS/S3）。HappyWan 无法直接拉取本地参考视频，请先前往「设置 → 存储位置」配置云存储中转。'
+    : '模式 A（原生音色克隆）需要通过云存储临时中转（R2/OSS/COS/S3）或 PUBLIC_BASE_URL 传递参考音频，请前往「设置 → 存储位置」开启云存储中转。'
 
   let estimatedCostUsd: number | null = null
   let estimatedCostCny: number | null = null
   let costBreakdown: string | null = null
 
-  let aspectRatio = project.aspectRatio || '16:9'
+  let aspectRatio = project.aspectRatio || '9:16'
   const firstEpId = projectSegments.find(s => s.episodeId)?.episodeId
   if (firstEpId) {
     const [ep] = await db.select().from(schema.replaceEpisodes).where(eq(schema.replaceEpisodes.id, firstEpId))
@@ -157,21 +169,25 @@ export async function estimateReplaceSubmission(
       duration: totalBilledSec,
       resolution: settings.resolution,
       aspectRatio,
-      hasVideoInput: true,
+      hasVideoInput: false,
     })
     if (cost) {
       estimatedCostUsd = cost.cost_usd
       estimatedCostCny = cost.cost_cny
-      costBreakdown = `输入 ${inputVideoSec}s + 预计输出 ${estimatedOutputVideoSec}s = 约 ${totalBilledSec}s（${cost.breakdown}）`
+      costBreakdown = `全模态参考单向计费 · 输出约 ${totalBilledSec}s（零视频输入计费 · ${cost.breakdown}）`
     }
   }
 
   return {
     segmentCount: projectSegments.length,
     segmentIds: projectSegments.map(s => s.id),
+    billingMode: 'reference_output_only',
+    audioOutputMode: settings.audioOutputMode,
     inputVideoSec,
     estimatedOutputVideoSec,
     totalBilledSec,
+    openingAnchorReadyCount,
+    voiceRefBoundCount,
     resolution: settings.resolution,
     model: resolved?.config.model ?? null,
     provider: resolved?.config.provider ?? null,
