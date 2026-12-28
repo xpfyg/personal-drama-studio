@@ -5,19 +5,25 @@
 
 ---
 
-## 零、复刻工作室四大最高纪律（违反任一条即判失职）
+## 零、复刻工作室五大最高纪律（违反任一条即判失职）
 
 1. **严禁未经用户明确指令自动触发视频生成或重抽（核心控本红线）**：
    - 默认工作闭环止步于：**拉片分析 → 资产绑定与核验 → 重编译 1:1 槽位分镜提示词 → 导出 `prompts.md` 交付用户审阅**。
    - **绝对禁止**在用户未明确指令「开始生成视频 / 渲染第 X 段 / 重抽第 X 段」之前擅自调用 `pds remake generate` 或 `pds remake reroll`！
-2. **严格「选什么模型就用什么模型」，绝不自动降级，测试统一 `480p`**：
-   - 复刻工作室严格禁用隐式模型降级（`allow_privacy_fallback = false`），支持 `seedance-2-6-flash-261215`、`seedance-2-6-261215`、`seedance-2-5-260628`、`seedance-2-0-fast-260128`、`seedance-2-0-mini-260615`、`seedance-2-0-pro-260128`、`happywan`、`happywan-prime`。
-   - 新建项目或测试渲染统一使用 `--resolution 480p`（仅当用户明确要求高分辨率成片时才切 `720p` / `1080p`）。
-3. **严格按集串行拉片，保护跨集导演记忆（Series Director Memory）**：
-   - 必须 **第 1 集 `analyze` → 锁定演员/造型/场景/样音 → 第 2 集 `analyze` → 补齐新资产 → 第 3 集 `analyze` …** 顺序推进！
-   - 严禁并发乱跑多集 `analyze`，否则后续集无法读取前序集的 `director_memory` 与首尾帧衔接状态（`series_opening` / `seamless_continuation` / `scene_jump` / `flashback_or_mixed`），导致跨集造型飘移或战损伤痕串入和平回忆场。
-4. **CLI 优先，零野生脚本**：
-   - 所有资产入库、剧集上传、全模态拉片、1:1 槽位提示词编译、导出与渲染全部通过 `pds cast-assets` 与 `pds remake` 直连工作台后端，用户可在工作台 `/remake/:id` 页面实时可视化对照每个 `@图片N / @视频1 / @音频N` 槽位并点击灯箱放大查看。
+   - **已禁用后台自动重抽（`maxQaAttempts = 1`）**：单次渲染完成后仅跑视觉/语音双质检评分，绝不在后台偷偷重抽；是否重抽完全由人工或用户明确授权决定。
+2. **默认配置与「选什么模型就用什么模型」铁律**：
+   - 复刻工作室默认标准配置：**`--video-model happywan`** + **`--reference-mode edit`（视频编辑模式）** + **`--resolution 480p`** + **`--audio-strategy native_all`（全程原生语音 + BGM）** + **`--concurrency 4`**。
+   - 严格禁用隐式模型降级（`allow_privacy_fallback = false`），除默认 `happywan` 外，支持按需切换 `happywan-prime`、`seedance-2-6-flash-261215`、`seedance-2-6-261215`、`seedance-2-5-260628`、`seedance-2-0-fast-260128`、`seedance-2-0-260128`、`seedance-2-0-mini-260615`。
+   - **480p 静音输入自动转码**：新拉片切片与历史高分辨率切片在渲染提交前均自动转为 `480p` 静音原片输入（如 `480×854` / `854×480`），节省算力与带宽；测试与默认渲染统一 `480p`，仅在用户明确要求高清交付时切 `720p` / `1080p`。
+   - **视频编辑（`edit`）模式免音色参考**：默认 `edit` 模式下不挂载 `@音频N` / `音频N` 角色样音，说话段由模型直接修改语言并重绘嘴型（彻底避免参考音频超长报错）；仅切换为 `reference` 纯分镜复刻模式时才按需绑定角色样音；切换 `edit`/`reference`、`native_spoken`/`external_dub_os`、视频模型或音轨策略时后端会自动即时重编译提示词与 1:1 参考槽位。
+3. **防重复入队与受控并发（`< 5`，最高 `4` 路）**：
+   - 分段已有 `queued` / `processing` 渲染任务时，系统会自动阻断单段重复提交，批量提交会自动跳过已在队列中的分段并返回 `skipped_active`——Agent **严禁重复点击或反复提交同一分段**。
+   - 批量提交与底层通道执行支持并发，但并发度严格控制在 **5 以下（`1..4`，默认 `4` 路）**；传入超过 `4` 的值会被强制钳制为 `4`。
+4. **严格按集串行拉片，保护跨集导演记忆（Series Director Memory）**：
+   - 必须 **第 1 集 `analyze` → 锁定演员/造型/场景 → 第 2 集 `analyze` → 补齐新资产 → 第 3 集 `analyze` …** 顺序推进！
+   - 严禁并发乱跑多集 `analyze`，否则后续集无法读取前序集的 `director_memory` 与首尾帧衔接状态（`series_opening` / `seamless_continuation` / `scene_cut_non_contiguous` / `flashback_or_mixed`），导致跨集造型飘移或战损伤痕串入和平回忆场。
+5. **CLI 优先，零野生脚本**：
+   - 所有资产入库、剧集上传、全模态拉片、1:1 槽位提示词编译、导出与渲染全部通过 `pds cast-assets` 与 `pds remake` 直连工作台后端，用户可在工作台 `/remake/:id` 页面实时可视化对照每个 `@图片N / @视频1` 槽位并点击灯箱放大查看。
    - 桌面安装包用户使用全局 `pds`（macOS/Linux：`~/.tuotu-drama/bin/pds`；Windows：`pds.ps1` / `pds.cmd`）；源码根目录使用 `./pds`（Windows `.\pds.cmd`）。
 
 ---
@@ -85,15 +91,17 @@ pds cast-assets lineup-create --name "鲨口逃生欧美主演阵容" --descript
 ### Step 1：新建复刻剧目并导入第 1 集原片
 
 ```bash
-# 1.1 创建复刻项目（测试一律 480p，默认 hybrid_native_spoken 说话段原生改声保对嘴 + 非说话/OS 切外配）
+# 1.1 创建复刻项目（默认：happywan + edit 视频编辑模式 + 480p + native_all 全程原生语音+BGM + 4路并发）
 pds remake create \
   --title "《剧名》欧美视频编辑复刻" \
   --lang "English" \
   --locale "欧美写实电影质感短剧" \
   --director-model "seed-2-2-turbo-261215" \
-  --video-model "seedance-2-6-flash-261215" \
+  --video-model "happywan" \
+  --reference-mode "edit" \
   --resolution "480p" \
-  --audio-strategy "hybrid_native_spoken" \
+  --audio-strategy "native_all" \
+  --concurrency 4 \
   [--glossary "姜晚=Chloe\n霍衍=Jon"] \
   --json
 
@@ -106,11 +114,10 @@ pds remake upload-episode \
   --json
 ```
 
-### Step 2：准备本集对白/音轨并执行第 1 集全模态拉片（建立导演记忆）
+### Step 2：直接执行第 1 集全模态拉片（默认原生对嘴 + 原片 BGM，暂不用外部译制音轨）
 
-- **情况 A（已有外部译制音轨 / 干声 / BGM / SRT）**：先调用 `upload-audio` 挂载；
-- **情况 B（需要工作台自动译制英文音轨）**：按需调用 `dub`；
-- **情况 C（纯原片拉片优先，专注高质量分镜与英文提示词）**：直接调用 `analyze`，全模态模型会自动做 1.5–6.0s 细粒度单句对白听写与翻译，并在语音静音间隙避让切段。
+- **默认推荐（`native_all`，暂不用外部译制音轨）**：上传原片后**直接调用 `analyze`**，全模态模型会自动做 1.5–6.0s 细粒度单句对白听写与翻译，并在语音静音间隙避让切段；成片渲染与导出全程保留模型**原生对嘴语音 + 叠原片去人声 BGM**（若用户提供了去人声 BGM 轨，可用 `upload-audio --bgm` 挂载，**无需调用 `dub` 或上传外部译制人声轨**）。
+- **可选（仅当用户明确要求外部译制音轨 / `hybrid_native_spoken` / `external_dub_all` 时）**：再按需执行 `upload-audio --dub` 或 `dub`。
 
 ```bash
 # （可选）挂载已有外部译制音轨 / 干声 / BGM / SRT
@@ -142,17 +149,17 @@ pds remake analyze \
 pds remake get --project <projectId> --episode <ep1Id> --json
 ```
 
-然后逐项核实并绑定，确保**零漏绑、零白棚误绑、零开口角色缺样音**：
+然后逐项核实并绑定，确保**零漏绑、零白棚误绑**（默认 `edit` 视频编辑模式**无需音色参考**，仅切换到 `reference` 模式时按需绑样音）：
 
 ```bash
-# 3.1 为角色绑定资产库演员（自动继承演员基础图与默认样音）
+# 3.1 为角色绑定资产库演员（自动继承演员基础图；若后续切 reference 模式亦自动带入默认样音）
 pds remake bind-character \
   --project <projectId> \
   --character <charId> \
   --asset <castAssetId> \
   --json
 
-# 3.2 若角色尚无 3-6s 纯净目标语种样音（且本剧有开口对白），务必单独绑定干声样音
+# 3.2（可选·仅 reference 纯分镜复刻模式按需使用）单独绑定 3-6s 纯净目标语种样音；默认 edit 模式直接改语改嘴型，无需绑定
 pds remake bind-voice \
   --project <projectId> \
   --character <charId> \
@@ -195,11 +202,22 @@ pds remake recompile --project <projectId> --episode <ep1Id> --json
      pds remake prompts --project <projectId> --episode <epId> --out "./ep01_prompts.md" --json
      ```
    - **提示词验收五项核对清单**：
-     1. 零悬空 `@图片N / @音频N` 引用，零重复图片占槽；
-     2. 每个 `native_spoken` 对白段均有对应说话人的 `@音频N` 纯净样音锚点；
+     1. 零悬空 `@图片N / 图N` 引用，零重复图片占槽；
+     2. 默认 `edit` 模式下说话段已明确「直接改语与同步重绘嘴型」且**不挂载多余 `@音频N` 槽位**（仅 `reference` 模式才需要说话人 `@音频N` 锚点）；
      3. 跨切镜反应镜头（`offscreen` / `partial_offscreen`）已明确声明倾听者闭嘴、不串嘴；
      4. 每张场景母版均与所在场景环境一致且零人物/零白棚误绑；
      5. 提示词正文中零原片东亚旧服装残留与跨集道具状态泄漏（如后续集才损坏的道具不能提前出现在前集）。
+   - 若需在项目级切换模式/模型/分辨率/并发上限（切换 `video-model`、`reference-mode` 或 `audio-strategy` 会自动重编译全剧提示词与参考槽位）：
+     ```bash
+     pds remake update \
+       --project <projectId> \
+       [--video-model happywan] \
+       [--reference-mode edit|reference] \
+       [--resolution 480p|720p|1080p] \
+       [--audio-strategy native_all|hybrid_native_spoken|external_dub_all] \
+       [--concurrency 1..4] \
+       --json
+     ```
    - 若某一段需要人工微调主副场景、音频模式（`native_spoken` / `external_dub_os`）、参考模式（`edit` / `reference`）或覆写提示词：
      ```bash
      pds remake update-segment \
@@ -216,19 +234,21 @@ pds remake recompile --project <projectId> --episode <ep1Id> --json
 
 ---
 
-### Step 5：视频编辑渲染、双质检与整集混合音轨导出（⚠️ 仅在用户明确批准后执行）
+### Step 5：受控并发视频编辑渲染、双质检与整集音轨导出（⚠️ 仅在用户明确批准后执行）
 
 ```bash
-# 5.1 提交整集或指定分段视频编辑渲染（默认 480p，严格使用所选模型绝不降级）
+# 5.1 并发提交整集或指定分段视频编辑渲染（默认 happywan + edit + 480p + 4路并发；并发上限严格 <5，已有渲染队列分段自动跳过不重复扣费，无后台自动重抽）
 pds remake generate \
   --project <projectId> \
   --episode <epId> \
   [--segments 1,2,3] \
-  [--video-model "seedance-2-6-flash-261215"] \
+  [--video-model "happywan"] \
+  [--reference-mode edit|reference] \
+  [--concurrency 4] \
   --wait \
   --json
 
-# 5.2 单段定向重抽（不重跑全集，可追加修正提示词或切换 edit / reference 模式）
+# 5.2 单段定向重抽（已有排队/渲染中任务会被拒绝防重复提交；仅在用户明确要求重抽某段时调用）
 pds remake reroll \
   --project <projectId> \
   --segment <segId> \

@@ -69,9 +69,12 @@ export type RemakeVideoModel =
   | 'happywan-prime'
 
 export type RemakeAudioStrategy =
-  | 'hybrid_native_spoken' // 推荐：正脸说话段保留模型原生英文对嘴声+混原片BGM，OS/画外音/无台词段用外部清晰配音+BGM
-  | 'native_all'           // 全部采用模型原生音轨+原片去人声BGM
+  | 'native_all'           // 默认推荐：全部采用模型原生语音+原片去人声BGM（无需外部译制音轨）
+  | 'hybrid_native_spoken' // 混合：正脸说话段保留模型原生英文对嘴声+混原片BGM，OS/画外音/无台词段用外部清晰配音+BGM
   | 'external_dub_all'     // 全部覆盖外部译制音轨
+
+export const DEFAULT_REMAKE_VIDEO_MODEL: RemakeVideoModel = 'happywan'
+export const DEFAULT_REMAKE_AUDIO_STRATEGY: RemakeAudioStrategy = 'native_all'
 
 export type RemakeSegmentAudioMode = 'native_spoken' | 'external_dub_os'
 export type RemakeAudioTrackChoice = 'native' | 'external_dub'
@@ -111,14 +114,14 @@ export const SUPPORTED_REMAKE_MODELS: Array<{
   family: 'seedance' | 'happywan'
   maxSec: number
 }> = [
+  { id: 'happywan', label: 'HappyWan Edit（默认推荐 · 写实真人视频编辑）', family: 'happywan', maxSec: 15.0 },
+  { id: 'happywan-prime', label: 'HappyWan Prime Edit（旗舰画质视频编辑）', family: 'happywan', maxSec: 15.0 },
   { id: 'seedance-2-6-flash-261215', label: 'Seedance 2.6 Flash（字节新一代极速编辑）', family: 'seedance', maxSec: 28.0 },
   { id: 'seedance-2-6-261215', label: 'Seedance 2.6（字节新一代旗舰编辑）', family: 'seedance', maxSec: 28.0 },
   { id: 'seedance-2-5-260628', label: 'Seedance 2.5（字节长镜编辑）', family: 'seedance', maxSec: 28.0 },
   { id: 'seedance-2-0-fast-260128', label: 'Seedance 2.0 Fast（字节视频编辑）', family: 'seedance', maxSec: 14.8 },
   { id: 'seedance-2-0-260128', label: 'Seedance 2.0（字节标准编辑）', family: 'seedance', maxSec: 14.8 },
   { id: 'seedance-2-0-mini-260615', label: 'Seedance 2.0 Mini（字节轻量编辑）', family: 'seedance', maxSec: 14.8 },
-  { id: 'happywan', label: 'HappyWan Edit（写实真人视频编辑）', family: 'happywan', maxSec: 15.0 },
-  { id: 'happywan-prime', label: 'HappyWan Prime Edit（旗舰画质视频编辑）', family: 'happywan', maxSec: 15.0 },
 ]
 
 export interface RemakeLookAsset {
@@ -343,6 +346,15 @@ export interface RemakeJobState {
   error?: string
 }
 
+/** 复刻工作室视频生成并发度硬上限：严格控制在 5 以下（1..4） */
+export const REMAKE_MAX_CONCURRENCY = 4
+
+export function clampRemakeConcurrency(val?: unknown): number {
+  const num = Number(val)
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_REMAKE_SETTINGS.concurrency
+  return Math.min(REMAKE_MAX_CONCURRENCY, Math.max(1, Math.floor(num)))
+}
+
 export function parseRemakeSettings(raw?: string | null): RemakeSettings {
   if (!raw) return { ...DEFAULT_REMAKE_SETTINGS }
   try {
@@ -358,7 +370,7 @@ export function parseRemakeSettings(raw?: string | null): RemakeSettings {
       maxSegmentSec: Math.min(28, Math.max(6, Number(obj.maxSegmentSec ?? DEFAULT_REMAKE_SETTINGS.maxSegmentSec) || 14.8)),
       resolution,
       referenceMode,
-      concurrency: Math.min(8, Math.max(1, Number(obj.concurrency ?? DEFAULT_REMAKE_SETTINGS.concurrency) || 4)),
+      concurrency: clampRemakeConcurrency(obj.concurrency ?? DEFAULT_REMAKE_SETTINGS.concurrency),
       enableVisualQa: obj.enableVisualQa !== false,
       enableAudioQa: obj.enableAudioQa !== false,
       maxQaAttempts: 1,
@@ -394,7 +406,7 @@ export function normalizeRemakeVideoModel(raw?: string | null): RemakeVideoModel
   if (/^(?:doubao-)?seedance-2-0-\d{6}$/.test(s) || s === 'seedance-2.0') return 'seedance-2-0-260128'
   if (s.includes('happywan-prime')) return 'happywan-prime'
   if (s.includes('happywan')) return 'happywan'
-  return 'seedance-2-0-fast-260128'
+  return DEFAULT_REMAKE_VIDEO_MODEL
 }
 
 export function isPrivacyRealPersonError(msg: string): boolean {

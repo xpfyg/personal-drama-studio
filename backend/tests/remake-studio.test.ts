@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  clampRemakeConcurrency,
+  DEFAULT_REMAKE_AUDIO_STRATEGY,
+  DEFAULT_REMAKE_SETTINGS,
+  DEFAULT_REMAKE_VIDEO_MODEL,
   isHappyWanModel,
   isIpInfringementError,
   isPrivacyRealPersonError,
@@ -9,6 +13,7 @@ import {
   normalizeRemakeDirectorModel,
   normalizeRemakeVideoModel,
   parseRemakeSettings,
+  REMAKE_MAX_CONCURRENCY,
   slugifyAssetKey,
   SUPPORTED_DIRECTOR_MODELS,
 } from '../src/services/remake/types.js'
@@ -20,6 +25,7 @@ import {
 } from '../src/services/remake/prompt-builder.js'
 import {
   assignCuesToSegmentsWithSplit,
+  deriveRemakeSegmentAudioMode,
   resolveEpisodePropStateNotes,
   splitOversizedDialogueCues,
 } from '../src/services/remake/series-bible.js'
@@ -794,6 +800,8 @@ test('Remake runner blocks duplicate render submissions for segments already in 
   process.env.STORAGE_PATH = path.join(root, 'static')
   process.env.MYSQL_AUTO_IMPORT = 'false'
 
+  let createdProjId: number | null = null
+  let createdSysTaskId: number | null = null
   try {
     const { db, schema } = await import('../src/db/index.js')
     const {
@@ -814,6 +822,7 @@ test('Remake runner blocks duplicate render submissions for segments already in 
       createdAt: ts,
       updatedAt: ts,
     }).returning()
+    createdProjId = proj.id
 
     const [ep] = await db.insert(schema.remakeEpisodes).values({
       projectId: proj.id,
@@ -846,6 +855,7 @@ test('Remake runner blocks duplicate render submissions for segments already in 
       createdAt: ts,
       updatedAt: ts,
     }).returning()
+    createdSysTaskId = sysActive.id
 
     const [activeTake] = await db.insert(schema.remakeTakes).values({
       projectId: proj.id,
@@ -892,6 +902,19 @@ test('Remake runner blocks duplicate render submissions for segments already in 
     const [healedTake] = await db.select().from(schema.remakeTakes).where(eq(schema.remakeTakes.id, activeTake.id))
     assert.equal(healedTake.status, 'failed')
   } finally {
+    try {
+      const { db, schema } = await import('../src/db/index.js')
+      const { eq } = await import('drizzle-orm')
+      if (createdProjId) {
+        await db.delete(schema.remakeTakes).where(eq(schema.remakeTakes.projectId, createdProjId))
+        await db.delete(schema.remakeSegments).where(eq(schema.remakeSegments.projectId, createdProjId))
+        await db.delete(schema.remakeEpisodes).where(eq(schema.remakeEpisodes.projectId, createdProjId))
+        await db.delete(schema.remakeProjects).where(eq(schema.remakeProjects.id, createdProjId))
+      }
+      if (createdSysTaskId) {
+        await db.delete(schema.sysTask).where(eq(schema.sysTask.id, createdSysTaskId))
+      }
+    } catch {}
     await fsp.rm(root, { recursive: true, force: true }).catch(() => {})
   }
 })
@@ -948,4 +971,82 @@ test('Remake video input pipeline converts 1080p/720p source videos to 480p sile
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
+})
+
+test('Remake concurrent video submission strictly caps concurrency under 5 (1..4) and Remake pages define bounded scroll containers', async () => {
+  const fsp = await import('node:fs/promises')
+  const path = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const { runWithRemakeConcurrency } = await import('../src/services/remake/runner.js')
+
+  // 1) 硬上限严格 < 5（最高 4）
+  assert.equal(REMAKE_MAX_CONCURRENCY, 4)
+  assert.ok(REMAKE_MAX_CONCURRENCY < 5)
+  assert.equal(clampRemakeConcurrency(undefined), 4)
+  assert.equal(clampRemakeConcurrency(0), 4)
+  assert.equal(clampRemakeConcurrency(-2), 4)
+  assert.equal(clampRemakeConcurrency(1), 1)
+  assert.equal(clampRemakeConcurrency(2), 2)
+  assert.equal(clampRemakeConcurrency(3), 3)
+  assert.equal(clampRemakeConcurrency(4), 4)
+  assert.equal(clampRemakeConcurrency(5), 4)
+  assert.equal(clampRemakeConcurrency(8), 4)
+  assert.equal(clampRemakeConcurrency(20), 4)
+  assert.equal(parseRemakeSettings(JSON.stringify({ concurrency: 5 })).concurrency, 4)
+  assert.equal(parseRemakeSettings(JSON.stringify({ concurrency: 8 })).concurrency, 4)
+  assert.equal(parseRemakeSettings(JSON.stringify({ concurrency: 2 })).concurrency, 2)
+
+  // 2) 并发池实跑：传入 10 个分段且请求并发 8 时，实际峰值并发严格 === 4（< 5），且输出按原索引保序
+  let active = 0
+  let peakActive = 0
+  const items = Array.from({ length: 10 }, (_, i) => i + 1)
+  const out = await runWithRemakeConcurrency(items, 8, async (segNo, idx) => {
+    active += 1
+    if (active > peakActive) peakActive = active
+    assert.ok(active < 5, `active concurrency must stay < 5, got ${active}`)
+    await new Promise(r => setTimeout(r, 15 + ((idx % 3) * 5)))
+    active -= 1
+    return `seg-${segNo}`
+  })
+  assert.equal(peakActive, 4)
+  assert.ok(peakActive < 5)
+  assert.deepEqual(out, items.map(n => `seg-${n}`))
+
+  // 3) 复刻工作室大厅与工作台滚动容器契约（防止被 default.vue 的 .content { overflow: hidden } 裁切无法滚动）
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const hubVue = await fsp.readFile(path.resolve(here, '../../frontend/app/pages/remake/index.vue'), 'utf8')
+  const studioVue = await fsp.readFile(path.resolve(here, '../../frontend/app/views/remake/studio.vue'), 'utf8')
+  assert.match(hubVue, /\.remake-hub-page\s*\{[\s\S]*?height:\s*100%;[\s\S]*?min-height:\s*0;[\s\S]*?overflow-y:\s*auto;/)
+  assert.match(studioVue, /\.remake-studio\s*\{[\s\S]*?height:\s*100%;[\s\S]*?min-height:\s*0;[\s\S]*?overflow:\s*hidden;/)
+  assert.match(studioVue, /\.studio-body\s*\{[^}]*min-height:\s*0;[^}]*overflow:\s*hidden;/)
+  assert.match(studioVue, /\.studio-main\s*\{[\s\S]*?min-height:\s*0;[\s\S]*?overflow-y:\s*auto;/)
+
+  // 4) 复刻工作室默认配置：happywan + edit 视频编辑模式 + 480p + native_all 全程原生语音+BGM，且禁用自动重抽
+  assert.equal(DEFAULT_REMAKE_VIDEO_MODEL, 'happywan')
+  assert.equal(normalizeRemakeVideoModel(undefined), 'happywan')
+  assert.equal(normalizeRemakeVideoModel(''), 'happywan')
+  assert.equal(DEFAULT_REMAKE_AUDIO_STRATEGY, 'native_all')
+  assert.equal(DEFAULT_REMAKE_SETTINGS.referenceMode, 'edit')
+  assert.equal(DEFAULT_REMAKE_SETTINGS.resolution, '480p')
+  assert.equal(DEFAULT_REMAKE_SETTINGS.concurrency, 4)
+  assert.equal(DEFAULT_REMAKE_SETTINGS.maxQaAttempts, 1)
+  assert.equal(deriveRemakeSegmentAudioMode('native_all', [], false), 'native_spoken')
+  assert.equal(deriveRemakeSegmentAudioMode('native_all', [], true), 'native_spoken')
+  assert.equal(deriveRemakeSegmentAudioMode('external_dub_all', [], false), 'external_dub_os')
+
+  // 5) pds CLI & 前端创建表单同步默认 happywan / edit / 480p / native_all 与 --concurrency (<5)
+  const pdsSrc = await fsp.readFile(path.resolve(here, '../src/cli/pds.ts'), 'utf8')
+  assert.match(pdsSrc, /video_model:\s*flagStr\(flags,\s*'video-model'\)\s*\|\|\s*'happywan'/)
+  assert.match(pdsSrc, /audio_strategy:\s*flagStr\(flags,\s*'audio-strategy'\)\s*\|\|\s*'native_all'/)
+  assert.match(pdsSrc, /flagNum\(flags,\s*'concurrency'\)/)
+  assert.match(hubVue, /video_model:\s*'happywan'/)
+  assert.match(hubVue, /reference_mode:\s*'edit'/)
+  assert.match(hubVue, /resolution:\s*'480p'/)
+  assert.match(hubVue, /audio_strategy:\s*'native_all'/)
+
+  // 6) native_all（原生对嘴+原片BGM，暂不用外部音轨）保护：audio-qa 与 exporter 不得切回 external_dub
+  const audioQaSrc = await fsp.readFile(path.resolve(here, '../src/services/remake/audio-qa.ts'), 'utf8')
+  const exporterSrc = await fsp.readFile(path.resolve(here, '../src/services/remake/exporter.ts'), 'utf8')
+  assert.match(audioQaSrc, /const keepNativeOnly = project\?\.audioStrategy === 'native_all'/)
+  assert.match(exporterSrc, /project\.audioStrategy === 'native_all'\s*\?\s*'native'/)
 })

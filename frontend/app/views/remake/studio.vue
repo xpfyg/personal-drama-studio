@@ -44,11 +44,20 @@
           <option value="720p">720p（高清）</option>
           <option value="1080p">1080p</option>
         </select>
-        <select v-model="projAudioStrategy" class="h-select compact" title="口型与音轨策略" @change="saveProjectSettings">
+        <select v-model="projAudioStrategy" class="h-select compact" title="口型与音轨策略（默认原生对嘴+原片BGM，暂不用外部音轨）" @change="saveProjectSettings">
+          <option value="native_all">原生对嘴 + 原片BGM（默认）</option>
           <option value="hybrid_native_spoken">智能混合（开口原生+OS外配）</option>
-          <option value="native_all">全程原生语音+BGM</option>
           <option value="external_dub_all">全程外部译制音轨</option>
         </select>
+        <div class="ctrl-group" title="视频生成并发提交与队列上限（严格控制在 5 以下，最高 4 并发）">
+          <span class="ctrl-lbl">并发</span>
+          <select v-model.number="projConcurrency" class="h-select compact" @change="saveProjectSettings">
+            <option :value="1">1 路</option>
+            <option :value="2">2 路</option>
+            <option :value="3">3 路</option>
+            <option :value="4">4 路</option>
+          </select>
+        </div>
         <button class="btn btn-ghost btn-sm" @click="loadDetail(activeEpisodeId)">
           <RefreshCw :size="13" />
           刷新
@@ -248,12 +257,12 @@
 
                 <div class="audio-status">
                   <div class="a-row">
-                    <span>译制混音轨（OS/外配导出）：</span>
-                    <strong :class="{ ok: ep.dubbed_audio_path }">{{ ep.dubbed_audio_path ? '已就绪' : '拉片可自动听写原片' }}</strong>
+                    <span>外部译制音轨（{{ projAudioStrategy === 'native_all' ? '暂不用 · 可选' : 'OS/外配导出' }}）：</span>
+                    <strong :class="{ ok: ep.dubbed_audio_path }">{{ ep.dubbed_audio_path ? '已就绪' : (projAudioStrategy === 'native_all' ? '暂不用（默认原生对嘴）' : '拉片可自动听写原片') }}</strong>
                   </div>
                   <div class="a-row">
-                    <span>去人声纯 BGM 轨（原生混音）：</span>
-                    <strong :class="{ ok: ep.bgm_audio_path }">{{ ep.bgm_audio_path ? '已就绪' : '可选' }}</strong>
+                    <span>原片去人声 BGM 轨（与原生对嘴混音）：</span>
+                    <strong :class="{ ok: ep.bgm_audio_path }">{{ ep.bgm_audio_path ? '已就绪' : '可选上传' }}</strong>
                   </div>
                   <div class="a-row">
                     <span>对齐字幕台词：</span>
@@ -1192,10 +1201,10 @@
                             <div class="qa-title">导出音轨选择</div>
                             <div class="choice-row">
                               <button class="choice-btn" :class="{ active: tk.audio_track_choice === 'native' }" @click="handleSetAudioChoice(tk.id, 'native')">
-                                原生对嘴声 + BGM
+                                原生对嘴 + 原片BGM（默认）
                               </button>
                               <button class="choice-btn" :class="{ active: tk.audio_track_choice === 'external_dub' }" @click="handleSetAudioChoice(tk.id, 'external_dub')">
-                                外部译制音轨
+                                外部译制音轨（可选）
                               </button>
                             </div>
                           </div>
@@ -1222,9 +1231,9 @@
           <section v-if="activeTab === 'export'" class="stage-panel">
             <div class="export-grid">
               <div class="panel-card">
-                <h3>整集混合音轨合成</h3>
+                <h3>整集音轨合成与导出</h3>
                 <p class="muted-text">
-                  自动按每段选定的音轨策略（正脸说话段保留原生对嘴人声 + 侧链混入去人声 BGM；OS/画外音段精准铺回外部清晰配音）无缝拼接整集，并自动提取成片尾帧传递给下一集。
+                  默认采用「原生对嘴 + 原片去人声 BGM」（暂不用外部译制音轨），保留模型原生对嘴人声并自动侧链混入原片 BGM 无缝拼接整集，同时自动提取成片尾帧传递给下一集。
                 </p>
                 <div class="meta-row" style="margin: 12px 0">
                   <span>已采纳分段：<strong>{{ adoptedCount }} / {{ detail.segments.length }}</strong></span>
@@ -1373,10 +1382,11 @@ const takesExpanded = ref(false)
 const sourcePlayerCardRef = ref<HTMLElement | null>(null)
 
 const projDirectorModel = ref('seed-2-2-turbo-261215')
-const projModel = ref('seedance-2-6-flash-261215')
+const projModel = ref('happywan')
 const projRefMode = ref<'edit' | 'reference'>('edit')
 const projResolution = ref<'480p' | '720p' | '1080p'>('480p')
-const projAudioStrategy = ref<'hybrid_native_spoken' | 'native_all' | 'external_dub_all'>('hybrid_native_spoken')
+const projAudioStrategy = ref<'hybrid_native_spoken' | 'native_all' | 'external_dub_all'>('native_all')
+const projConcurrency = ref<number>(4)
 const projGlossary = ref('')
 const forceRetranscribe = ref(false)
 
@@ -1743,6 +1753,7 @@ async function loadDetail(epId?: number | null) {
     projRefMode.value = res.project.settings?.referenceMode || 'edit'
     projResolution.value = res.project.settings?.resolution || '480p'
     projAudioStrategy.value = res.project.audio_strategy
+    projConcurrency.value = Math.min(4, Math.max(1, Number(res.project.settings?.concurrency || 4)))
     projGlossary.value = res.project.glossary_text
     if (res.segments.length && !res.segments.some(s => s.id === activeSegId.value)) {
       activeSegId.value = res.segments[0].id
@@ -1777,6 +1788,13 @@ async function selectDirectorModel(modelId: string) {
 async function saveProjectSettings() {
   if (!detail.value) return
   try {
+    const prev = detail.value.project
+    const modeChanged =
+      projModel.value !== prev.video_model
+      || projAudioStrategy.value !== prev.audio_strategy
+      || projRefMode.value !== (prev.settings?.referenceMode || 'edit')
+    const safeConcurrency = Math.min(4, Math.max(1, Math.floor(Number(projConcurrency.value) || 4)))
+    projConcurrency.value = safeConcurrency
     await remakeAPI.update(projectId.value, {
       director_model: projDirectorModel.value,
       video_model: projModel.value,
@@ -1786,9 +1804,10 @@ async function saveProjectSettings() {
       settings: {
         resolution: projResolution.value,
         referenceMode: projRefMode.value,
+        concurrency: safeConcurrency,
       },
     })
-    toast.success('项目模式已切换并同步重编译全部提示词')
+    toast.success(modeChanged ? '项目模式已切换并同步重编译全部提示词' : `项目配置已保存（并发 ${safeConcurrency} 路 · ${projResolution.value}）`)
     await loadDetail(activeEpisodeId.value)
   } catch (e: any) {
     toast.error(e?.message || '保存配置失败')
@@ -2134,7 +2153,11 @@ async function handleBatchGenerate() {
   }
   submittingBatch.value = true
   try {
-    const res = await remakeAPI.generateEpisode(projectId.value, activeEpisodeId.value, { segment_ids: pending })
+    const safeConcurrency = Math.min(4, Math.max(1, Math.floor(Number(projConcurrency.value) || 4)))
+    const res = await remakeAPI.generateEpisode(projectId.value, activeEpisodeId.value, {
+      segment_ids: pending,
+      concurrency: safeConcurrency,
+    })
     const queuedCount = res?.queued?.length ?? pending.length
     const skippedCount = res?.skipped_active?.length ?? 0
     const failedList = res?.failed || []
@@ -2142,12 +2165,12 @@ async function handleBatchGenerate() {
       const firstErr = failedList[0]
       const segLabel = firstErr.segmentIndex ? `第 ${firstErr.segmentIndex} 段` : `分段 #${firstErr.segmentId}`
       toast.warning(
-        `已提交 ${queuedCount} 段入队${skippedCount ? `（跳过已在队列 ${skippedCount} 段）` : ''}；${failedList.length} 段提交失败（${segLabel}：${firstErr.error}）`,
+        `已并发提交 ${queuedCount} 段入队（并发 ${safeConcurrency} 路${skippedCount ? `，跳过已在队列 ${skippedCount} 段` : ''}）；${failedList.length} 段提交失败（${segLabel}：${firstErr.error}）`,
       )
     } else if (skippedCount > 0) {
-      toast.success(`已提交 ${queuedCount} 个分段渲染任务（自动跳过已在队列中的 ${skippedCount} 段）`)
+      toast.success(`已并发提交 ${queuedCount} 个分段渲染任务（并发 ${safeConcurrency} 路，自动跳过已在队列中的 ${skippedCount} 段）`)
     } else {
-      toast.success(`已提交 ${queuedCount} 个分段渲染任务（${projModel.value} · ${projResolution.value}）`)
+      toast.success(`已并发提交 ${queuedCount} 个分段渲染任务（并发 ${safeConcurrency} 路 · ${projModel.value} · ${projResolution.value}）`)
     }
     takesExpanded.value = true
     await loadDetail(activeEpisodeId.value)
@@ -2252,7 +2275,10 @@ onBeforeUnmount(() => stopPolling())
 
 <style scoped>
 .remake-studio {
-  min-height: calc(100vh - 54px);
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: var(--bg-canvas, #f6f7fb);
@@ -2267,6 +2293,7 @@ onBeforeUnmount(() => stopPolling())
   background: var(--bg-surface, #fff);
   border-bottom: 1px solid var(--border-subtle, #e5e7eb);
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 .header-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .btn-icon {
@@ -2308,19 +2335,21 @@ onBeforeUnmount(() => stopPolling())
   display: flex; align-items: center; gap: 14px;
   padding: 8px 18px; background: rgba(79, 70, 229, 0.08);
   border-bottom: 1px solid rgba(79, 70, 229, 0.2); font-size: 12px;
+  flex-shrink: 0;
 }
 .job-info { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .job-bar { flex: 1; height: 6px; border-radius: 999px; background: rgba(79, 70, 229, 0.16); overflow: hidden; }
 .job-fill { height: 100%; background: linear-gradient(90deg, #4f46e5, #8b5cf6); transition: width 0.3s; }
 
-.studio-body { flex: 1; display: flex; min-height: 0; }
+.studio-body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 .ep-rail {
-  width: 244px; flex-shrink: 0; background: var(--bg-surface, #fff);
+  width: 244px; flex-shrink: 0; min-height: 0; overflow-y: auto;
+  background: var(--bg-surface, #fff);
   border-right: 1px solid var(--border-subtle, #e5e7eb);
   padding: 12px; display: flex; flex-direction: column; gap: 12px;
 }
-.rail-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 700; }
-.ep-list { display: flex; flex-direction: column; gap: 8px; flex: 1; overflow-y: auto; }
+.rail-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 700; flex-shrink: 0; }
+.ep-list { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 120px; overflow-y: auto; }
 .ep-card {
   display: flex; align-items: center; gap: 9px; padding: 7px; border-radius: 10px;
   border: 1px solid var(--border-subtle, #e5e7eb); cursor: pointer;
@@ -2366,7 +2395,14 @@ onBeforeUnmount(() => stopPolling())
 .rail-mem-row strong { color: #047857; }
 .rail-tip { margin: 7px 0 0; font-size: 11px; color: var(--text-secondary, #6b7280); line-height: 1.45; }
 
-.studio-main { flex: 1; padding: 14px 18px; min-width: 0; overflow-y: auto; }
+.studio-main {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px 18px 48px;
+}
 .empty-stage {
   text-align: center; padding: 80px 20px; background: var(--bg-surface, #fff);
   border-radius: 14px; border: 1px dashed var(--border-subtle, #d1d5db);
@@ -2619,7 +2655,8 @@ onBeforeUnmount(() => stopPolling())
 .seg-split { display: flex; gap: 14px; align-items: flex-start; min-height: 0; }
 .seg-rail {
   width: 286px; flex-shrink: 0; display: flex; flex-direction: column; gap: 8px;
-  max-height: calc(100vh - 210px); overflow-y: auto; padding-right: 2px;
+  position: sticky; top: 0;
+  max-height: calc(100vh - 190px); overflow-y: auto; padding-right: 2px;
 }
 .seg-film-card {
   display: flex; gap: 10px; padding: 8px; border-radius: 11px;
@@ -2996,7 +3033,8 @@ onBeforeUnmount(() => stopPolling())
 .voice-ok { color: #059669; font-weight: 600; }
 
 .modal-box {
-  width: 480px; max-width: 96vw; background: var(--bg-surface, #fff); border-radius: 14px; padding: 20px;
+  width: 480px; max-width: 96vw; max-height: 90vh; overflow-y: auto;
+  background: var(--bg-surface, #fff); border-radius: 14px; padding: 20px;
 }
 .modal-box h3 { margin: 0 0 14px; font-size: 16px; }
 .form-col { display: flex; flex-direction: column; gap: 10px; }
@@ -3008,7 +3046,10 @@ onBeforeUnmount(() => stopPolling())
 }
 @media (max-width: 960px) {
   .studio-body, .seg-split { flex-direction: column; }
-  .ep-rail, .seg-rail { width: 100%; max-height: none; }
+  .studio-body { overflow-y: auto; }
+  .ep-rail, .seg-rail { width: 100%; max-height: none; position: static; overflow-y: visible; }
+  .ep-list { overflow-y: visible; min-height: 0; }
+  .studio-main { overflow-y: visible; flex: none; }
   .take-body { grid-template-columns: 1fr; }
 }
 </style>

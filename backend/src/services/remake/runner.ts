@@ -21,11 +21,13 @@ import { normalizeVideoTake } from '../replace/ffmpeg-ops.js'
 import { runRemakeTakeAudioQa, runRemakeTakeVisualQa } from './audio-qa.js'
 import { ensureRemakeInputVideo480p, recompileRemakeSegmentPrompt } from './series-bible.js'
 import {
+  clampRemakeConcurrency,
   isHappyWanModel,
   isSeedance25Model,
   normalizeRemakeVideoModel,
   parseJsonSafe,
   parseRemakeSettings,
+  REMAKE_MAX_CONCURRENCY,
   type RemakeCompiledInputsPayload,
   type RemakeReferenceMode,
   type RemakeSegmentAudioMode,
@@ -168,6 +170,34 @@ export interface EnqueueRemakeOptions {
   promptAppend?: string
   retryHint?: string
   attemptNo?: number
+  concurrency?: number
+}
+
+/**
+ * 受控并发池调度器：将并发数严格限制在 [1, REMAKE_MAX_CONCURRENCY]（即 1..4，严格 < 5），
+ * 按输入索引顺序返回各分段处理结果。
+ */
+export async function runWithRemakeConcurrency<T, R>(
+  items: T[],
+  concurrency: number | undefined,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return []
+  const safeCap = Math.min(REMAKE_MAX_CONCURRENCY, clampRemakeConcurrency(concurrency))
+  const limit = Math.min(items.length, safeCap)
+  const results = new Array<R>(items.length)
+  let cursor = 0
+
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = cursor++
+      if (idx >= items.length) break
+      results[idx] = await worker(items[idx], idx)
+    }
+  })
+
+  await Promise.all(runners)
+  return results
 }
 
 async function submitSingleTakeAttempt(
@@ -231,6 +261,8 @@ async function submitSingleTakeAttempt(
 
     const resolvedCfg = await resolveVideoConfigForExactModel(actualModel)
 
+    const preferNativeTrack = project.audioStrategy === 'native_all' || audioMode === 'native_spoken'
+
     const [takeRow] = await db.insert(schema.remakeTakes).values({
       projectId,
       episodeId,
@@ -245,12 +277,13 @@ async function submitSingleTakeAttempt(
       refImagesJson: JSON.stringify(compiled.refImagePaths),
       refVideoPath: refVideoUrls?.[0] || null,
       refAudiosJson: JSON.stringify(refAudioUrls || []),
-      audioTrackChoice: audioMode === 'native_spoken' ? 'native' : 'external_dub',
+      audioTrackChoice: preferNativeTrack ? 'native' : 'external_dub',
       createdAt: now(),
       updatedAt: now(),
     }).returning()
 
     try {
+      const maxConcurrency = clampRemakeConcurrency(opts.concurrency ?? settings.concurrency)
       const sysTaskId = await generateVideo({
         configId: resolvedCfg.configId,
         prompt: finalPrompt,
@@ -265,6 +298,7 @@ async function submitSingleTakeAttempt(
         resolution: settings.resolution,
         watermark: false,
         forceNew: true,
+        maxConcurrency,
       })
 
       await db.update(schema.remakeTakes)
@@ -329,8 +363,8 @@ async function watchRemakeTake(takeId: number): Promise<void> {
         const normAbs = path.join(takesDir, `take_${take.id}_norm.mp4`)
         await fsp.copyFile(toAbsPath(sysTask.localPath), rawAbs)
 
-        // native_spoken 段归一化时完整保留模型原生对嘴音频流，并按配置分辨率档位输出（避免 480p 盲目放大）
-        const preserveAudio = segment.audioMode === 'native_spoken'
+        // native_all 或 native_spoken 段归一化时完整保留模型原生对嘴音频流，并按配置分辨率档位输出（避免 480p 盲目放大）
+        const preserveAudio = project.audioStrategy === 'native_all' || segment.audioMode === 'native_spoken'
         const canvas = resolveNormCanvas(settings.resolution, episode.width, episode.height)
         const normRes = await normalizeVideoTake(rawAbs, normAbs, {
           targetDurationSec: segment.durationSec,
@@ -401,6 +435,13 @@ export async function enqueueRemakeEpisodeBatch(
   const uniqueIds = Array.from(new Set(segmentIds.filter(n => Number.isInteger(n) && n > 0)))
   if (!uniqueIds.length) throw new Error('请选择至少一个分段')
 
+  const [projectRow] = await db.select({ settingsJson: schema.remakeProjects.settingsJson })
+    .from(schema.remakeProjects)
+    .where(eq(schema.remakeProjects.id, projectId))
+  const projSettings = parseRemakeSettings(projectRow?.settingsJson)
+  const effectiveConcurrency = clampRemakeConcurrency(opts.concurrency ?? projSettings.concurrency)
+  const submitOpts: EnqueueRemakeOptions = { ...opts, concurrency: effectiveConcurrency }
+
   const segRows = await db.select({
     id: schema.remakeSegments.id,
     segmentIndex: schema.remakeSegments.segmentIndex,
@@ -409,40 +450,56 @@ export async function enqueueRemakeEpisodeBatch(
     .where(and(eq(schema.remakeSegments.episodeId, episodeId), inArray(schema.remakeSegments.id, uniqueIds)))
   const segIndexById = new Map<number, number>(segRows.map(r => [r.id, r.segmentIndex]))
 
+  type SegmentSubmitOutcome =
+    | { kind: 'queued'; item: { takeId: number; segmentId: number } }
+    | { kind: 'skipped'; item: { segmentId: number; segmentIndex: number; activeTakeId: number | null } }
+    | { kind: 'failed'; item: { segmentId: number; segmentIndex: number; error: string } }
+
+  const outcomes = await runWithRemakeConcurrency<number, SegmentSubmitOutcome>(
+    uniqueIds,
+    effectiveConcurrency,
+    async (sid) => {
+      const segIdx = segIndexById.get(sid) ?? 0
+      if (inFlightSegmentSubmissions.has(sid)) {
+        return { kind: 'skipped', item: { segmentId: sid, segmentIndex: segIdx, activeTakeId: null } }
+      }
+      const existingActive = await findActiveRemakeSegmentTake(sid)
+      if (existingActive) {
+        return { kind: 'skipped', item: { segmentId: sid, segmentIndex: segIdx, activeTakeId: existingActive.id } }
+      }
+      try {
+        const item = await submitSingleTakeAttempt(projectId, episodeId, sid, submitOpts)
+        return { kind: 'queued', item }
+      } catch (err: any) {
+        if (err instanceof RemakeSegmentBusyError) {
+          return {
+            kind: 'skipped',
+            item: {
+              segmentId: sid,
+              segmentIndex: err.segmentIndex ?? segIdx,
+              activeTakeId: err.activeTakeId,
+            },
+          }
+        }
+        return {
+          kind: 'failed',
+          item: {
+            segmentId: sid,
+            segmentIndex: segIdx,
+            error: err?.message || String(err),
+          },
+        }
+      }
+    },
+  )
+
   const queued: Array<{ takeId: number; segmentId: number }> = []
   const skipped_active: Array<{ segmentId: number; segmentIndex: number; activeTakeId: number | null }> = []
   const failed: Array<{ segmentId: number; segmentIndex: number; error: string }> = []
-
-  for (const sid of uniqueIds) {
-    const segIdx = segIndexById.get(sid) ?? 0
-    if (inFlightSegmentSubmissions.has(sid)) {
-      skipped_active.push({ segmentId: sid, segmentIndex: segIdx, activeTakeId: null })
-      continue
-    }
-    const existingActive = await findActiveRemakeSegmentTake(sid)
-    if (existingActive) {
-      skipped_active.push({ segmentId: sid, segmentIndex: segIdx, activeTakeId: existingActive.id })
-      continue
-    }
-
-    try {
-      const item = await submitSingleTakeAttempt(projectId, episodeId, sid, opts)
-      queued.push(item)
-    } catch (err: any) {
-      if (err instanceof RemakeSegmentBusyError) {
-        skipped_active.push({
-          segmentId: sid,
-          segmentIndex: err.segmentIndex ?? segIdx,
-          activeTakeId: err.activeTakeId,
-        })
-      } else {
-        failed.push({
-          segmentId: sid,
-          segmentIndex: segIdx,
-          error: err?.message || String(err),
-        })
-      }
-    }
+  for (const outcome of outcomes) {
+    if (outcome.kind === 'queued') queued.push(outcome.item)
+    else if (outcome.kind === 'skipped') skipped_active.push(outcome.item)
+    else failed.push(outcome.item)
   }
 
   if (queued.length === 0 && skipped_active.length > 0 && failed.length === 0) {
@@ -469,12 +526,21 @@ export async function enqueueRemakeSegmentTakes(
   const uniqueIds = Array.from(new Set(segmentIds.filter(n => Number.isInteger(n) && n > 0)))
   if (!uniqueIds.length) throw new Error('请选择至少一个分段')
 
-  const queued: Array<{ takeId: number; segmentId: number }> = []
-  for (const sid of uniqueIds) {
-    const item = await submitSingleTakeAttempt(projectId, episodeId, sid, opts)
-    queued.push(item)
+  if (uniqueIds.length === 1) {
+    const single = await submitSingleTakeAttempt(projectId, episodeId, uniqueIds[0], opts)
+    return [single]
   }
-  return queued
+
+  const [projectRow] = await db.select({ settingsJson: schema.remakeProjects.settingsJson })
+    .from(schema.remakeProjects)
+    .where(eq(schema.remakeProjects.id, projectId))
+  const projSettings = parseRemakeSettings(projectRow?.settingsJson)
+  const effectiveConcurrency = clampRemakeConcurrency(opts.concurrency ?? projSettings.concurrency)
+  const submitOpts: EnqueueRemakeOptions = { ...opts, concurrency: effectiveConcurrency }
+
+  return runWithRemakeConcurrency(uniqueIds, effectiveConcurrency, sid =>
+    submitSingleTakeAttempt(projectId, episodeId, sid, submitOpts),
+  )
 }
 
 /**

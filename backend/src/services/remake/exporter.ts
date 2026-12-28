@@ -79,7 +79,8 @@ async function buildStandaloneSegmentClip(opts: {
   const audioOutWav = path.join(tmpDir, `${stem}_mix.wav`)
 
   const nativeWav = path.join(tmpDir, `${stem}_native.wav`)
-  const hasNative = opts.audioChoice === 'native'
+  const needNative = opts.audioChoice === 'native' || !opts.episodeDubAudioAbs || !fs.existsSync(opts.episodeDubAudioAbs)
+  const hasNative = needNative
     ? await extractSourceAudio(opts.normVideoAbs, nativeWav).catch(() => false)
     : false
 
@@ -209,7 +210,10 @@ export async function exportRemakeEpisode(
       throw new Error(`第 ${seg.segmentIndex} 段尚未有已采纳的完成版本，请先渲染并采纳所有分段`)
     }
 
-    const audioChoice: 'native' | 'external_dub' = adopted.audioTrackChoice === 'native' ? 'native' : 'external_dub'
+    const audioChoice: 'native' | 'external_dub' =
+      project.audioStrategy === 'native_all'
+        ? 'native'
+        : (adopted.audioTrackChoice === 'native' || !dubAbs ? 'native' : 'external_dub')
     const pad = String(seg.segmentIndex).padStart(2, '0')
     const clipAbs = path.join(clipsDir, `seg${pad}_clip.mp4`)
 

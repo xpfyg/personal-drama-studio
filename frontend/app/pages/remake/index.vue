@@ -225,18 +225,34 @@
             </select>
           </label>
           <label class="f-item">
+            <span>生成模式（默认视频编辑，直接改语与嘴型）</span>
+            <select v-model="form.reference_mode" class="f-select">
+              <option value="edit">视频编辑模式 (edit · 默认推荐)</option>
+              <option value="reference">纯分镜复刻模式 (reference)</option>
+            </select>
+          </label>
+          <label class="f-item">
             <span>视频生成分辨率</span>
             <select v-model="form.resolution" class="f-select">
-              <option value="480p">480p（测试默认·省钱提速）</option>
+              <option value="480p">480p（默认·省钱提速）</option>
               <option value="720p">720p（高清交付）</option>
               <option value="1080p">1080p（超清）</option>
+            </select>
+          </label>
+          <label class="f-item">
+            <span>视频生成并发上限（控制在 5 以下）</span>
+            <select v-model.number="form.concurrency" class="f-select">
+              <option :value="1">1 路串行</option>
+              <option :value="2">2 路并发</option>
+              <option :value="3">3 路并发</option>
+              <option :value="4">4 路并发（默认上限）</option>
             </select>
           </label>
           <label class="f-item full">
             <span>对白口型与音轨策略</span>
             <select v-model="form.audio_strategy" class="f-select">
-              <option value="hybrid_native_spoken">智能混合音轨（推荐：正脸开口段保留原生改声对嘴 + 混原片BGM，OS/画外音用外部清晰配音）</option>
-              <option value="native_all">全程模型原生语音 + 混原片去人声 BGM</option>
+              <option value="native_all">原生对嘴 + 原片 BGM（默认推荐 · 暂不用外部译制音轨）</option>
+              <option value="hybrid_native_spoken">智能混合音轨（正脸开口段保留原生改声对嘴 + 混原片BGM，OS/画外音用外部清晰配音）</option>
               <option value="external_dub_all">全程覆盖外部译制音轨</option>
             </select>
           </label>
@@ -304,9 +320,11 @@ const form = reactive({
   target_language: 'English',
   target_locale: '欧美写实电影质感短剧',
   director_model: 'seed-2-2-turbo-261215',
-  video_model: 'seedance-2-6-flash-261215',
+  video_model: 'happywan',
+  reference_mode: 'edit' as 'edit' | 'reference',
   resolution: '480p' as '480p' | '720p' | '1080p',
-  audio_strategy: 'hybrid_native_spoken',
+  concurrency: 4,
+  audio_strategy: 'native_all',
   glossary_text: '',
   allow_privacy_fallback: false,
 })
@@ -331,8 +349,8 @@ function shortModelLabel(id: string): string {
 }
 
 function audioStrategyLabel(s: string): string {
+  if (s === 'native_all') return '原生对嘴 + 原片BGM'
   if (s === 'hybrid_native_spoken') return '开口原生 + OS外配'
-  if (s === 'native_all') return '全程原生对嘴'
   return '全程外部音轨'
 }
 
@@ -359,8 +377,15 @@ async function handleCreate() {
   if (!form.title.trim()) return
   creating.value = true
   try {
-    const { resolution, ...rest } = form
-    const created = await remakeAPI.create({ ...rest, settings: { resolution } })
+    const { resolution, reference_mode, concurrency, ...rest } = form
+    const created = await remakeAPI.create({
+      ...rest,
+      settings: {
+        resolution,
+        referenceMode: reference_mode,
+        concurrency: Math.min(4, Math.max(1, Number(concurrency) || 4)),
+      },
+    })
     showCreate.value = false
     toast.success(`已创建复刻项目「${created.title}」`)
     navigateTo(`/remake/${created.id}`)
@@ -387,7 +412,11 @@ onMounted(fetchList)
 
 <style scoped>
 .remake-hub-page {
-  min-height: calc(100vh - 56px);
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 28px 32px 64px;
   background: var(--bg-1, #f6f7fb);
   color: var(--text-1, #0f172a);

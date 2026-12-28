@@ -101,6 +101,7 @@ function onContentScroll(e) {
     target === contentEl.value
     || target.parentElement === contentEl.value
     || Boolean(target.classList?.contains('settings-scroll'))
+    || Boolean(target.classList?.contains('studio-main'))
   if (!isPrimaryScroller) return
   contentScrolled.value = target.scrollTop > 4
 }

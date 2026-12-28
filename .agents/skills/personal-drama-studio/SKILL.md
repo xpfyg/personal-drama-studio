@@ -4,11 +4,11 @@ description: >-
   「拓途短剧工作台」(Tuotu Drama Studio) 唯一统一外部 Agent 技能入口，通过本地 `pds ... --json` CLI 接管全部能力：
   (1) 原创 AI 短剧/漫剧全流程制作（剧本策划、资产定妆、角色音色、分镜拆解、SeedAudio 1.5 整集原声先行、3D 空间站位规划与本地 Blender 白模视频/单帧白模站位图、实拍视频生成、多模态审片与快剪成片）；
   (2) 独立「视频翻译与多语种字幕」（`pds translate` 严格逐集串行五步流：① 提取当前集音频 → ② 中转站多模态模型带前序剧集上下文理解剧情/人物/术语 → ③ 总结本集 ≤20 词术语表录入对应集数 → ④ 调用工作台视频译制，遇版权问题立即交由用户决定 → ⑤ 一集一集顺序执行，严禁先全局理解或瞎指挥）；
-  (3) 独立「复刻工作室（视频编辑本土化翻拍）」与「独立资产库」（`pds remake` / `pds cast-assets`：4 款全模态拉片导演模型按集串行建立跨集导演记忆、多造型定妆与场景/道具/样音锁定、1:1 参考槽位分镜编辑提示词编译与导出、选什么视频模型就用什么模型绝不自动降级、测试默认 480p）；
+  (3) 独立「复刻工作室（视频编辑本土化翻拍）」与「独立资产库」（`pds remake` / `pds cast-assets`：默认 `happywan` + `edit` 视频编辑模式（直接改语改嘴型免音色参考） + `480p`（输入视频自动转 480p） + `native_all` 全程原生语音与 BGM；4 款全模态拉片导演模型按集串行建立跨集导演记忆、1:1 参考槽位编排导出、防重复入队、禁后台自动重抽、并发严格 `< 5` 最高 4 路）；
   (4) 独立「多模态音频提取、理解与翻译」（`pds audio` / `pds translate extract-audio` / `understand-audio`，底层封装中转站 `seed-2-2-turbo-261215` 极速精简模式）；
   (5) 单点专项协助（SeedAudio 音频提示词润色，或单镜 Blender 白模/站位图渲染）。
 metadata:
-  skill_version: "2.5.0"
+  skill_version: "2.5.1"
 ---
 
 # 拓途短剧工作台 · 统一总控路由与导演编排手册（`personal-drama-studio`）
@@ -40,7 +40,7 @@ metadata:
 
 | 意图分支 / 触发场景 | 必读内置手册（`read_file`） | 调用时机与严格边界 |
 | :--- | :--- | :--- |
-| **意图分支 D · 复刻工作室（视频编辑本土化翻拍）与独立资产库**（已有短剧换欧美/海外演员与场景翻拍、跨集拉片导演记忆、演员/场景/道具资产库入库与选角、1:1 参考槽位分镜提示词编排、Seedance 2.6/2.5/2.0 & HappyWan 严控不降级渲染） | [`./references/remake-studio.md`](./references/remake-studio.md) | **立即跳转只读本手册并用 `pds cast-assets` / `pds remake` 执行**！严格按集串行拉片积累跨集导演记忆（人物多造型 / 场景母版 / 道具演进 / 跨集衔接），**严禁未经用户明确指令自动触发视频生成/重抽**；测试渲染统一 `480p` 且严禁自动降级；**严禁阅读无关的原创短剧 / Blender / SeedAudio 写词文档**。 |
+| **意图分支 D · 复刻工作室（视频编辑本土化翻拍）与独立资产库**（已有短剧换欧美/海外演员与场景翻拍、跨集拉片导演记忆、演员/场景/道具资产库入库与选角、1:1 参考槽位分镜提示词编排、默认 HappyWan + 视频编辑 edit + 480p + 全程原生语音+BGM） | [`./references/remake-studio.md`](./references/remake-studio.md) | **立即跳转只读本手册并用 `pds cast-assets` / `pds remake` 执行**！默认 `happywan` / `edit`（无需音色参考直接改语改嘴型）/ `480p`（原片输入自动转 480p）/ `native_all`（全程原生语音+BGM），严格按集串行拉片积累跨集导演记忆，**严禁未经用户明确指令自动触发视频生成/重抽**；防重复入队、禁后台自动重抽、并发提交严格 `< 5`（1～4 路）；**严禁阅读无关的原创短剧 / Blender / SeedAudio 写词文档**。 |
 | **意图分支 B · 独立视频翻译配音与多语种出海字幕**（已有短剧/成片翻译为英/西/日/韩等 13 语种、按集独立 ≤20 词术语表、单/双语 MP4 或 SRT/ASS） | [`./references/video-translate.md`](./references/video-translate.md)<br>（按需读 [`./references/audio-understand.md`](./references/audio-understand.md)） | **立即跳转只读本手册并直接开干**！严格按单集 `① 提音频 → ② 带前情多模态理解 → ③ 录本集术语表 → ④ 视频译制（遇版权问题停下让用户决定）→ ⑤ 一集一集顺序做` 执行；**严禁先全局扫描所有剧集，严禁跑原创短剧第 0 步探测或阅读下方原创短剧/SeedAudio 写词/Blender 文档**。 |
 | **意图分支 B+ · 独立多模态音频理解与翻译**（外部 Agent 自身无听音能力，需要听懂任意本地视频/音频、逐句转写翻译、自由问答音频或提取本集推荐术语表） | [`./references/audio-understand.md`](./references/audio-understand.md) | 仅需听音/转写/翻译/问答时直接读本手册并调用 `./pds audio ... --json` 或 `./pds translate understand-audio ... --json`。 |
 | **意图分支 A · 原创短剧阶段 2.1：整集/分镜音频提示词精写（SeedAudio 1.5）** | [`./references/seed-audio-pe.md`](./references/seed-audio-pe.md)<br>（按需深读 [`./references/seed-audio-sound-writing-guide.md`](./references/seed-audio-sound-writing-guide.md)、[`./references/seed-audio-api-rules.md`](./references/seed-audio-api-rules.md)、[`./references/seed-audio-troubleshooting.md`](./references/seed-audio-troubleshooting.md)） | 资产与分镜定妆完成后、调用 `prelay-audio` / `dub-clay` 之前**必须先读**，统筹编写全集每镜对白表演 + 物理拟音提示词清单 `episode_audio_prompts.json`。 |

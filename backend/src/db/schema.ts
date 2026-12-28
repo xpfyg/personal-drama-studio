@@ -644,10 +644,10 @@ export const remakeProjects = sqliteTable('remake_projects', {
   targetLanguage: text('target_language').notNull().default('English'),
   targetLocale: text('target_locale').notNull().default('欧美写实电影质感短剧'),
   sceneStyle: text('scene_style').default(''),
-  videoModel: text('video_model').notNull().default('seedance-2-0-fast-260128'),
+  videoModel: text('video_model').notNull().default('happywan'),
   directorModel: text('director_model').notNull().default('seed-2-2-turbo-261215'), // 全模态拉片导演模型：seed-2-2-turbo-261215 | coze-2-2-turbo | qwen3.8-omni-flash | qwen3.5-omni-plus
   allowPrivacyFallback: integer('allow_privacy_fallback', { mode: 'boolean' }).notNull().default(false),
-  audioStrategy: text('audio_strategy').notNull().default('hybrid_native_spoken'), // 'hybrid_native_spoken' | 'native_all' | 'external_dub_all'
+  audioStrategy: text('audio_strategy').notNull().default('native_all'), // 'native_all' | 'hybrid_native_spoken' | 'external_dub_all'
   glossaryText: text('glossary_text').default(''),
   directorMemoryJson: text('director_memory_json'), // 拉片导演对整部剧的持久跨集记忆（人物/造型/场景/道具/逐集衔接时间轴）
   settingsJson: text('settings_json'),

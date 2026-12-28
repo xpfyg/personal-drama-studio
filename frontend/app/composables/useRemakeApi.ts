@@ -468,7 +468,7 @@ export const remakeAPI = {
 
   updateSegment: (projectId: number, segId: number, payload: Record<string, any>) =>
     api.patch<RemakeSegmentItem>(`/remake/${projectId}/segments/${segId}`, payload),
-  generateEpisode: (projectId: number, episodeId: number, payload: { segment_ids?: number[]; video_model?: string; reference_mode?: string } = {}) =>
+  generateEpisode: (projectId: number, episodeId: number, payload: { segment_ids?: number[]; video_model?: string; reference_mode?: string; concurrency?: number } = {}) =>
     api.post<{
       queued: Array<{ takeId: number; segmentId: number }>
       skipped_active?: Array<{ segmentId: number; segmentIndex?: number; activeTakeId?: number | null }>

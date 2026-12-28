@@ -30,9 +30,29 @@ export function isGenerationTaskActive(id: number): boolean {
   return activeTasks.has(id) || isChannelTaskActive(id)
 }
 
-function enqueueGenerationTask(id: number, type: TaskType, config: AIConfig, job: () => Promise<void>) {
+function resolveEffectiveConcurrencyLimit(
+  type: TaskType,
+  config: AIConfig,
+  maxConcurrencyOverride?: unknown,
+): number {
+  const overrideNum = Number(maxConcurrencyOverride)
+  if (Number.isInteger(overrideNum) && overrideNum >= 1) {
+    return config.maxConcurrency
+      ? Math.min(config.maxConcurrency, overrideNum)
+      : overrideNum
+  }
+  return config.maxConcurrency ?? defaultConcurrencyLimit(type)
+}
+
+function enqueueGenerationTask(
+  id: number,
+  type: TaskType,
+  config: AIConfig,
+  job: () => Promise<void>,
+  maxConcurrencyOverride?: unknown,
+) {
   if (activeTasks.has(id) || isChannelTaskActive(id)) return
-  const limit = config.maxConcurrency ?? defaultConcurrencyLimit(type)
+  const limit = resolveEffectiveConcurrencyLimit(type, config, maxConcurrencyOverride)
   const channelKey = buildChannelKey(type, config.provider, config.id)
   scheduleChannelTask(
     channelKey,
@@ -113,6 +133,7 @@ interface GenerateVideoParams {
   watermark?: boolean
   configId?: number
   forceNew?: boolean
+  maxConcurrency?: number
 }
 
 export async function generateImage(params: GenerateImageParams): Promise<number> {
@@ -201,6 +222,9 @@ export async function generateVideo(params: GenerateVideoParams): Promise<number
       seed: params.seed,
       promptExtend: params.promptExtend,
       watermark: params.watermark,
+      ...(Number.isInteger(params.maxConcurrency) && Number(params.maxConcurrency) >= 1
+        ? { maxConcurrency: Number(params.maxConcurrency) }
+        : {}),
     })
 
     logTaskStart('VideoTask', 'enqueue', {
@@ -294,7 +318,7 @@ async function createTask(
   })
 
   const id = getInsertId(res)
-  enqueueGenerationTask(id, type, config, () => processTask(id, config))
+  enqueueGenerationTask(id, type, config, () => processTask(id, config), params.maxConcurrency)
   return id
 }
 
@@ -895,7 +919,8 @@ export async function resumeInterruptedTasks() {
   for (const task of queuedToReenqueue.reverse()) {
     const cfg = await getConfigById(task.configId!)
     if (cfg) {
-      enqueueGenerationTask(task.id, task.type as TaskType, cfg, () => processTask(task.id, cfg))
+      const savedParams = parseTaskParams(task.params)
+      enqueueGenerationTask(task.id, task.type as TaskType, cfg, () => processTask(task.id, cfg), savedParams.maxConcurrency)
     } else {
       await failTask(task.id, '服务重启且原服务配置已停用，排队任务已取消', 'interrupted')
     }

@@ -1003,7 +1003,13 @@ export function deriveRemakeSegmentAudioMode(
   dialogueLines: RemakeDialogueLine[],
   isUnmannedShot = false,
 ): RemakeSegmentAudioMode {
-  if (audioStrategy === 'external_dub_all' || isUnmannedShot) {
+  if (audioStrategy === 'external_dub_all') {
+    return 'external_dub_os'
+  }
+  if (audioStrategy === 'native_all') {
+    return 'native_spoken'
+  }
+  if (isUnmannedShot) {
     return 'external_dub_os'
   }
   const hasOnscreenSpoken = dialogueLines.some(
@@ -1996,14 +2002,11 @@ export async function analyzeRemakeEpisode(
       }
 
       const isUnmanned = Boolean(p2.isUnmannedShot) && activeChars.length === 0
-      const hasOnscreenSpoken = !isUnmanned && dialogueLines.some(
-        l => l.mode === 'spoken' && (l.visibility === 'onscreen' || l.visibility === 'partial_offscreen'),
+      const audioMode: RemakeSegmentAudioMode = deriveRemakeSegmentAudioMode(
+        project.audioStrategy,
+        dialogueLines,
+        isUnmanned,
       )
-      let audioMode: RemakeSegmentAudioMode = 'external_dub_os'
-      if (isUnmanned) audioMode = 'external_dub_os'
-      else if (project.audioStrategy === 'native_all') audioMode = 'native_spoken'
-      else if (project.audioStrategy === 'external_dub_all') audioMode = 'external_dub_os'
-      else audioMode = hasOnscreenSpoken ? 'native_spoken' : 'external_dub_os'
 
       let shotBeats = Array.isArray(p2.shotBeats)
         ? p2.shotBeats.map((x: any) => sanitizeShotBeat(String(x))).filter(Boolean)

@@ -34,7 +34,9 @@ import {
 } from '../services/remake/series-bible.js'
 import { formatRemakePromptsMarkdown } from '../services/remake/prompt-builder.js'
 import {
+  DEFAULT_REMAKE_AUDIO_STRATEGY,
   DEFAULT_REMAKE_SETTINGS,
+  DEFAULT_REMAKE_VIDEO_MODEL,
   normalizeRemakeDirectorModel,
   normalizeRemakeVideoModel,
   parseJsonSafe,
@@ -293,11 +295,11 @@ app.post('/', async (c) => {
   const title = String(body.title || '').trim()
   if (!title) return badRequest(c, '请输入复刻项目名称')
 
-  const videoModel = normalizeRemakeVideoModel(body.video_model)
+  const videoModel = normalizeRemakeVideoModel(body.video_model || DEFAULT_REMAKE_VIDEO_MODEL)
   const directorModel = normalizeRemakeDirectorModel(body.director_model)
   const audioStrategy = ['hybrid_native_spoken', 'native_all', 'external_dub_all'].includes(String(body.audio_strategy || ''))
     ? String(body.audio_strategy)
-    : 'hybrid_native_spoken'
+    : DEFAULT_REMAKE_AUDIO_STRATEGY
   const settings = parseRemakeSettings(body.settings ? JSON.stringify(body.settings) : JSON.stringify(DEFAULT_REMAKE_SETTINGS))
   const ts = now()
 
@@ -1183,6 +1185,7 @@ app.post('/:id/episodes/:eid/generate', async (c) => {
     const res = await enqueueRemakeEpisodeBatch(id, eid, segIds, {
       videoModelOverride: typeof body.video_model === 'string' && body.video_model.trim() ? body.video_model.trim() : undefined,
       referenceModeOverride: (body.reference_mode === 'edit' || body.reference_mode === 'reference') ? body.reference_mode : undefined,
+      concurrency: body.concurrency !== undefined ? Number(body.concurrency) : undefined,
     })
     return success(c, res)
   } catch (err: any) {

@@ -117,19 +117,24 @@ export async function runRemakeTakeAudioQa(takeId: number): Promise<RemakeAudioQ
   )
   const expectedText = onscreenLines.map(l => (l.isochronicText || l.targetText || '').trim()).filter(Boolean).join(' ')
 
+  const keepNativeOnly = project?.audioStrategy === 'native_all'
+
   if (!expectedText) {
+    const trackChoice = keepNativeOnly ? 'native' : 'external_dub'
     const report: RemakeAudioQaReport = {
       pass: true,
       wordOverlapScore: 1,
       expectedText: '',
       heardText: '',
       detectedGlitches: [],
-      recommendedTrackChoice: 'external_dub',
-      summary: '本段无正脸开口对白（OS/画外音/动作段），建议直接采用外部清晰音轨。',
+      recommendedTrackChoice: trackChoice,
+      summary: keepNativeOnly
+        ? '本段无正脸开口对白，保持模型原生环境声与原片 BGM（默认暂不用外部音轨）。'
+        : '本段无正脸开口对白（OS/画外音/动作段），建议直接采用外部清晰音轨。',
       checkedAt: now(),
     }
     await db.update(schema.remakeTakes)
-      .set({ audioQaJson: JSON.stringify(report), audioTrackChoice: 'external_dub', updatedAt: now() })
+      .set({ audioQaJson: JSON.stringify(report), audioTrackChoice: trackChoice, updatedAt: now() })
       .where(eq(schema.remakeTakes.id, takeId))
     return report
   }
@@ -145,18 +150,21 @@ export async function runRemakeTakeAudioQa(takeId: number): Promise<RemakeAudioQ
   const hasAudio = await extractSourceAudio(toAbsPath(videoRel), audioTmp)
 
   if (!hasAudio || !fs.existsSync(audioTmp)) {
+    const trackChoice = keepNativeOnly ? 'native' : 'external_dub'
     const report: RemakeAudioQaReport = {
       pass: false,
       wordOverlapScore: 0,
       expectedText,
       heardText: '',
       detectedGlitches: ['no_native_audio_stream'],
-      recommendedTrackChoice: 'external_dub',
-      summary: '生成的视频未包含原生音轨，已自动回退使用外部译制音轨。',
+      recommendedTrackChoice: trackChoice,
+      summary: keepNativeOnly
+        ? '生成的视频未包含原生音轨（当前策略暂不用外部音轨，建议人工检查或按需手动重抽）。'
+        : '生成的视频未包含原生音轨，已自动回退使用外部译制音轨。',
       checkedAt: now(),
     }
     await db.update(schema.remakeTakes)
-      .set({ audioQaJson: JSON.stringify(report), audioTrackChoice: 'external_dub', updatedAt: now() })
+      .set({ audioQaJson: JSON.stringify(report), audioTrackChoice: trackChoice, updatedAt: now() })
       .where(eq(schema.remakeTakes.id, takeId))
     return report
   }
@@ -180,10 +188,12 @@ export async function runRemakeTakeAudioQa(takeId: number): Promise<RemakeAudioQ
   }
 
   const ev = evaluateNativeSpeechQuality(expectedText, heardText)
-  const recommendedTrackChoice = ev.pass ? 'native' : 'external_dub'
+  const recommendedTrackChoice = keepNativeOnly ? 'native' : (ev.pass ? 'native' : 'external_dub')
   const summary = ev.pass
-    ? `原生语音听审通过（词重合率 ${Math.round(ev.wordOverlapScore * 100)}%），台词清晰准确，已自动锁定原生对嘴音轨。`
-    : `原生语音听审未达标（词重合率 ${Math.round(ev.wordOverlapScore * 100)}%，命中 ${ev.detectedGlitches.join(', ')}），建议调整等拍词长后重抽，或切换外部清晰配音轨。`
+    ? `原生语音听审通过（词重合率 ${Math.round(ev.wordOverlapScore * 100)}%），台词清晰准确，已锁定原生对嘴 + 原片 BGM 音轨。`
+    : keepNativeOnly
+      ? `原生语音听审未达标（词重合率 ${Math.round(ev.wordOverlapScore * 100)}%，命中 ${ev.detectedGlitches.join(', ')}），当前策略暂不用外部音轨、继续保留原生对嘴音轨，建议调整台词后按需手动重抽。`
+      : `原生语音听审未达标（词重合率 ${Math.round(ev.wordOverlapScore * 100)}%，命中 ${ev.detectedGlitches.join(', ')}），建议调整等拍词长后重抽，或切换外部清晰配音轨。`
 
   const report: RemakeAudioQaReport = {
     pass: ev.pass,
