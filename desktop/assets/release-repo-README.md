@@ -134,7 +134,15 @@ flowchart LR
 
 ---
 
-### 6. 替换工作室：HappyWan 视觉换人 · 换装 · 换商品
+### 6. 复刻工作室（视频编辑本土化翻拍）& 独立演员/场景/道具资产库
+
+- **全模态跨集拉片导演记忆（4 款导演模型可选）**：支持 `Seed 2.2 Turbo`、`Coze 2.2 Turbo`、`Qwen 3.8 Omni Flash`、`Qwen 3.5 Omni Plus` 音画联合拉片，按集串行沉淀全剧主线、角色多造型、场景母版、道具演进与逐集衔接判定（`无缝承接 / 跳切 / 闪回`），并支持细粒度单句对白避让切段与反应镜闭嘴保护。
+- **独立跨剧资产库（`/assets`）与 1:1 参考槽位编辑台**：内置独立演员多造型/场景/道具/样音资产库，一键批量导入本地参考图目录并跨剧复用；分段编辑工作台顶部按 1:1 映射展示所有 `@图片N / @视频1 / @音频N` 素材槽位，支持悬停高亮联动与全屏高清灯箱放大核验，一键导出整集分镜提示词总表（`prompts.md`）。
+- **所选模型直出（绝不自动降级）**：支持 `Seedance 2.6 Flash / 2.6 / 2.5 / 2.0` 与 `HappyWan / HappyWan Prime` 全系视频编辑模型，测试默认 `480p` 省算力，说话段静音编辑原生英文改声保对嘴 + 语音 WER 听审 + 视觉 6 格对比质检，最终一键混合音轨成片导出与全套资产包 ZIP 下载。
+
+---
+
+### 7. 替换工作室：全模态参考分镜复刻 · 换人 · 换装 · 换商品
 
 - **智能切镜与多策略分段**：自动检测镜头切换，支持「逐镜头精细切分」与「同场景合并长段」，并在时间轴上可视化微调切点。
 - **跨集角色与商品资产共享**：一次框选识别角色、服装或电商商品，全剧多集自动复用；生成后内置 **原片 vs 替换版双画面同步对比播放器**，逐段验收采用后无缝拼回原片音轨导出。
@@ -143,7 +151,7 @@ flowchart LR
 
 ---
 
-### 7. 内置全局导演助手、可插拔技能库与外部 AI Agent 全程接管
+### 8. 内置全局导演助手、可插拔技能库与外部 AI Agent 全程接管
 
 - **内置全局导演助手 & 可定制 Prompt**：工作台内置 5 大专业 Agent（剧本改写、角色场景提取、分镜拆解、提示词、智能精剪师）及可右侧停靠分屏的全局导演助手，所有 System Prompt 与全局扩展技能库（支持 `.zip` 一键导入、自由开关）均可在设置页可视化编辑。
 - **无缝对接外部主流 AI Agent**：一键将工作台 `.agents/skills` 与全局免源码 `pds` CLI 同步到本机已安装的 **Claude Code、OpenAI Codex、Cursor、Antigravity、Gemini CLI、Windsurf、Trae、OpenCode、Roo Code** 等工具，让外部 Agent 自动发现本地端口，全程代工短剧生产与视频出海译制。
@@ -206,6 +214,12 @@ pds models --type video --verify --only-available --json
 
 # 3. 短剧出海一键多语种原声克隆译制（自动保留原片 BGM/音效，支持全剧术语表与可选去硬字幕）
 pds translate run --file "/path/to/ep1.mp4" --lang en,es --erase off --json
+
+# 4. 复刻工作室 & 独立资产库（批量导入资产、全模态跨集拉片与 1:1 槽位提示词导出）
+pds cast-assets import-dir --dir "/path/to/cast_assets" --json
+pds remake models --json
+pds remake analyze --project 1 --episode 1 --director-model seed-2-2-turbo-261215 --json
+pds remake prompts --project 1 --episode 1 --out ./ep01_prompts.md --json
 ```
 
 ### 技能包结构一览（单包渐进式披露）
@@ -218,6 +232,7 @@ pds translate run --file "/path/to/ep1.mp4" --lang en,es --erase off --json
 | **整集音频提示词规范** | `references/seed-audio-pe.md`（及 `seed-audio-*.md`） | SeedAudio 1.5 整集/分镜音频、对白表演、物理拟音、配乐与分轨提示词优化规范 |
 | **3D 空间规划与本地白模建模** | `references/clay-3d-modeling.md` + `scripts/` | 基于整集音频与分镜输出《全集 3D 空间/站位/运镜规划单》（同场景共享底座、动静智能分流），由本地 Blender 5.x 按低模精度预算（`≤25 Mesh`）输出有声白模视频或 `--still` 单帧白模站位图 |
 | **成片快剪 NLE 规范** | `references/short-drama-fast-edit.md` | 短剧剪辑台极窄气口、J-Cut、情绪 BGM 抽空与结尾钩子保护规范 |
+| **复刻工作室与独立资产库** | `references/remake-studio.md` | 接管 `pds remake` 与 `pds cast-assets` CLI：批量管理独立演员/场景/道具/样音资产库、4 款全模态拉片导演模型按集串行建立跨集导演记忆、1:1 参考槽位分镜提示词编排导出、严禁自动降级与未授权生视频控本护栏 |
 | **独立视频翻译与多语种字幕** | `references/video-translate.md` | 接管工作台 `pds translate` CLI：SeedAudio 1.5 官方直连/中转站双线路原片直传克隆配音、13 语种出海译制、全剧术语表人名确认、双路线可选硬字幕无痕擦除（路线 A 笔画无痕 / 路线 B 免 Python 独立 ONNX 引擎）与单/双语 MP4 及 SRT/ASS 导出 |
 
 ---
