@@ -174,7 +174,24 @@ export async function detectSceneCuts(absPath: string, threshold = 0.22): Promis
 }
 
 /**
- * 抽取原片完整音轨为 AAC M4A（用于最终成片精确回铺）
+ * 按输出扩展名匹配无错封装编码器，避免向 .wav/.mp3 误写原始 AAC 导致二次解码报错（FFmpeg exit 69）
+ */
+export function resolveExtractAudioCodecArgs(absAudioOut: string): string[] {
+  const ext = path.extname(absAudioOut || '').toLowerCase()
+  if (ext === '.wav') {
+    return ['-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2']
+  }
+  if (ext === '.mp3') {
+    return ['-c:a', 'libmp3lame', '-b:a', '192k', '-ar', '44100', '-ac', '2']
+  }
+  if (ext === '.flac') {
+    return ['-c:a', 'flac']
+  }
+  return ['-c:a', 'aac', '-b:a', '192k']
+}
+
+/**
+ * 抽取原片完整音轨（按目标后缀自动选择 PCM WAV / MP3 / AAC M4A 编码器）
  */
 export async function extractSourceAudio(absSourcePath: string, absAudioOut: string): Promise<boolean> {
   await ensureFfmpegAvailable()
@@ -184,8 +201,7 @@ export async function extractSourceAudio(absSourcePath: string, absAudioOut: str
       '-y', '-hide_banner',
       '-i', absSourcePath,
       '-vn',
-      '-c:a', 'aac',
-      '-b:a', '192k',
+      ...resolveExtractAudioCodecArgs(absAudioOut),
       absAudioOut,
     ])
     return fs.existsSync(absAudioOut) && fs.statSync(absAudioOut).size > 0

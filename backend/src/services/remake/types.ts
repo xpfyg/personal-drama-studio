@@ -84,6 +84,8 @@ export interface RemakeSettings {
   maxSegmentSec: number
   resolution: '480p' | '720p' | '1080p'
   referenceMode: RemakeReferenceMode
+  /** 视频编辑模式输入参考视频是否保留原片音轨（保留原 BGM 与物理音效；关闭则走 -an 静音输入防中文串音） */
+  keepSourceAudioInEdit: boolean
   concurrency: number
   enableVisualQa: boolean
   enableAudioQa: boolean
@@ -98,6 +100,7 @@ export const DEFAULT_REMAKE_SETTINGS: RemakeSettings = {
   maxSegmentSec: 14.8, // 严控 <= 14.8s 避免 MP3 帧填充超出 Seedance 15.2s 上限
   resolution: '480p', // 测试默认 480p 省钱提速，正式交付可在工作台切 720p/1080p
   referenceMode: 'edit',
+  keepSourceAudioInEdit: true, // 默认保留原片 BGM 与物理音效；若遇中文串音可在界面一键切回静音 -an 输入
   concurrency: 4,
   enableVisualQa: true,
   enableAudioQa: true,
@@ -177,6 +180,11 @@ export interface RemakeSegmentDirectorPlan {
   audioAtmosphere: string
   keyPropsSummary: string
   chineseTextToErase: string
+  /** 剧情内虚拟影像/全息投影/系统界面/手机电脑屏幕/实体标牌上的中文 → 目标语种本地化替换项（保留载体与版式，严禁擦成空白框） */
+  inWorldTextReplacements?: Array<{
+    carrier: string
+    targetText: string
+  }>
   actionSummary: string
   newLookHints?: Array<{
     characterId: number
@@ -276,7 +284,14 @@ export interface CompiledRemakeSlotInput {
   kind: 'image' | 'video' | 'audio'
   slot: number
   tag: string
-  role: 'character_look' | 'character_base' | 'scene_master' | 'prop_master' | 'reference_video_silent' | 'voice_sample'
+  role:
+    | 'character_look'
+    | 'character_base'
+    | 'scene_master'
+    | 'prop_master'
+    | 'reference_video_silent'
+    | 'reference_video_with_audio'
+    | 'voice_sample'
   entityId?: number
   entityKey?: string
   lookId?: string
@@ -336,7 +351,7 @@ export interface RemakeAudioQaReport {
 }
 
 export interface RemakeJobState {
-  type: 'dub' | 'analyze' | 'prepare_assets' | 'render' | 'export'
+  type: 'dub' | 'analyze' | 'auto_cast' | 'prepare_assets' | 'render' | 'export'
   episodeId?: number
   status: 'running' | 'completed' | 'failed' | 'cancelled'
   progress: number
@@ -370,6 +385,7 @@ export function parseRemakeSettings(raw?: string | null): RemakeSettings {
       maxSegmentSec: Math.min(28, Math.max(6, Number(obj.maxSegmentSec ?? DEFAULT_REMAKE_SETTINGS.maxSegmentSec) || 14.8)),
       resolution,
       referenceMode,
+      keepSourceAudioInEdit: obj.keepSourceAudioInEdit !== false,
       concurrency: clampRemakeConcurrency(obj.concurrency ?? DEFAULT_REMAKE_SETTINGS.concurrency),
       enableVisualQa: obj.enableVisualQa !== false,
       enableAudioQa: obj.enableAudioQa !== false,

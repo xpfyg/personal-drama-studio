@@ -4,11 +4,11 @@ description: >-
   「拓途短剧工作台」(Tuotu Drama Studio) 唯一统一外部 Agent 技能入口，通过本地 `pds ... --json` CLI 接管全部能力：
   (1) 原创 AI 短剧/漫剧全流程制作（剧本策划、资产定妆、角色音色、分镜拆解、SeedAudio 1.5 整集原声先行、3D 空间站位规划与本地 Blender 白模视频/单帧白模站位图、实拍视频生成、多模态审片与快剪成片）；
   (2) 独立「视频翻译与多语种字幕」（`pds translate` 严格逐集串行五步流：① 提取当前集音频 → ② 中转站多模态模型带前序剧集上下文理解剧情/人物/术语 → ③ 总结本集 ≤20 词术语表录入对应集数 → ④ 调用工作台视频译制，遇版权问题立即交由用户决定 → ⑤ 一集一集顺序执行，严禁先全局理解或瞎指挥）；
-  (3) 独立「复刻工作室（视频编辑本土化翻拍）」与「独立资产库」（`pds remake` / `pds cast-assets`：默认 `happywan` + `edit` 视频编辑模式（直接改语改嘴型免音色参考） + `480p`（输入视频自动转 480p） + `native_all` 全程原生语音与 BGM；4 款全模态拉片导演模型按集串行建立跨集导演记忆、1:1 参考槽位编排导出、防重复入队、禁后台自动重抽、并发严格 `< 5` 最高 4 路）；
+  (3) 独立「复刻工作室（视频编辑本土化翻拍）」与「独立资产库」（`pds remake` / `pds cast-assets`：【最高铁律：① 外部 Agent 只做 CLI 执行，严禁自己拉片/抽帧/看图/手写分镜或提示词；② 严禁 Agent 自行发起任何重新抽卡/批量重抽/自动重绘，任何 generate/reroll 必须经用户本轮明确点名授权】所有音画拉片、换装检测、自动选角、三视图入库、同人脸换装、提示词编译、渲染与导出 100% 交给工作台后端执行；默认 `happywan` + `edit` 视频编辑模式 + `480p` + `keepSourceAudioInEdit: true` 保留原片BGM/音效 + `native_all` 原生对嘴与原片 BGM，防重复入队、禁后台自动重抽、并发 `< 5` 最高 4 路）；
   (4) 独立「多模态音频提取、理解与翻译」（`pds audio` / `pds translate extract-audio` / `understand-audio`，底层封装中转站 `seed-2-2-turbo-261215` 极速精简模式）；
   (5) 单点专项协助（SeedAudio 音频提示词润色，或单镜 Blender 白模/站位图渲染）。
 metadata:
-  skill_version: "2.5.1"
+  skill_version: "2.5.3"
 ---
 
 # 拓途短剧工作台 · 统一总控路由与导演编排手册（`personal-drama-studio`）
@@ -40,7 +40,7 @@ metadata:
 
 | 意图分支 / 触发场景 | 必读内置手册（`read_file`） | 调用时机与严格边界 |
 | :--- | :--- | :--- |
-| **意图分支 D · 复刻工作室（视频编辑本土化翻拍）与独立资产库**（已有短剧换欧美/海外演员与场景翻拍、跨集拉片导演记忆、演员/场景/道具资产库入库与选角、1:1 参考槽位分镜提示词编排、默认 HappyWan + 视频编辑 edit + 480p + 全程原生语音+BGM） | [`./references/remake-studio.md`](./references/remake-studio.md) | **立即跳转只读本手册并用 `pds cast-assets` / `pds remake` 执行**！默认 `happywan` / `edit`（无需音色参考直接改语改嘴型）/ `480p`（原片输入自动转 480p）/ `native_all`（全程原生语音+BGM），严格按集串行拉片积累跨集导演记忆，**严禁未经用户明确指令自动触发视频生成/重抽**；防重复入队、禁后台自动重抽、并发提交严格 `< 5`（1～4 路）；**严禁阅读无关的原创短剧 / Blender / SeedAudio 写词文档**。 |
+| **意图分支 D · 复刻工作室（视频编辑本土化翻拍）与独立资产库**（已有短剧换欧美/海外演员与场景翻拍、跨集拉片、自动选角三视图入库、剧情换装、默认 HappyWan + edit + 480p + 保留原片BGM/音效 + 原生对嘴与原片BGM） | [`./references/remake-studio.md`](./references/remake-studio.md) | **【死命令：① 外部 Agent 只做执行，严禁自己拉片；② 严禁 Agent 自行重新抽卡！】**立即只读本手册并纯用 `pds remake` 驱动工作台后端完成全部工作：❌ 严禁外部 Agent 自己抽帧/看图/用 `ffmpeg`/`pds audio` 拉片、严禁自己拆镜/写角色表/手写提示词；❌ **严禁外部 Agent 自行重抽卡或批量重抽**（无论质检打回、字幕瑕疵、切换配置或重编译后，均必须停下汇报，绝不私自调用 `generate` / `reroll` 烧钱）；✅ 只按固定顺序调 `create → upload-episode → analyze → auto-cast → prepare-assets`（每集串行），仅在用户本轮明确点名授权精确集数/段号时才按指定范围执行一次 `generate`（并发 `< 5`）或 `reroll`；**严禁阅读无关的原创短剧 / Blender / SeedAudio 写词文档**。 |
 | **意图分支 B · 独立视频翻译配音与多语种出海字幕**（已有短剧/成片翻译为英/西/日/韩等 13 语种、按集独立 ≤20 词术语表、单/双语 MP4 或 SRT/ASS） | [`./references/video-translate.md`](./references/video-translate.md)<br>（按需读 [`./references/audio-understand.md`](./references/audio-understand.md)） | **立即跳转只读本手册并直接开干**！严格按单集 `① 提音频 → ② 带前情多模态理解 → ③ 录本集术语表 → ④ 视频译制（遇版权问题停下让用户决定）→ ⑤ 一集一集顺序做` 执行；**严禁先全局扫描所有剧集，严禁跑原创短剧第 0 步探测或阅读下方原创短剧/SeedAudio 写词/Blender 文档**。 |
 | **意图分支 B+ · 独立多模态音频理解与翻译**（外部 Agent 自身无听音能力，需要听懂任意本地视频/音频、逐句转写翻译、自由问答音频或提取本集推荐术语表） | [`./references/audio-understand.md`](./references/audio-understand.md) | 仅需听音/转写/翻译/问答时直接读本手册并调用 `./pds audio ... --json` 或 `./pds translate understand-audio ... --json`。 |
 | **意图分支 A · 原创短剧阶段 2.1：整集/分镜音频提示词精写（SeedAudio 1.5）** | [`./references/seed-audio-pe.md`](./references/seed-audio-pe.md)<br>（按需深读 [`./references/seed-audio-sound-writing-guide.md`](./references/seed-audio-sound-writing-guide.md)、[`./references/seed-audio-api-rules.md`](./references/seed-audio-api-rules.md)、[`./references/seed-audio-troubleshooting.md`](./references/seed-audio-troubleshooting.md)） | 资产与分镜定妆完成后、调用 `prelay-audio` / `dub-clay` 之前**必须先读**，统筹编写全集每镜对白表演 + 物理拟音提示词清单 `episode_audio_prompts.json`。 |
@@ -168,7 +168,7 @@ metadata:
      ```
 2. **分镜视频多模态质检（Contact Sheet）**：
    - 运行 `./pds qa videos --episode <epId> --json`，并对 `data.contact_sheets` 每页调用 **`read_file`** 逐镜核查身份一致性、画面完整性、台词声音与**压轴结尾钩子完整性**。
-   - **废片处置与成本熔断**：普通中间镜片头/片尾轻微瑕疵优先用 `./pds edit patch-clip` 零成本裁切抢救；整段崩坏则先改 `video_prompt` 再定向重抽（单图最多 3 次、普通视频最多 2 次，触达 `circuit_broken` 汇报用户）；**压轴结尾钩子镜拍丢必须重抽，绝不盲目裁尾交片**。
+   - **严禁 Agent 擅自重新抽卡（全工作台统一红线）**：质检发现任何废片、瑕疵或压轴钩子问题时，**严禁外部 Agent 自行循环自动重抽视频**；必须先向用户汇报具体问题镜号、原因与修改建议（例如优先 `./pds edit patch-clip` 零成本裁切，或先改 `video_prompt`），**等用户明确拍板确认要重抽哪几镜后**，才允许按用户指定的精确镜号调用一次 `generate-videos --shots <x,y>`！
 3. **成片剪辑台快剪提速与结尾钩子双保险终审**（完整七步法与补丁模板见 [`./references/short-drama-fast-edit.md`](./references/short-drama-fast-edit.md)）：
    - 先运行 `./pds edit analyze --episode <epId> --json`，再通过 `./pds edit apply --episode <epId> --file fast_edit_patch.json --json` 施加黄金前 2 秒、极窄对白气口（`0.08–0.18s`）、J-Cut（`0.22–0.35s`）、2–3 段情绪 BGM + 反转前 `0.35–0.55s` 骤停抽空 + 每 60s 限 1–2 处克制 SFX；**严禁对 `> 1.0s` 完整长段挂 `video_effect: "shake"`**，**压轴结尾钩子镜锁死 `speed: 1.0` 并完整保留 `1.2s–2.5s+` 悬念落幅**。
    - 运行 `./pds edit render --episode <epId> --wait --json` 产出成片后，核验成片末尾钩子完整无损方可交付。

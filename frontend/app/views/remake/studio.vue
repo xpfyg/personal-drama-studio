@@ -39,6 +39,15 @@
           <option value="edit">视频编辑 (edit)</option>
           <option value="reference">纯分镜复刻 (reference)</option>
         </select>
+        <label
+          v-if="projRefMode === 'edit'"
+          class="ctrl-toggle"
+          :class="{ active: projKeepSourceAudio }"
+          title="开启：视频编辑输入保留原片音轨（保留原片BGM与物理音效，由模型替换中文人声）；关闭：静音输入（-an），强防原片中文串音"
+        >
+          <input v-model="projKeepSourceAudio" type="checkbox" @change="saveProjectSettings" />
+          <span>保留原BGM/音效</span>
+        </label>
         <select v-model="projResolution" class="h-select compact" title="视频生成分辨率（测试默认 480p）" @change="saveProjectSettings">
           <option value="480p">480p（测试）</option>
           <option value="720p">720p（高清）</option>
@@ -440,12 +449,18 @@
             <div class="bible-toolbar">
               <div>
                 <h3>全剧跨集资产圣经（点击任意图片均可高清放大查看）</h3>
-                <p class="muted-text">所有造型定妆照、场景母版、核心道具与角色样音在全剧第 1–N 集自动锁定复用，彻底杜绝跨集变衣与串景。</p>
+                <p class="muted-text">自动选角会优先匹配资产库合适风格的现成演员，无合适角色则调用参考图生图生成标准角色三视图并录入资产库；全剧各场换装自动保持人脸一致、衣服贴合剧情，同步落入全剧资产与独立资产库。</p>
               </div>
-              <button class="btn btn-accent" :disabled="isJobRunning" @click="handlePrepareAssets">
-                <Wand2 :size="15" />
-                一键备齐缺失资产（已有资产自动跳过复用）
-              </button>
+              <div class="bible-toolbar-btns">
+                <button class="btn btn-primary" :disabled="isJobRunning" @click="handleAutoCast">
+                  <Sparkles :size="15" />
+                  一键自动选角（库匹配 / 三视图入库）
+                </button>
+                <button class="btn btn-accent" :disabled="isJobRunning" @click="handlePrepareAssets">
+                  <Wand2 :size="15" />
+                  一键备齐缺失资产（已有自动复用）
+                </button>
+              </div>
             </div>
 
             <!-- 2.2 演员与跨集多造型定妆照 -->
@@ -484,9 +499,27 @@
                       </div>
                       <p class="loc-txt">{{ ch.original_visual_locator || '原片外貌待补充' }}</p>
                       <div class="char-actions">
+                        <button
+                          class="btn btn-accent btn-xs"
+                          :disabled="isJobRunning || busyKey === `autocast_${ch.id}`"
+                          title="优先匹配资产库合适风格现成角色；无合适风格则参考图生图生成三视图并入库，同时补齐该角色全剧剧情换装"
+                          @click="handleAutoCastCharacter(ch.id, false)"
+                        >
+                          <Sparkles :size="12" />
+                          {{ busyKey === `autocast_${ch.id}` ? '自动选角中…' : '自动选角' }}
+                        </button>
+                        <button
+                          class="btn btn-ghost btn-xs"
+                          :disabled="isJobRunning || busyKey === `autocast_${ch.id}`"
+                          title="直接调用参考图生图按项目目标风格生成该角色标准三视图，并录入全局独立资产库"
+                          @click="handleAutoCastCharacter(ch.id, true)"
+                        >
+                          <Wand2 :size="12" />
+                          AI生成三视图入库
+                        </button>
                         <button class="btn btn-primary btn-xs" @click="openAssetPicker('character_base', ch.id)">
                           <Users :size="12" />
-                          从资产库选角（自动带音色）
+                          从资产库选角
                         </button>
                         <label class="btn btn-ghost btn-xs upload-lbl">
                           <Volume2 :size="12" />
@@ -524,6 +557,7 @@
                         <div class="look-meta">
                           <strong>{{ lk.label }}</strong>
                           <code>{{ ch.char_key }}#{{ lk.lookId }}</code>
+                          <span v-if="lk.outfitDesc" class="look-outfit" :title="lk.outfitDesc">{{ lk.outfitDesc }}</span>
                           <span class="used-eps">EP {{ (lk.usedEpisodes || [lk.createdInEpisodeNo]).join(', ') }}</span>
                         </div>
                         <div class="look-btns">
@@ -656,6 +690,16 @@
                   <FileText :size="13" />
                   导出提示词 (.md)
                 </a>
+                <button
+                  v-if="renderingSegCount > 0"
+                  class="btn btn-danger-ghost btn-sm"
+                  :disabled="stoppingRenders"
+                  @click="handleStopEpisodeRenders"
+                >
+                  <Loader2 v-if="stoppingRenders" :size="13" class="spin" />
+                  <Square v-else :size="12" />
+                  停止全部渲染 ({{ renderingSegCount }})
+                </button>
                 <button
                   class="btn btn-accent btn-sm"
                   :disabled="!detail.segments.length || submittingBatch || (batchPendingSegIds.length === 0 && renderingSegCount > 0)"
@@ -795,7 +839,11 @@
                       <span class="slot-board-sub">提示词中的每个 <code>{{ isHappyWanActive ? '图N / 视频1 / 音频N' : '@图片N / @视频1 / @音频N' }}</code> 均严格对应下方实体素材，点击任意图片立即放大查看</span>
                     </div>
                     <span class="slot-count-pill">
-                      {{ activeImageSlots.length }} 张参考图 · {{ activeVideoSlot ? '1 段 480p 静音视频' : '无参考视频' }} · {{ activeAudioSlots.length }} 条样音
+                      {{ activeImageSlots.length }} 张参考图 · {{
+                        activeVideoSlot
+                          ? (activeVideoSlot.role === 'reference_video_with_audio' ? '1 段 480p 原声视频（含BGM/音效）' : '1 段 480p 静音视频')
+                          : '无参考视频'
+                      }} · {{ activeAudioSlots.length }} 条样音
                     </span>
                   </div>
 
@@ -824,7 +872,7 @@
                       </div>
                     </div>
 
-                    <!-- 参考静音视频槽位卡 -->
+                    <!-- 参考视频槽位卡（原声保留BGM/音效 或 静音 -an） -->
                     <div
                       v-if="activeVideoSlot"
                       class="slot-card role-video"
@@ -834,7 +882,9 @@
                     >
                       <div class="slot-card-top">
                         <span class="slot-tag-badge vid">{{ activeVideoSlot.tag }}</span>
-                        <span class="slot-role-pill role-video">静音视频 -an</span>
+                        <span class="slot-role-pill role-video">
+                          {{ activeVideoSlot.role === 'reference_video_with_audio' ? '原声视频 · 含BGM/音效' : '静音视频 -an' }}
+                        </span>
                       </div>
                       <div class="slot-thumb video-slot-preview" @click="scrollToSourcePlayer">
                         <img v-if="activeSeg.contact_sheet_path" :src="remakeMediaUrl(activeSeg.contact_sheet_path)" />
@@ -892,10 +942,12 @@
 
                 <!-- 3. 原片画音证据 + 本段资产快捷调节 & 导演拉片精析 -->
                 <div class="seg-evidence-grid">
-                  <!-- 左：原片静音切片 + 3×3 分镜拼图（点击放大） -->
+                  <!-- 左：原片输入切片（原声或静音）+ 3×3 分镜拼图（点击放大） -->
                   <div ref="sourcePlayerCardRef" class="seg-box media-card">
                     <div class="box-head">
-                      <span class="box-lbl">原片静音切片与 3×3 分镜拼图</span>
+                      <span class="box-lbl">
+                        {{ activeSourceHasAudio ? '原片 480p 原声切片（保留原BGM/音效）与 3×3 分镜拼图' : '原片 480p 静音切片（-an）与 3×3 分镜拼图' }}
+                      </span>
                       <button
                         v-if="activeSeg.contact_sheet_path"
                         class="btn btn-ghost btn-xs"
@@ -908,13 +960,15 @@
                     <div class="media-pair">
                       <div class="player-wrap">
                         <video
-                          v-if="activeSeg.source_clip_path"
-                          :key="activeSeg.source_clip_path"
-                          :src="remakeMediaUrl(activeSeg.source_clip_path)"
+                          v-if="activeSourcePreviewPath"
+                          :key="activeSourcePreviewPath"
+                          :src="remakeMediaUrl(activeSourcePreviewPath)"
                           controls
                           class="seg-video-compact"
                         />
-                        <span class="media-cap">静音原片 ({{ activeSeg.duration_sec.toFixed(1) }}s)</span>
+                        <span class="media-cap">
+                          {{ activeSourceHasAudio ? '原声输入 · 含原BGM与音效' : '静音原片 (-an)' }} ({{ activeSeg.duration_sec.toFixed(1) }}s)
+                        </span>
                       </div>
                       <div
                         v-if="activeSeg.contact_sheet_path"
@@ -1348,7 +1402,7 @@
 import {
   AlertTriangle, ArrowLeft, ArrowRight, AudioWaveform, Brain, ChevronDown, Code2, Copy, Download,
   Eye, FileText, Film, Image as ImageIcon, Link2, Loader2, Play, Plus, RefreshCw,
-  Sparkles, Trash2, UploadCloud, Users, Volume2, Wand2, ZoomIn,
+  Sparkles, Square, Trash2, UploadCloud, Users, Volume2, Wand2, ZoomIn,
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import RemakeImageLightbox, { type LightboxImageItem } from '~/components/remake/RemakeImageLightbox.vue'
@@ -1384,6 +1438,7 @@ const sourcePlayerCardRef = ref<HTMLElement | null>(null)
 const projDirectorModel = ref('seed-2-2-turbo-261215')
 const projModel = ref('happywan')
 const projRefMode = ref<'edit' | 'reference'>('edit')
+const projKeepSourceAudio = ref<boolean>(true)
 const projResolution = ref<'480p' | '720p' | '1080p'>('480p')
 const projAudioStrategy = ref<'hybrid_native_spoken' | 'native_all' | 'external_dub_all'>('native_all')
 const projConcurrency = ref<number>(4)
@@ -1402,6 +1457,7 @@ const rerollHint = ref('')
 const rerollingSeg = ref(false)
 const recompiling = ref(false)
 const submittingBatch = ref(false)
+const stoppingRenders = ref(false)
 const exporting = ref(false)
 const exportBurnSubtitles = ref(false)
 const busyKey = ref('')
@@ -1538,6 +1594,8 @@ const batchPendingSegIds = computed(() =>
 const activeCompiledInputs = computed<CompiledRemakeSlotInput[]>(() => activeSeg.value?.compiled_inputs?.inputs || [])
 const activeImageSlots = computed(() => activeCompiledInputs.value.filter(i => i.kind === 'image'))
 const activeVideoSlot = computed(() => activeCompiledInputs.value.find(i => i.kind === 'video') || null)
+const activeSourcePreviewPath = computed(() => activeVideoSlot.value?.path || activeSeg.value?.source_clip_path || null)
+const activeSourceHasAudio = computed(() => activeVideoSlot.value?.role === 'reference_video_with_audio')
 const activeAudioSlots = computed(() => activeCompiledInputs.value.filter(i => i.kind === 'audio'))
 const activeMissingAssets = computed<RemakeMissingAssetWarning[]>(() => activeSeg.value?.compiled_inputs?.missingAssets || [])
 
@@ -1629,6 +1687,7 @@ function slotRoleLabel(role: CompiledRemakeSlotInput['role']): string {
   if (role === 'character_base') return '基础演员'
   if (role === 'scene_master') return '场景母版'
   if (role === 'prop_master') return '核心道具'
+  if (role === 'reference_video_with_audio') return '原声原片'
   if (role === 'reference_video_silent') return '静音原片'
   return '角色样音'
 }
@@ -1637,7 +1696,7 @@ function slotRoleClass(role: CompiledRemakeSlotInput['role']): string {
   if (role === 'character_look' || role === 'character_base') return 'role-char'
   if (role === 'scene_master') return 'role-scene'
   if (role === 'prop_master') return 'role-prop'
-  if (role === 'reference_video_silent') return 'role-video'
+  if (role === 'reference_video_silent' || role === 'reference_video_with_audio') return 'role-video'
   return 'role-audio'
 }
 
@@ -1751,6 +1810,7 @@ async function loadDetail(epId?: number | null) {
     projDirectorModel.value = res.project.director_model || 'seed-2-2-turbo-261215'
     projModel.value = res.project.video_model
     projRefMode.value = res.project.settings?.referenceMode || 'edit'
+    projKeepSourceAudio.value = res.project.settings?.keepSourceAudioInEdit !== false
     projResolution.value = res.project.settings?.resolution || '480p'
     projAudioStrategy.value = res.project.audio_strategy
     projConcurrency.value = Math.min(4, Math.max(1, Number(res.project.settings?.concurrency || 4)))
@@ -1789,10 +1849,12 @@ async function saveProjectSettings() {
   if (!detail.value) return
   try {
     const prev = detail.value.project
+    const prevKeepAudio = prev.settings?.keepSourceAudioInEdit !== false
     const modeChanged =
       projModel.value !== prev.video_model
       || projAudioStrategy.value !== prev.audio_strategy
       || projRefMode.value !== (prev.settings?.referenceMode || 'edit')
+      || projKeepSourceAudio.value !== prevKeepAudio
     const safeConcurrency = Math.min(4, Math.max(1, Math.floor(Number(projConcurrency.value) || 4)))
     projConcurrency.value = safeConcurrency
     await remakeAPI.update(projectId.value, {
@@ -1804,10 +1866,15 @@ async function saveProjectSettings() {
       settings: {
         resolution: projResolution.value,
         referenceMode: projRefMode.value,
+        keepSourceAudioInEdit: projKeepSourceAudio.value,
         concurrency: safeConcurrency,
       },
     })
-    toast.success(modeChanged ? '项目模式已切换并同步重编译全部提示词' : `项目配置已保存（并发 ${safeConcurrency} 路 · ${projResolution.value}）`)
+    toast.success(
+      modeChanged
+        ? `已同步重编译全剧提示词与切片（${projKeepSourceAudio.value ? '保留原BGM/音效' : '静音 -an 输入'}）`
+        : `项目配置已保存（并发 ${safeConcurrency} 路 · ${projResolution.value}）`,
+    )
     await loadDetail(activeEpisodeId.value)
   } catch (e: any) {
     toast.error(e?.message || '保存配置失败')
@@ -1893,10 +1960,49 @@ async function handlePrepareAssets() {
   if (!activeEpisodeId.value) return
   try {
     await remakeAPI.prepareAssets(projectId.value, activeEpisodeId.value, false)
-    toast.success('已开始一键备齐缺失资产（已有跨集造型/场景自动跳过复用）')
+    toast.success('已开始一键备齐缺失资产（未选角自动选角，已有跨集造型/场景自动复用）')
     startPolling()
   } catch (e: any) {
     toast.error(e?.message || '启动失败')
+  }
+}
+
+async function handleAutoCast() {
+  if (!detail.value || isJobRunning.value) return
+  try {
+    await remakeAPI.autoCast(projectId.value, {
+      sync: false,
+      episode_id: activeEpisodeId.value || undefined,
+      generate_looks: true,
+      allow_reuse_library: true,
+    })
+    toast.success('已启动全剧自动选角：优先匹配资产库合适风格演员，无合适则参考图生图生成三视图并入库')
+    startPolling()
+  } catch (e: any) {
+    toast.error(e?.message || '启动自动选角失败')
+  }
+}
+
+async function handleAutoCastCharacter(charId: number, forceRegenerate: boolean) {
+  if (!detail.value || isJobRunning.value) return
+  busyKey.value = `autocast_${charId}`
+  try {
+    await remakeAPI.autoCastCharacter(projectId.value, charId, {
+      sync: false,
+      generate_looks: true,
+      allow_reuse_library: !forceRegenerate,
+      force_regenerate: forceRegenerate,
+    })
+    toast.success(
+      forceRegenerate
+        ? '已启动参考图生图生成角色标准三视图并入库（完成后同步补齐同人脸剧情换装）'
+        : '已启动单角色自动选角（库内匹配 / 无合适则生图三视图入库）',
+    )
+    startPolling()
+  } catch (e: any) {
+    toast.error(e?.message || '单角色自动选角失败')
+  } finally {
+    busyKey.value = ''
   }
 }
 
@@ -2140,6 +2246,21 @@ async function saveSegmentConfig() {
   }
 }
 
+async function handleStopEpisodeRenders() {
+  if (!activeEpisodeId.value || stoppingRenders.value) return
+  if (!confirm(`确认立即停止本集全部 ${renderingSegCount.value} 个排队/渲染中的抽卡任务？`)) return
+  stoppingRenders.value = true
+  try {
+    const res = await remakeAPI.stopEpisodeRenders(projectId.value, activeEpisodeId.value)
+    toast.success(`已停止 ${res.stoppedCount} 个渲染任务（尚未提交上游的排队任务已直接移出队列）`)
+    await loadDetail(activeEpisodeId.value)
+  } catch (e: any) {
+    toast.error(e?.message || '停止渲染失败')
+  } finally {
+    stoppingRenders.value = false
+  }
+}
+
 async function handleBatchGenerate() {
   if (!activeEpisodeId.value || !detail.value || submittingBatch.value) return
   const pending = batchPendingSegIds.value
@@ -2329,6 +2450,21 @@ onBeforeUnmount(() => stopPolling())
   font-size: 12px; color: inherit; max-width: 220px;
 }
 .h-select.compact { padding: 4px 8px; font-size: 12px; max-width: 195px; }
+.ctrl-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 8px;
+  border: 1px solid var(--border-subtle, #d1d5db);
+  background: var(--bg-canvas, #f8fafc);
+  font-size: 12px; font-weight: 600; color: var(--text-secondary, #475569);
+  cursor: pointer; user-select: none; white-space: nowrap;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.ctrl-toggle input { margin: 0; accent-color: #4f46e5; cursor: pointer; }
+.ctrl-toggle.active {
+  border-color: rgba(79, 70, 229, 0.45);
+  background: rgba(79, 70, 229, 0.08);
+  color: #4338ca;
+}
 .h-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
 
 .job-banner {
@@ -2561,6 +2697,7 @@ onBeforeUnmount(() => stopPolling())
   border: 1px solid var(--border-subtle, #e5e7eb);
 }
 .bible-toolbar h3 { margin: 0 0 4px; font-size: 15px; }
+.bible-toolbar-btns { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
 .bible-section {
   background: var(--bg-surface, #fff); border: 1px solid var(--border-subtle, #e5e7eb);
   border-radius: 12px; padding: 16px;
@@ -2611,6 +2748,11 @@ onBeforeUnmount(() => stopPolling())
 .look-status.locked { background: rgba(16, 185, 129, 0.92); }
 .look-meta { display: flex; flex-direction: column; gap: 2px; font-size: 11px; margin-bottom: 6px; }
 .look-meta code { font-size: 10px; color: #6366f1; }
+.look-outfit {
+  font-size: 10.5px; color: var(--text-secondary, #475569);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  line-height: 1.35;
+}
 .used-eps { font-size: 10px; color: var(--text-secondary, #6b7280); }
 .look-btns { display: flex; gap: 5px; flex-wrap: wrap; }
 
@@ -2988,6 +3130,15 @@ onBeforeUnmount(() => stopPolling())
 .btn-primary { background: #4f46e5; color: #fff; }
 .btn-accent { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; }
 .btn-ghost { background: transparent; border-color: var(--border-subtle, #d1d5db); color: inherit; }
+.btn-danger-ghost {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #dc2626;
+}
+.btn-danger-ghost:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.15);
+  border-color: #dc2626;
+}
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .upload-lbl { cursor: pointer; }
 .icon-del {

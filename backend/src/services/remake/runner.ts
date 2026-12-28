@@ -16,10 +16,14 @@ import { db, schema } from '../../db/index.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../../utils/paths.js'
 import { now } from '../../utils/response.js'
 import { isOfficialProvider } from '../ai.js'
-import { generateVideo } from '../generation.js'
+import { cancelSysTask, generateVideo } from '../generation.js'
 import { normalizeVideoTake } from '../replace/ffmpeg-ops.js'
 import { runRemakeTakeAudioQa, runRemakeTakeVisualQa } from './audio-qa.js'
-import { ensureRemakeInputVideo480p, recompileRemakeSegmentPrompt } from './series-bible.js'
+import {
+  ensureRemakeInputVideo480p,
+  ensureRemakeSegmentAudioClip480p,
+  recompileRemakeSegmentPrompt,
+} from './series-bible.js'
 import {
   clampRemakeConcurrency,
   isHappyWanModel,
@@ -253,9 +257,28 @@ async function submitSingleTakeAttempt(
       ? -1
       : Math.max(4, Math.min(maxDur, Math.round(segment.durationSec)))
 
-    const refVideo480pPath = (refMode === 'edit' && compiled.refVideoPath)
-      ? await ensureRemakeInputVideo480p(compiled.refVideoPath)
-      : null
+    let refVideo480pPath: string | null = null
+    if (refMode === 'edit' && compiled.refVideoPath) {
+      if (settings.keepSourceAudioInEdit) {
+        if (episode.sourceVideoPath && fs.existsSync(toAbsPath(episode.sourceVideoPath))) {
+          refVideo480pPath = await ensureRemakeSegmentAudioClip480p({
+            projectId,
+            episodeId,
+            segmentIndex: segment.segmentIndex,
+            sourceVideoRelOrAbs: episode.sourceVideoPath,
+            startSec: segment.startSec,
+            durationSec: segment.durationSec,
+            width: episode.width,
+            height: episode.height,
+          })
+        }
+        if (!refVideo480pPath) {
+          refVideo480pPath = await ensureRemakeInputVideo480p(compiled.refVideoPath, { preserveAudio: true })
+        }
+      } else {
+        refVideo480pPath = await ensureRemakeInputVideo480p(compiled.refVideoPath)
+      }
+    }
     const refVideoUrls = refVideo480pPath ? [refVideo480pPath] : undefined
     const refAudioUrls = compiled.refAudioPaths.length ? compiled.refAudioPaths : undefined
 
@@ -541,6 +564,44 @@ export async function enqueueRemakeSegmentTakes(
   return runWithRemakeConcurrency(uniqueIds, effectiveConcurrency, sid =>
     submitSingleTakeAttempt(projectId, episodeId, sid, submitOpts),
   )
+}
+
+/**
+ * 一键停止某集全部正在排队或渲染中的复刻抽卡任务（同步从内存并发队列移除尚未提交的排队任务，避免继续向外部发起计费请求）
+ */
+export async function stopRemakeEpisodeRenders(
+  projectId: number,
+  episodeId: number,
+  reason = '用户手动停止渲染任务',
+): Promise<{ stoppedCount: number; takeIds: number[]; sysTaskIds: number[] }> {
+  const activeTakes = await db.select().from(schema.remakeTakes)
+    .where(
+      and(
+        eq(schema.remakeTakes.projectId, projectId),
+        eq(schema.remakeTakes.episodeId, episodeId),
+        inArray(schema.remakeTakes.status, ['queued', 'processing']),
+      ),
+    )
+
+  const takeIds: number[] = []
+  const sysTaskIds: number[] = []
+  const ts = now()
+  for (const tk of activeTakes) {
+    takeIds.push(tk.id)
+    await db.update(schema.remakeTakes)
+      .set({ status: 'failed', errorMsg: reason, updatedAt: ts })
+      .where(eq(schema.remakeTakes.id, tk.id))
+    if (tk.sysTaskId) {
+      sysTaskIds.push(tk.sysTaskId)
+      await cancelSysTask(tk.sysTaskId, reason).catch(() => {})
+    }
+  }
+
+  await db.update(schema.remakeEpisodes)
+    .set({ status: 'ready', updatedAt: ts })
+    .where(and(eq(schema.remakeEpisodes.id, episodeId), eq(schema.remakeEpisodes.status, 'rendering')))
+
+  return { stoppedCount: takeIds.length, takeIds, sysTaskIds }
 }
 
 /**

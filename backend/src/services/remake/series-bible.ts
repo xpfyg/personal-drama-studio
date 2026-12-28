@@ -40,6 +40,18 @@ import {
   trimVoiceSampleForHappyWan,
 } from '../replace/ffmpeg-ops.js'
 import { deriveSubShotsFromCuts, planSegments, snapCutsToBlackTransitions } from '../replace/segment-planner.js'
+import {
+  autoCastRemakeProject,
+  buildWardrobeLookTurnaroundPrompt,
+  enrollRemakeAssetIntoCastLibrary,
+  ensureCharacterCastVariantGroup,
+  extractTargetStyleProfile,
+  findMatchingCastVariantForLook,
+  inferAgeRangeForRemakeCharacter,
+  inferCastRoleForRemakeCharacter,
+  isEquivalentOutfitDescription,
+  type AutoCastProjectResult,
+} from './auto-cast.js'
 import { isRemakeJobActive, startRemakeJobToken, updateRemakeProjectJob } from './job-control.js'
 import {
   buildRemakeVideoEditPrompt,
@@ -80,10 +92,26 @@ function toRelPath(abs: string): string {
 
 function sanitizeShotBeat(raw: string): string {
   return sanitizeDirectorText(String(raw || ''))
-    .replace(/[，,、；;：:\s]*(?:画面)?(?:[左右上下底顶中]*侧?)?(?:出现|带有|附带|显示|浮现|弹出)[^，,。；;]*(?:竖排|横排|人物介绍|角色介绍|人物名牌|花字|中文字幕|英文字幕|双语字幕|字幕条|字幕|系统弹窗|弹窗|浮窗|界面UI|UI面板|文字提示|文字)[^，,。；;]*/gi, '')
+    // 仅剥离外部后期 2D 叠加层（对白字幕、人物名牌花字、平台水印），完整保留剧情内全息投影/虚拟影像/系统面板/电子屏幕节拍
+    .replace(/[，,、；;：:\s]*(?:画面)?(?:[左右上下底顶中]*侧?)?(?:出现|带有|附带|显示|浮现|弹出)[^，,。；;]*(?:竖排|横排|人物介绍|角色介绍|人物名牌|花字|中文字幕|英文字幕|双语字幕|字幕条|字幕|平台水印|版权免责)[^，,。；;]*/gi, '')
     .replace(/([，,；;。])\1+/g, '$1')
     .replace(/[，,；;：\s]+$/g, '')
     .trim()
+}
+
+function normalizeInWorldTextEntries(raw: unknown): Array<{ carrier: string; targetText: string }> {
+  if (!Array.isArray(raw)) return []
+  const out: Array<{ carrier: string; targetText: string }> = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    const carrier = sanitizeDirectorText(String(obj.carrier || obj.surface || obj.location || '')).trim()
+    const targetText = String(obj.targetText || obj.translatedText || obj.text || '').trim()
+    if (carrier && targetText) {
+      out.push({ carrier, targetText })
+    }
+  }
+  return out
 }
 
 function normalizeNonSpeechMouthEvents(raw: unknown): Array<string | { t?: string; character?: string; action?: string }> {
@@ -568,6 +596,7 @@ async function copyAssetToRemakeDir(srcRel: string, projectId: number, subDir: s
 export const REMAKE_INPUT_VIDEO_SHORT_SIDE = 480
 
 const inFlightInput480pJobs = new Map<string, Promise<string>>()
+const inFlightSegmentAudioClipJobs = new Map<string, Promise<string | null>>()
 
 /**
  * 计算复刻工作室视频输入的目标 480p 画布尺寸（短边锁 480，等比缩放并对齐偶数；
@@ -623,9 +652,107 @@ export async function cutSilentEditClip(
 }
 
 /**
- * 确保喂给视频生成模型的参考视频已转为 480p 静音 MP4（兼容历史已拉片切出的 720p/1080p 切片，按需原地原子降采样）
+ * 切割 480p 保留原片音轨（含原 BGM 与物理音效）的参考视频，用于「保留原BGM/音效」视频编辑模式
+ *（通过 `-map 0:a:0?` 兼容极少数无音轨原片，不会因无音轨报错）
  */
-export async function ensureRemakeInputVideo480p(videoRelOrAbs: string): Promise<string> {
+export async function cutEditClipWithAudio480p(
+  absSourceVideo: string,
+  startSec: number,
+  durationSec: number,
+  absOutMp4: string,
+  width: number,
+  height: number,
+): Promise<void> {
+  await fsp.mkdir(path.dirname(absOutMp4), { recursive: true })
+  const { width: outW, height: outH } = resolveRemakeInput480pCanvas(width, height)
+  await runFfmpegArgs([
+    '-y', '-hide_banner',
+    '-ss', Math.max(0, startSec).toFixed(3),
+    '-t', Math.max(0.5, durationSec).toFixed(3),
+    '-i', absSourceVideo,
+    '-map', '0:v:0', '-map', '0:a:0?',
+    '-vf', `fps=24,scale=${outW}:${outH}:force_original_aspect_ratio=decrease,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2,setsar=1`,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
+    '-movflags', '+faststart',
+    absOutMp4,
+  ])
+}
+
+/**
+ * 为指定分段按需幂等生成并缓存 480p 原声参考切片（`segXX_with_audio.mp4`），
+ * 兼容历史已拉片只切出 `segXX_silent.mp4` 的老剧集，无需重新拉片即可切换保留原片 BGM 与音效！
+ */
+export async function ensureRemakeSegmentAudioClip480p(opts: {
+  projectId: number
+  episodeId: number
+  segmentIndex: number
+  sourceVideoRelOrAbs: string
+  startSec: number
+  durationSec: number
+  width?: number | null
+  height?: number | null
+  force?: boolean
+}): Promise<string | null> {
+  const absSrc = toAbsPath(opts.sourceVideoRelOrAbs)
+  if (!fs.existsSync(absSrc)) return null
+
+  const pad = String(opts.segmentIndex).padStart(2, '0')
+  const dstAbs = path.join(
+    STORAGE_ROOT,
+    'remake',
+    String(opts.projectId),
+    `ep_${opts.episodeId}`,
+    'segments',
+    `seg${pad}_with_audio.mp4`,
+  )
+
+  const inflight = inFlightSegmentAudioClipJobs.get(dstAbs)
+  if (inflight) return inflight
+
+  const task = (async () => {
+    const srcStat = await fsp.stat(absSrc)
+    if (!opts.force && fs.existsSync(dstAbs)) {
+      const dstStat = await fsp.stat(dstAbs).catch(() => null)
+      if (dstStat && dstStat.size > 1024 && dstStat.mtimeMs >= srcStat.mtimeMs) {
+        return toRelPath(dstAbs)
+      }
+    }
+
+    let w = Number(opts.width || 0)
+    let h = Number(opts.height || 0)
+    if (!w || !h) {
+      const probe = await probeSourceVideo(absSrc)
+      w = probe.width
+      h = probe.height
+    }
+
+    await fsp.mkdir(path.dirname(dstAbs), { recursive: true })
+    const tmpAbs = `${dstAbs}.${process.pid}.${Date.now()}.tmp.mp4`
+    try {
+      await cutEditClipWithAudio480p(absSrc, opts.startSec, opts.durationSec, tmpAbs, w, h)
+      await fsp.rename(tmpAbs, dstAbs)
+      return toRelPath(dstAbs)
+    } finally {
+      await fsp.unlink(tmpAbs).catch(() => {})
+    }
+  })()
+
+  inFlightSegmentAudioClipJobs.set(dstAbs, task)
+  try {
+    return await task
+  } finally {
+    inFlightSegmentAudioClipJobs.delete(dstAbs)
+  }
+}
+
+/**
+ * 确保喂给视频生成模型的参考视频已转为 480p MP4（兼容历史已拉片切出的 720p/1080p 切片，按需原地原子降采样）
+ */
+export async function ensureRemakeInputVideo480p(
+  videoRelOrAbs: string,
+  options?: { preserveAudio?: boolean },
+): Promise<string> {
   const absPath = toAbsPath(videoRelOrAbs)
   if (!fs.existsSync(absPath)) return videoRelOrAbs
 
@@ -640,12 +767,16 @@ export async function ensureRemakeInputVideo480p(videoRelOrAbs: string): Promise
     const { width: outW, height: outH } = resolveRemakeInput480pCanvas(probe.width, probe.height)
     const tmpAbs = `${absPath}.480p.${process.pid}.${Date.now()}.tmp.mp4`
     try {
+      const audioArgs = options?.preserveAudio
+        ? ['-map', '0:v:0', '-map', '0:a:0?', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2']
+        : ['-an']
       await runFfmpegArgs([
         '-y', '-hide_banner',
         '-i', absPath,
         '-vf', `fps=24,scale=${outW}:${outH}:force_original_aspect_ratio=decrease,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2,setsar=1`,
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
-        '-an', '-movflags', '+faststart',
+        ...audioArgs,
+        '-movflags', '+faststart',
         tmpAbs,
       ])
       await fsp.rename(tmpAbs, absPath)
@@ -830,7 +961,8 @@ export async function runRemakeEpisodeDubbing(projectId: number, episodeId: numb
 }
 
 /**
- * 为角色生成跨集锁定的剧情换装定妆照（彻底替代 face_only 纯文字盲猜）
+ * 为角色生成跨集锁定的「同人脸剧情换装三视图」（人脸 100% 锁死基准演员，衣服严格按本场剧情重绘，
+ * 同时写入「全剧跨集资产圣经」并录入「独立资产库 cast_assets」同变体组！）
  */
 export async function generateRemakeCharacterLookSheet(opts: {
   projectId: number
@@ -848,25 +980,25 @@ export async function generateRemakeCharacterLookSheet(opts: {
   if (!project || !char || char.projectId !== opts.projectId) throw new Error('角色不存在')
 
   const baseImg = char.baseImagePath && fs.existsSync(toAbsPath(char.baseImagePath)) ? char.baseImagePath : null
-  if (!baseImg) throw new Error(`角色「${char.name}」尚未从资产库选角或上传基准照，请先选定演员`)
+  if (!baseImg) throw new Error(`角色「${char.name}」尚未从资产库选角或生成基准三视图，请先执行选角`)
 
   const refImgs: string[] = [baseImg]
   const hasOrigRef = Boolean(opts.sourceRefPath && fs.existsSync(toAbsPath(opts.sourceRefPath)))
   if (hasOrigRef && opts.sourceRefPath) refImgs.push(opts.sourceRefPath)
 
-  const prompt = [
-    `高品质影视剧角色换装定妆设定图（白底干净影棚灯光，左侧正脸近景特写 + 右侧全身正面站姿，${project.targetLocale || '欧美写实电影质感短剧'}）。`,
-    `严格锁死参考图1中欧美演员「${char.name}」的五官骨相、瞳色、肤质、发色、身材比例与年龄感，100% 是同一个人。`,
-    hasOrigRef
-      ? `参考图2中人物在该场剧情里的服装版型、配色、伤痕/湿润/做旧细节，彻底去掉图1原本不合场景的日常服，为该欧美演员完整换装为：${opts.label}（${opts.outfitDesc}）。`
-      : `彻底替换掉图1原本的服装，为该欧美演员完整换装为：${opts.label}（${opts.outfitDesc}）。`,
-    '构图整洁，绝对不要出现任何文字、标签、编号、水印、原片东亚人脸或多余路人。',
-  ].join('\n')
+  const styleProfile = extractTargetStyleProfile(project.targetLocale, project.targetLanguage, project.sceneStyle)
+  const prompt = buildWardrobeLookTurnaroundPrompt({
+    characterName: char.name,
+    styleProfile,
+    lookLabel: opts.label.trim() || opts.lookId,
+    outfitDesc: opts.outfitDesc.trim() || opts.label.trim() || opts.lookId,
+    hasSourceRef: hasOrigRef,
+  })
 
   const taskId = await generateImage({
     prompt,
     referenceImages: refImgs,
-    size: '1920x1920',
+    size: '1920x1080',
   })
   const rawRel = await waitForSysImageTask(taskId, 180_000, opts.isCancelled)
   const cleanLookId = slugifyAssetKey(opts.lookId, 'look')
@@ -876,6 +1008,35 @@ export async function generateRemakeCharacterLookSheet(opts: {
     'looks',
     `char_${char.id}_${cleanLookId}_${Date.now()}`,
   )
+
+  // 同步录入全局独立资产库（cast_assets），归属同一演员 variantGroup，跨剧可复用！
+  try {
+    const directorMemory = parseJsonSafe<RemakeDirectorMemory | null>(project.directorMemoryJson, null)
+    const charMem = directorMemory?.characterMemories?.find(
+      cm => cm.charKey.toLowerCase() === char.charKey.toLowerCase() || cm.name.toLowerCase() === char.name.toLowerCase(),
+    ) || null
+    const { variantGroup, baseAsset } = await ensureCharacterCastVariantGroup(project, char)
+    const isAsciiName = /^[a-z0-9\s.'-]+$/i.test(char.name.trim())
+    const genderZh = char.gender === 'female' ? '女' : (char.gender === 'male' ? '男' : (baseAsset?.gender || '未知'))
+    await enrollRemakeAssetIntoCastLibrary({
+      sourceKey: `remake_proj${project.id}_char${char.id}_look_${cleanLookId}`,
+      imageRelPath: savedRel,
+      role: baseAsset?.role || inferCastRoleForRemakeCharacter(char, charMem),
+      name: baseAsset?.name || char.name,
+      enName: baseAsset?.enName || (isAsciiName ? char.name.trim() : char.charKey),
+      series: project.title,
+      ageRange: baseAsset?.ageRange || inferAgeRangeForRemakeCharacter(char, charMem),
+      gender: genderZh,
+      variantGroup,
+      variantLabel: opts.label.trim() || cleanLookId,
+      tags: [...styleProfile.styleTags, '剧情换装', '三视图', ...(Array.isArray(opts.sceneTags) ? opts.sceneTags : [])],
+      appearance: baseAsset?.appearance || char.originalVisualLocator || `${styleProfile.localeLabel}，${char.name}`,
+      outfit: opts.outfitDesc.trim() || opts.label.trim(),
+      notes: `由复刻工作室「${project.title}」生成同人脸剧情造型（${opts.label.trim() || cleanLookId}）`,
+      voiceAudioPath: char.voiceSamplePath || baseAsset?.voiceAudioPath || null,
+      headshotPos: '79% 18%',
+    })
+  } catch { /* 入库独立资产库失败不阻断全剧资产写入 */ }
 
   const looks = parseJsonSafe<RemakeLookAsset[]>(char.lookSheetsJson, [])
   const existingIdx = looks.findIndex(l => l.lookId === cleanLookId)
@@ -947,6 +1108,23 @@ export async function generateRemakeSceneMaster(opts: {
     .set({ masterImagePath: savedRel, updatedAt: now() })
     .where(eq(schema.remakeScenes.id, scene.id))
 
+  // 同步录入独立资产库（场景类），供跨剧复用
+  try {
+    const styleProfile = extractTargetStyleProfile(project.targetLocale, project.targetLanguage, project.sceneStyle)
+    await enrollRemakeAssetIntoCastLibrary({
+      sourceKey: `remake_proj${project.id}_scene_${scene.id}`,
+      imageRelPath: savedRel,
+      role: '场景',
+      name: scene.name,
+      enName: scene.sceneKey,
+      series: project.title,
+      tags: [...styleProfile.styleTags, '场景母版'],
+      appearance: scene.lightingMood || '',
+      notes: scene.enPrompt || `由复刻工作室「${project.title}」生成场景母版`,
+      headshotPos: '50% 50%',
+    })
+  } catch {}
+
   return savedRel
 }
 
@@ -991,6 +1169,23 @@ export async function generateRemakePropMaster(opts: {
   await db.update(schema.remakeProps)
     .set({ masterImagePath: savedRel, updatedAt: now() })
     .where(eq(schema.remakeProps.id, prop.id))
+
+  // 同步录入独立资产库（道具类），供跨剧复用
+  try {
+    const styleProfile = extractTargetStyleProfile(project.targetLocale, project.targetLanguage, project.sceneStyle)
+    await enrollRemakeAssetIntoCastLibrary({
+      sourceKey: `remake_proj${project.id}_prop_${prop.id}`,
+      imageRelPath: savedRel,
+      role: '道具',
+      name: prop.name,
+      enName: prop.propKey,
+      series: project.title,
+      tags: [...styleProfile.styleTags, '核心道具', prop.category],
+      appearance: prop.description || '',
+      notes: prop.stateNotes || `由复刻工作室「${project.title}」生成道具参考图`,
+      headshotPos: '50% 50%',
+    })
+  } catch {}
 
   return savedRel
 }
@@ -1139,6 +1334,32 @@ export async function recompileRemakeSegmentPrompt(
   const effectiveModel = modelOverride || project.videoModel
   const effectiveRefMode: 'edit' | 'reference' =
     refModeOverride || prevCompiledInputs?.referenceMode || projSettings.referenceMode || 'edit'
+
+  let resolvedEditClipPath: string | null =
+    segment.sourceClipPath && fs.existsSync(toAbsPath(segment.sourceClipPath)) ? segment.sourceClipPath : null
+  let editClipHasSourceAudio = false
+  if (
+    effectiveRefMode === 'edit'
+    && projSettings.keepSourceAudioInEdit
+    && episode.sourceVideoPath
+    && fs.existsSync(toAbsPath(episode.sourceVideoPath))
+  ) {
+    const audioClipRel = await ensureRemakeSegmentAudioClip480p({
+      projectId: project.id,
+      episodeId: episode.id,
+      segmentIndex: segment.segmentIndex,
+      sourceVideoRelOrAbs: episode.sourceVideoPath,
+      startSec: segment.startSec,
+      durationSec: segment.durationSec,
+      width: episode.width,
+      height: episode.height,
+    }).catch(() => null)
+    if (audioClipRel && fs.existsSync(toAbsPath(audioClipRel))) {
+      resolvedEditClipPath = audioClipRel
+      editClipHasSourceAudio = true
+    }
+  }
+
   const compiled = buildRemakeVideoEditPrompt({
     model: effectiveModel,
     referenceMode: effectiveRefMode,
@@ -1152,7 +1373,8 @@ export async function recompileRemakeSegmentPrompt(
     endSec: segment.endSec,
     durationSec: segment.durationSec,
     audioMode: (segment.audioMode as RemakeSegmentAudioMode) || 'external_dub_os',
-    sourceSilentClipPath: segment.sourceClipPath && fs.existsSync(toAbsPath(segment.sourceClipPath)) ? segment.sourceClipPath : null,
+    sourceSilentClipPath: resolvedEditClipPath,
+    keepSourceAudioInEdit: editClipHasSourceAudio,
     characters: boundChars,
     scenes: boundScenes,
     props: boundProps,
@@ -1326,11 +1548,17 @@ export async function analyzeRemakeEpisode(
       const idx = i + 1
       const pad = String(idx).padStart(2, '0')
       const silentAbs = path.join(segDir, `seg${pad}_silent.mp4`)
+      const withAudioAbs = path.join(segDir, `seg${pad}_with_audio.mp4`)
       const sheetAbs = path.join(segDir, `seg${pad}_sheet.jpg`)
       const audioLiteAbs = path.join(segDir, `seg${pad}_av_lite.mp3`)
       const dubClipAbs = path.join(segDir, `seg${pad}_dub.mp3`)
 
       await cutSilentEditClip(absVideo, p.startSec, segDur, silentAbs, probe.width, probe.height)
+      if (settings.keepSourceAudioInEdit) {
+        await cutEditClipWithAudio480p(absVideo, p.startSec, segDur, withAudioAbs, probe.width, probe.height)
+      } else {
+        await fsp.unlink(withAudioAbs).catch(() => {})
+      }
       await buildContactSheet3x3(silentAbs, segDur, sheetAbs)
       const gotAudioLite = await extractSegmentAudioLiteMp3(
         dubAudioAbs || absVideo,
@@ -1403,7 +1631,7 @@ export async function analyzeRemakeEpisode(
         absPath: headAbs,
       })
     }
-    const maxOverviewSheets = 5
+    const maxOverviewSheets = 8
     const stepOverview = Math.max(1, Math.ceil(segMedia.length / maxOverviewSheets))
     let addedSheets = 0
     for (let i = 0; i < segMedia.length && addedSheets < maxOverviewSheets; i += stepOverview) {
@@ -1488,8 +1716,11 @@ export async function analyzeRemakeEpisode(
       + '2. 【全剧人物/造型/场景/道具死锁复用与严禁幻觉】：\n'
       + '   - 严禁把标注为【非本集画面】的上集尾帧或历史文字记忆中未在本集真实出镜的角色/场景/道具登记到本集！仅登记在本集首帧、本集3×3分镜拼图、本集尾帧或本集音频中**真实出现**的人物、场景与道具。\n'
       + '   - 人物英文名必须严格遵循【术语表】，charKey 统一用小写英文名（如 char_a / char_b），严禁同一人物在不同集改名或建重复 charKey！\n'
-      + '   - 若同一角色在本集或跨集存在明显不同的服装/战损状态（如日常正装 vs 特定场景装 vs 受伤战损装），应分别登记清晰独立的 lookId；只要与【已有剧集资产圣经】中的同角色同款服装/地点/核心道具一致，**必须原样沿用已有 charKey / lookId / sceneKey / propKey 并设 reuseExisting=true**！\n'
-      + '   - 严禁把屏幕 2D 中文字幕、人物名牌花字、系统弹窗登记为道具。\n'
+      + '   - 【强制服装变化逐帧核验（严禁一套衣服所有地方用！）】：\n'
+      + '     * 你必须仔细比对本集所有分镜拼图以及前序集已知造型中每个角色**实际穿着的衣服、外套穿脱、衣色款式、居家/睡衣/正装/晚礼服/冲浪服/病号服以及湿身/血渍/撕裂战损状态**！\n'
+      + '     * 只要同一角色在本集不同场景/时间线/闪回里换了衣服或出现明显战损/外套变化，**必须拆分为各自独立的 lookId**（并准确标出每套衣服对应的 label、outfitDesc、sceneTags 与清晰出现的 anchorSec），**绝对禁止偷懒把不同衣服合并成同一套 lookId 或一套衣服所有地方用**！\n'
+      + '     * 只有当实际衣着款式、颜色与完好/战损状态确实与【已有剧集资产圣经】中的某套 lookId 一致时，才沿用已有 lookId 并设 reuseExisting=true！\n'
+      + '   - 严禁把屏幕外部 2D 对白中文字幕、人物名牌花字、平台水印登记为道具（剧情内实体手环/全息终端设备可正常保留）。\n'
       + '严格输出合法 JSON，不要 markdown 代码块。\n\n'
       + `输入图片索引：\n${p1LabelLines.join('\n')}\n\n`
       + `项目：${project.title} · 第 ${episode.episodeNo} 集（${episode.title}），总时长 ${probe.durationSec.toFixed(1)}s，共 ${segMedia.length} 段（编号 1..${segMedia.length}）。\n`
@@ -1843,11 +2074,18 @@ export async function analyzeRemakeEpisode(
             const p2FullPrompt =
               '你是视频编辑复刻执行导演（Pass 2 单段音画精析 + 场景/造型核验 + 等拍口型台词重写）。'
               + '你同时看到本段 3×3 分镜拼图与同步音频，并持有全剧导演记忆，请精准输出：\n'
-              + '1) 本段真正露脸出镜的角色 activeCharacters：每名角色必须绑定与当前时空/场景完全匹配的已有 lookId（如本段已换场/闪回，严禁把场景A的专属服装强绑到场景B或反之！）。如无真人出镜设 isUnmannedShot=true 且 activeCharacters=[]；\n'
+              + '1) 本段真正露脸出镜的角色 activeCharacters 与【服装变化强核验（严禁一套衣服所有地方用！）】：\n'
+              + '   - 必须直接肉眼检查本段 3×3 分镜图里每名角色此刻实际穿的衣服（上衣/裙装/裤装颜色款式、外套穿脱、睡衣/礼服/泳装/正装/病号服、干湿/撕裂/血渍战损状态），逐一比对 availableLooks 中的 outfitDesc！\n'
+              + '   - 若与 availableLooks 中某套造型高度一致 → 填该 lookId；\n'
+              + '   - 若本段角色**穿了与已有 availableLooks 明显不同的新衣服**（例如换场换装、穿脱外套、闪回旧衣、居家换睡衣、受伤战损等）→ **绝对不要强套旧 lookId！** 必须为该角色分配新的蛇形 lookId（如 look_bedroom_pajamas / look_gala_red_dress / look_torn_bloody），并在 `newLookHints` 中填报 `{ charKey, lookId, label, outfitDesc, sceneTags, anchorSec }`（anchorSec 为本段内该穿搭最清晰画面的秒数）！\n'
+              + '   - 如无真人出镜设 isUnmannedShot=true 且 activeCharacters=[]；\n'
               + '2) 本段主/副场景 primarySceneKey / secondarySceneKey（单段内跨空间正反打/闪回时填 secondarySceneKey）及涉及的三维实体道具 activePropKeys，并在 sceneTransitionNote 中用一句话说明本段是承接上段、场景切换还是回忆闪回；\n'
               + '3) **结合本段同步音频与 3×3 画面精准校准每条台词**：核查 mode（spoken/os）、visibility（onscreen/partial_offscreen/offscreen）、真实可见说话人 visibleSpeakerKey、emotion，并**精确校准 startSec/endSec 使其严格对齐说话人真正在镜头中张嘴说话的 shotBeat 区间**（如本段音频里确有开口说话但归属列表遗漏了前/后半句，必须补全本段真实发声的台词；若某句已落入镜头外或倾听者特写，则设 offscreen/partial_offscreen！）。针对 onscreen 开口台词写出**等拍口型英文 isochronicText**（约每秒 2.4-3.2 词，停顿用 ... 分隔，人名严守术语表）；\n'
-              + '4) 逐镜物理画面节拍 shotBeats（按相对秒数 [0.0-2.4s] 写清景别、运镜、人物动作与眼神交互）：**严禁把 2D 字幕/人物花字/系统弹窗写进 shotBeats，且严禁把原片人物与目标定妆照冲突的旧衣服/旧发型/旧配饰（如原片旧裙装颜色、原片发髻/马尾或原片旧饰品）写进 shotBeats 或 keyPropsSummary**（服装与发型统一以绑定定妆照为准）；\n'
-              + '5) **audioAtmosphere 与 sfxBeats 严禁写入任何背景音乐/配乐/弦乐/管弦乐/鼓点/BGM**，只能写纯净的物理环境声与动作拟音（如海浪、风声、脚步声、衣料摩擦、呼吸声）；每条 sfxBeats 必须含具体声音描述，严禁输出仅有时间码的空项；nonSpeechMouthEvents 仅写非对白生理动作；chineseTextToErase 列出画面内需抹除的中文文字。\n'
+              + '4) 逐镜物理画面节拍 shotBeats（按相对秒数 [0.0-2.4s] 写清景别、运镜、人物动作与眼神交互）：**严禁把外部 2D 对白字幕/人物花字/平台水印写进 shotBeats，但剧情内真实存在的全息投影、虚拟影像、系统/属性/蓝图面板与电子屏幕必须保留在 shotBeats 中**；且严禁把原片人物与目标定妆照冲突的旧衣服/旧发型/旧配饰写进 shotBeats 或 keyPropsSummary（服装与发型统一以绑定定妆照为准）；\n'
+              + `5) **严格区分两类画面文字**：\n`
+              + '   - `chineseTextToErase`：仅标注外部非剧情叠加层（如“底部中文字幕、后期人物花字、角落平台水印”），仅写位置类型，严禁抄录具体中文台词原文，**绝不要把剧情内的全息投影/虚拟影像/系统面板/屏幕文字放进 `chineseTextToErase`**！\n'
+              + `   - \`inWorldTextReplacements\`：若本段画面出现剧情内的**虚拟影像、全息投影面板、系统/属性/蓝图界面、手环/手机/电脑屏幕或实景招牌标牌上的中文文字**，严禁将其擦成空白！必须将其核心显示文字直接翻译为简洁地道的 **${project.targetLanguage}** 写入 \`inWorldTextReplacements\`（如 \`[{"carrier":"蓝色全息属性面板","targetText":"NAME: SILAS | STATUS: EXHAUSTED"}]\`，\`targetText\` 必须使用目标语种 **${project.targetLanguage}**，严禁抄录中文原字；无此类画面则输出空数组 \`[]\`）；\n`
+              + '6) audioAtmosphere 与 sfxBeats 重点记录真实物理环境声与动作拟音（每条 sfxBeats 必须含具体声音描述，严禁输出仅有时间码的空项）；nonSpeechMouthEvents 仅写非对白生理动作。\n'
               + '严格输出合法 JSON，不要 markdown。\n\n'
               + `全剧主线记忆：${p1.seriesPremise || existingMemory?.seriesPremise || ''}\n`
               + `本集（EP${episode.episodeNo}）跨集衔接判定：${continuityLink.mode} — ${continuityLink.reason}\n`
@@ -1859,7 +2097,7 @@ export async function analyzeRemakeEpisode(
               + `已登记核心道具：${JSON.stringify(propListForP2)}\n`
               + `本段归属台词：${JSON.stringify(segCues)}\n\n`
               + '请输出严格 JSON：\n'
-              + '{"isUnmannedShot":false,"primarySceneKey":"","secondarySceneKey":"","sceneTransitionNote":"承接上段同场景/或切入新空间/或回忆闪回","activeCharacters":[{"charKey":"lead_a","lookId":"look_scene_a","originalLocator":"原片对应角色外貌与衣着定位"}],"activePropKeys":[],"dialogueLines":[{"id":1,"startSec":0,"endSec":2,"speaker":"lead_a","mode":"spoken","visibility":"onscreen","visibleSpeakerKey":"lead_a","sourceText":"","targetText":"","isochronicText":"","emotion":""}],"shotBeats":["[0.0-2.0s] 近景：..."],"sfxBeats":[],"nonSpeechMouthEvents":[{"t":"1.5s","character":"LeadA","action":"大口喘息"}],"visualToneShifts":"","audioAtmosphere":"","keyPropsSummary":"","chineseTextToErase":"底部中文字幕","actionSummary":""}'
+              + '{"isUnmannedShot":false,"primarySceneKey":"","secondarySceneKey":"","sceneTransitionNote":"承接上段同场景/或切入新空间/或回忆闪回","activeCharacters":[{"charKey":"lead_a","lookId":"look_scene_a","originalLocator":"原片对应角色外貌与衣着定位"}],"newLookHints":[{"charKey":"lead_a","lookId":"look_new_outfit","label":"新服装中文名(仅本段换新衣时填写，无换装留空数组)","outfitDesc":"具体衣着配色、款式、外套与干湿/战损状态","sceneTags":["scene_key"],"anchorSec":2.5}],"activePropKeys":[],"dialogueLines":[{"id":1,"startSec":0,"endSec":2,"speaker":"lead_a","mode":"spoken","visibility":"onscreen","visibleSpeakerKey":"lead_a","sourceText":"","targetText":"","isochronicText":"","emotion":""}],"shotBeats":["[0.0-2.0s] 近景：..."],"sfxBeats":[],"nonSpeechMouthEvents":[{"t":"1.5s","character":"LeadA","action":"大口喘息"}],"visualToneShifts":"","audioAtmosphere":"","keyPropsSummary":"","chineseTextToErase":"底部中文字幕","inWorldTextReplacements":[],"actionSummary":""}'
             try {
               const p2Res = await callMultimodalAudioVisionJson(p2FullPrompt, [sheetB64], audioB64, null, {
                 preferredModel: directorModel,
@@ -1896,6 +2134,12 @@ export async function analyzeRemakeEpisode(
     const observedCharLooks = new Set<string>()
     const observedSceneIds = new Set<number>()
     const observedPropIds = new Set<number>()
+    const pass2DiscoveredLooksByCharKey = new Map<string, Array<{
+      lookId: string
+      label: string
+      outfitDesc: string
+      sceneTags: string[]
+    }>>()
 
     for (let i = 0; i < segMedia.length; i++) {
       const m = segMedia[i]
@@ -1909,16 +2153,109 @@ export async function analyzeRemakeEpisode(
         ? (sceneByKey.get(slugifyAssetKey(String(p2.secondarySceneKey || ''), 'scene'))
           || sceneByKey.get(String(p2.secondarySceneKey || '').toLowerCase()))
         : undefined
+      const rawNewLookHints: Array<{
+        charKey?: string
+        lookId?: string
+        label?: string
+        outfitDesc?: string
+        sceneTags?: string[]
+        anchorSec?: number
+      }> = Array.isArray(p2.newLookHints) ? p2.newLookHints : []
 
       const activeChars: RemakeSegmentCharacterBinding[] = []
       if (!p2.isUnmannedShot && Array.isArray(p2.activeCharacters)) {
         for (const ac of p2.activeCharacters) {
-          const ch = charByKey.get(slugifyAssetKey(String(ac.charKey || ''), 'char'))
+          let ch = charByKey.get(slugifyAssetKey(String(ac.charKey || ''), 'char'))
             || charByKey.get(String(ac.charKey || '').toLowerCase())
-          if (!ch || activeChars.some(x => x.characterId === ch.id)) continue
+          if (!ch || activeChars.some(x => x.characterId === ch!.id)) continue
+
           const looks = parseJsonSafe<RemakeLookAsset[]>(ch.lookSheetsJson, [])
-          const reqLook = slugifyAssetKey(String(ac.lookId || ''), 'look')
-          const chosenLook = looks.find(l => l.lookId === reqLook)?.lookId || looks[0]?.lookId || 'base'
+          const matchingHint = rawNewLookHints.find(h => {
+            const hk = slugifyAssetKey(String(h.charKey || ''), 'char')
+            const hl = slugifyAssetKey(String(h.lookId || h.label || ''), 'look')
+            const reqL = slugifyAssetKey(String(ac.lookId || ''), 'look')
+            return (hk === ch!.charKey.toLowerCase() || String(h.charKey || '').trim().toLowerCase() === ch!.name.toLowerCase())
+              && (!reqL || hl === reqL || !looks.some(x => x.lookId === reqL))
+          }) || null
+
+          const resolvedLook = resolveSegmentCharacterLookBinding({
+            existingLooks: looks,
+            requestedLookId: String(ac.lookId || '').trim(),
+            hint: matchingHint
+              ? {
+                  lookId: String(matchingHint.lookId || ac.lookId || '').trim(),
+                  label: sanitizeDirectorText(String(matchingHint.label || '')),
+                  outfitDesc: sanitizeDirectorText(String(matchingHint.outfitDesc || '')),
+                  sceneTags: Array.isArray(matchingHint.sceneTags) ? matchingHint.sceneTags.map(String) : [],
+                  anchorSec: matchingHint.anchorSec,
+                }
+              : null,
+            primarySceneKey: primScene?.sceneKey || null,
+            episodeNo: episode.episodeNo,
+          })
+
+          let chosenLook = resolvedLook.lookId
+          if (resolvedLook.newLookToRegister) {
+            const nl = resolvedLook.newLookToRegister
+            let lSec = Number(nl.anchorSec)
+            if (!Number.isFinite(lSec)) lSec = m.startSec + m.durationSec * 0.35
+            else if (m.startSec > 1 && lSec >= 0 && lSec <= m.durationSec + 0.2) lSec = m.startSec + lSec
+            lSec = Math.max(m.startSec + 0.1, Math.min(m.endSec - 0.1, lSec))
+            const refAbs = path.join(STORAGE_ROOT, 'remake', String(projectId), 'looks', `src_${ch.id}_${nl.lookId}_ep${episode.episodeNo}_s${m.idx}.jpg`)
+            await fsp.mkdir(path.dirname(refAbs), { recursive: true })
+            await extractSegmentKeyframe(absVideo, refAbs, lSec).catch(() => {})
+            const refRel = fs.existsSync(refAbs) ? toRelPath(refAbs) : null
+            if (refRel) await generateImageThumb(refRel).catch(() => {})
+
+            const createdLookAsset: RemakeLookAsset = {
+              lookId: nl.lookId,
+              label: nl.label,
+              sceneTags: nl.sceneTags.length ? nl.sceneTags : (primScene?.sceneKey ? [primScene.sceneKey] : []),
+              outfitDesc: nl.outfitDesc,
+              sourceRefPath: refRel,
+              imagePath: null,
+              createdInEpisodeNo: episode.episodeNo,
+              usedEpisodes: [episode.episodeNo],
+              updatedAt: now(),
+            }
+            looks.push(createdLookAsset)
+            const [updatedChar] = await db.update(schema.remakeCharacters)
+              .set({ lookSheetsJson: JSON.stringify(looks), updatedAt: now() })
+              .where(eq(schema.remakeCharacters.id, ch.id))
+              .returning()
+            ch = updatedChar
+            charByKey.set(ch.charKey.toLowerCase(), ch)
+            const idxAll = allCharList.findIndex(x => x.id === ch!.id)
+            if (idxAll >= 0) allCharList[idxAll] = ch
+            newLooks += 1
+            chosenLook = nl.lookId
+
+            const bucket = pass2DiscoveredLooksByCharKey.get(ch.charKey.toLowerCase()) || []
+            if (!bucket.some(x => x.lookId === nl.lookId)) {
+              bucket.push({
+                lookId: nl.lookId,
+                label: nl.label,
+                outfitDesc: nl.outfitDesc,
+                sceneTags: createdLookAsset.sceneTags,
+              })
+              pass2DiscoveredLooksByCharKey.set(ch.charKey.toLowerCase(), bucket)
+            }
+          } else if (resolvedLook.matchedExistingIndex >= 0) {
+            const existingLk = looks[resolvedLook.matchedExistingIndex]
+            const used = Array.from(new Set([...(existingLk.usedEpisodes || [existingLk.createdInEpisodeNo]), episode.episodeNo]))
+            if (used.length !== (existingLk.usedEpisodes || []).length) {
+              looks[resolvedLook.matchedExistingIndex] = { ...existingLk, usedEpisodes: used, updatedAt: now() }
+              const [updatedChar] = await db.update(schema.remakeCharacters)
+                .set({ lookSheetsJson: JSON.stringify(looks), updatedAt: now() })
+                .where(eq(schema.remakeCharacters.id, ch.id))
+                .returning()
+              ch = updatedChar
+              charByKey.set(ch.charKey.toLowerCase(), ch)
+              const idxAll = allCharList.findIndex(x => x.id === ch!.id)
+              if (idxAll >= 0) allCharList[idxAll] = ch
+            }
+          }
+
           activeChars.push({
             characterId: ch.id,
             charKey: ch.charKey,
@@ -1992,10 +2329,17 @@ export async function analyzeRemakeEpisode(
         // 确定性守卫：若某句被明确判为 onscreen 开口对白，确保其可见说话人已被纳入本段 activeChars（避免提示词有嘴型但无参考图）
         if (!p2.isUnmannedShot && mode === 'spoken' && visibility === 'onscreen' && spkChar && !activeChars.some(x => x.characterId === spkChar.id)) {
           const looks = parseJsonSafe<RemakeLookAsset[]>(spkChar.lookSheetsJson, [])
+          const fallbackResolved = resolveSegmentCharacterLookBinding({
+            existingLooks: looks,
+            requestedLookId: '',
+            hint: null,
+            primarySceneKey: primScene?.sceneKey || null,
+            episodeNo: episode.episodeNo,
+          })
           activeChars.push({
             characterId: spkChar.id,
             charKey: spkChar.charKey,
-            lookId: looks[0]?.lookId || 'base',
+            lookId: fallbackResolved.lookId,
             originalLocator: spkChar.originalVisualLocator || spkChar.name,
           })
         }
@@ -2023,9 +2367,10 @@ export async function analyzeRemakeEpisode(
         nonSpeechMouthEvents: normalizeNonSpeechMouthEvents(p2.nonSpeechMouthEvents),
         visualToneShifts: sanitizeDirectorText(String(p2.visualToneShifts || '')),
         sceneTransitionNote: sanitizeDirectorText(String(p2.sceneTransitionNote || '')),
-        audioAtmosphere: stripBgmMusicMentions(sanitizeDirectorText(String(p2.audioAtmosphere || ''))),
+        audioAtmosphere: sanitizeDirectorText(String(p2.audioAtmosphere || '')),
         keyPropsSummary: cleanPhysicalProps(typeof p2.keyPropsSummary === 'string' ? p2.keyPropsSummary.split(/[、,，]/) : []).join('、'),
         chineseTextToErase: sanitizeDirectorText(String(p2.chineseTextToErase || '')),
+        inWorldTextReplacements: normalizeInWorldTextEntries(p2.inWorldTextReplacements),
         actionSummary: sanitizeDirectorText(String(p2.actionSummary || '')),
         usedMultimodalAudio: Boolean(m.audioLiteAbs),
         directorModelUsed: directorModel,
@@ -2103,9 +2448,26 @@ export async function analyzeRemakeEpisode(
     const observedPropKeys = new Set<string>(
       allPropList.filter(p => observedPropIds.has(p.id)).map(p => p.propKey.toLowerCase()),
     )
-    const reconciledP1Chars = observedCharKeys.size > 0
+    const reconciledP1Chars = (observedCharKeys.size > 0
       ? (p1.characters || []).filter(rc => observedCharKeys.has(slugifyAssetKey(rc.charKey || rc.name, 'char')))
       : (p1.characters || [])
+    ).map(rc => {
+      const ck = slugifyAssetKey(rc.charKey || rc.name, 'char')
+      const extraLooks = pass2DiscoveredLooksByCharKey.get(ck) || []
+      if (!extraLooks.length) return rc
+      const mergedLooks = [...(rc.looks || [])]
+      for (const ex of extraLooks) {
+        if (!mergedLooks.some(l => slugifyAssetKey(l.lookId || l.label, 'look') === ex.lookId)) {
+          mergedLooks.push({
+            lookId: ex.lookId,
+            label: ex.label,
+            outfitDesc: ex.outfitDesc,
+            sceneTags: ex.sceneTags,
+          })
+        }
+      }
+      return { ...rc, looks: mergedLooks }
+    })
     const reconciledP1Scenes = observedSceneKeys.size > 0
       ? (p1.scenes || []).filter(rs => observedSceneKeys.has(slugifyAssetKey(rs.sceneKey || rs.name, 'scene')))
       : (p1.scenes || [])
@@ -2246,9 +2608,32 @@ export async function prepareRemakeEpisodeAssets(projectId: number, episodeId: n
       }
     }
 
-    // 1) 解析角色纯净 3-6s 音色样音（优先继承资产库演员样音 → 其次从本集干声/译制音轨裁剪）
-    const chars = await db.select().from(schema.remakeCharacters)
+    // 0) 自动选角前置补齐：若本集涉及的角色尚未选角（无基准演员照），自动按项目风格匹配资产库或生成三视图入库！
+    let chars = await db.select().from(schema.remakeCharacters)
       .where(eq(schema.remakeCharacters.projectId, projectId))
+    const uncastCharIds = chars
+      .filter(ch => usedCharLooks.has(ch.id) && (!ch.baseImagePath || !fs.existsSync(toAbsPath(ch.baseImagePath))))
+      .map(ch => ch.id)
+    if (uncastCharIds.length > 0) {
+      await updateRemakeProjectJob(projectId, {
+        type: 'prepare_assets', episodeId, status: 'running', progress: 12,
+        message: `正在为 ${uncastCharIds.length} 名未选角角色执行自动选角（库内匹配 / 参考图生图三视图入库）…`,
+        startedAt, updatedAt: now(),
+      }, token)
+      const autoCastRes = await autoCastRemakeProject(projectId, {
+        episodeId,
+        characterIds: uncastCharIds,
+        generateMissingLooks: false,
+        skipJobWrapper: true,
+        isCancelled,
+        generateLookSheetFn: generateRemakeCharacterLookSheet,
+      })
+      errors.push(...autoCastRes.errors)
+      chars = await db.select().from(schema.remakeCharacters)
+        .where(eq(schema.remakeCharacters.projectId, projectId))
+    }
+
+    // 1) 解析角色纯净 3-6s 音色样音（优先继承资产库演员样音 → 其次从本集干声/译制音轨裁剪）
     const vocalSrcRel = episode.dryVocalPath || episode.dubbedAudioPath
     const vocalSrcAbs = (vocalSrcRel && fs.existsSync(toAbsPath(vocalSrcRel))) ? toAbsPath(vocalSrcRel) : null
     const cues = parseJsonSafe<RemakeDubCue[]>(episode.dubCuesJson, [])
@@ -2286,19 +2671,23 @@ export async function prepareRemakeEpisodeAssets(projectId: number, episodeId: n
       }
     }
 
-    // 2) 合成缺失的角色跨集换装定妆照（彻底锁死服饰，不走 face_only 文字盲猜！）
+    // 2) 合成缺失的角色跨集换装三视图（优先匹配同人脸变体库，否则图生图锁脸换装并双写入全剧资产+独立资产库！）
     if (settings.autoGenerateLookSheets) {
       await updateRemakeProjectJob(projectId, {
-        type: 'prepare_assets', episodeId, status: 'running', progress: 25,
-        message: '正在合成跨集锁定造型定妆照（已生成造型自动复用）…', startedAt, updatedAt: now(),
+        type: 'prepare_assets', episodeId, status: 'running', progress: 28,
+        message: '正在合成跨集锁定剧情造型三视图（同脸换装，已生成自动复用）…', startedAt, updatedAt: now(),
       }, token)
 
+      const allCastAssets = await db.select().from(schema.castAssets).orderBy(asc(schema.castAssets.id))
       for (const ch of chars) {
         const neededLookIds = usedCharLooks.get(ch.id)
         if (!neededLookIds?.size) continue
         const looks = parseJsonSafe<RemakeLookAsset[]>(ch.lookSheetsJson, [])
-        for (const lk of looks) {
-          if (!neededLookIds.has(lk.lookId) || lk.lookId === 'base') continue
+        const boundAsset = ch.castAssetId ? (allCastAssets.find(a => a.id === ch.castAssetId) || null) : null
+        let looksDirty = false
+        for (let li = 0; li < looks.length; li++) {
+          const lk = looks[li]
+          if (!neededLookIds.has(lk.lookId)) continue
           if (lk.imagePath && fs.existsSync(toAbsPath(lk.imagePath))) {
             looksReused += 1
             continue
@@ -2307,8 +2696,22 @@ export async function prepareRemakeEpisodeAssets(projectId: number, episodeId: n
             errors.push(`角色「${ch.name}」未绑定资产库演员图，跳过造型「${lk.label}」生成`)
             continue
           }
+          // 先检查同一演员变体组（同人脸）内是否已有完全符合该场剧情穿搭的现成变体
+          const matchedVariant = boundAsset
+            ? findMatchingCastVariantForLook({
+                baseAsset: boundAsset,
+                allCastAssets,
+                look: { label: lk.label, outfitDesc: lk.outfitDesc },
+              })
+            : null
+          if (matchedVariant) {
+            looks[li] = { ...lk, imagePath: matchedVariant.imagePath, updatedAt: now() }
+            looksDirty = true
+            looksReused += 1
+            continue
+          }
           try {
-            await generateRemakeCharacterLookSheet({
+            const generatedLook = await generateRemakeCharacterLookSheet({
               projectId,
               characterId: ch.id,
               lookId: lk.lookId,
@@ -2319,10 +2722,16 @@ export async function prepareRemakeEpisodeAssets(projectId: number, episodeId: n
               episodeNo: episode.episodeNo,
               isCancelled,
             })
+            looks[li] = generatedLook
             looksGenerated += 1
           } catch (e: any) {
             errors.push(`角色「${ch.name}」造型「${lk.label}」定妆生成失败：${e?.message || e}`)
           }
+        }
+        if (looksDirty) {
+          await db.update(schema.remakeCharacters)
+            .set({ lookSheetsJson: JSON.stringify(looks), updatedAt: now() })
+            .where(eq(schema.remakeCharacters.id, ch.id))
         }
       }
     }
@@ -2400,4 +2809,150 @@ export async function prepareRemakeEpisodeAssets(projectId: number, episodeId: n
     }, token)
     throw err
   }
+}
+
+/**
+ * Pass 2 分段服装变化解析：
+ * - 若本段请求的新 lookId 或 newLookHints 描述了与已有造型明显不同的新衣服，绝不静默退回 looks[0]（杜绝一套衣服所有地方用），
+ *   而是返回 newLookToRegister 交由拉片器截取该段真实画面作为原片参考帧并写入全剧资产；
+ * - 若新描述与某已有造型语义等价（服装品类、主色调与战损状态均一致），复用该已有 lookId 防重复建档；
+ * - 若未指定 lookId，优先按当前主场景 sceneTags 匹配本场对应服装，最后再兜底最近集造型 / looks[0]。
+ */
+export function resolveSegmentCharacterLookBinding(opts: {
+  existingLooks: RemakeLookAsset[]
+  requestedLookId: string
+  hint: {
+    lookId?: string
+    label?: string
+    outfitDesc?: string
+    sceneTags?: string[]
+    anchorSec?: number
+  } | null
+  primarySceneKey: string | null
+  episodeNo: number
+}): {
+  lookId: string
+  matchedExistingIndex: number
+  newLookToRegister: {
+    lookId: string
+    label: string
+    outfitDesc: string
+    sceneTags: string[]
+    anchorSec?: number
+  } | null
+} {
+  const looks = opts.existingLooks || []
+  const rawReq = String(opts.requestedLookId || '').trim()
+  const reqSlug = rawReq ? slugifyAssetKey(rawReq, 'look') : ''
+
+  // 1) 精确命中已有 lookId
+  if (reqSlug) {
+    const exactIdx = looks.findIndex(l => l.lookId === reqSlug)
+    if (exactIdx >= 0) {
+      return { lookId: looks[exactIdx].lookId, matchedExistingIndex: exactIdx, newLookToRegister: null }
+    }
+  }
+
+  // 2) 若 Pass 2 发现角色本段换了新衣服（给了新 lookId 或 newLookHints 服装描述）
+  const hintLabel = String(opts.hint?.label || '').trim()
+  const hintDesc = String(opts.hint?.outfitDesc || '').trim()
+  const hintSlug = (opts.hint?.lookId || hintLabel)
+    ? slugifyAssetKey(String(opts.hint?.lookId || hintLabel), 'look')
+    : reqSlug
+
+  if ((hintLabel || hintDesc) && hintSlug && hintSlug !== 'base' && hintSlug !== 'look') {
+    const exactHintIdx = looks.findIndex(l => l.lookId === hintSlug)
+    if (exactHintIdx >= 0) {
+      return { lookId: looks[exactHintIdx].lookId, matchedExistingIndex: exactHintIdx, newLookToRegister: null }
+    }
+    const equivIdx = looks.findIndex(l =>
+      isEquivalentOutfitDescription(
+        { label: l.label, outfitDesc: l.outfitDesc },
+        { label: hintLabel, outfitDesc: hintDesc },
+      ),
+    )
+    if (equivIdx >= 0) {
+      return { lookId: looks[equivIdx].lookId, matchedExistingIndex: equivIdx, newLookToRegister: null }
+    }
+    return {
+      lookId: hintSlug,
+      matchedExistingIndex: -1,
+      newLookToRegister: {
+        lookId: hintSlug,
+        label: hintLabel || hintSlug,
+        outfitDesc: hintDesc || hintLabel || hintSlug,
+        sceneTags: Array.isArray(opts.hint?.sceneTags) ? opts.hint!.sceneTags : [],
+        anchorSec: opts.hint?.anchorSec,
+      },
+    }
+  }
+
+  // 3) 若只给了非默认的新 lookId 且没有任何已有造型同名（但仍具信息量，如 look_mansion_robe），同样建新造型而非强塞 looks[0]
+  if (reqSlug && reqSlug !== 'base' && reqSlug !== 'look' && reqSlug !== 'default' && !looks.some(l => l.lookId === reqSlug)) {
+    const readable = rawReq.replace(/^look[_-]?/i, '').replace(/[_-]+/g, ' ').trim() || reqSlug
+    return {
+      lookId: reqSlug,
+      matchedExistingIndex: -1,
+      newLookToRegister: {
+        lookId: reqSlug,
+        label: readable,
+        outfitDesc: readable,
+        sceneTags: opts.primarySceneKey ? [opts.primarySceneKey] : [],
+      },
+    }
+  }
+
+  // 4) 未指定 lookId 时，优先匹配当前场景 sceneTags 对应的造型，再匹配本集/最近集造型，避免无脑套第一套衣服
+  if (opts.primarySceneKey) {
+    const sceneKeyLow = opts.primarySceneKey.toLowerCase()
+    const sceneHitIdx = looks.findIndex(l =>
+      (l.sceneTags || []).some(t => {
+        const tl = String(t || '').toLowerCase()
+        return tl === sceneKeyLow || sceneKeyLow.includes(tl) || tl.includes(sceneKeyLow)
+      }),
+    )
+    if (sceneHitIdx >= 0) {
+      return { lookId: looks[sceneHitIdx].lookId, matchedExistingIndex: sceneHitIdx, newLookToRegister: null }
+    }
+  }
+
+  const epHitIdx = looks.findIndex(l => (l.usedEpisodes || [l.createdInEpisodeNo]).includes(opts.episodeNo))
+  if (epHitIdx >= 0) {
+    return { lookId: looks[epHitIdx].lookId, matchedExistingIndex: epHitIdx, newLookToRegister: null }
+  }
+
+  if (looks.length > 0) {
+    return { lookId: looks[0].lookId, matchedExistingIndex: 0, newLookToRegister: null }
+  }
+  return { lookId: 'base', matchedExistingIndex: -1, newLookToRegister: null }
+}
+
+/**
+ * 复刻工作室「一键自动选角」统一入口：
+ * - 有合适风格角色 → 自动匹配资产库现成角色（同剧不撞脸）；
+ * - 没有合适风格角色 → 调用参考图生图生成标准角色三视图并录入独立资产库（cast_assets）；
+ * - 随后为全剧每套剧情造型生成/匹配「人脸保持一致 + 衣服严格符合剧情」的换装三视图，同步落入全剧资产与独立资产库！
+ */
+export async function runRemakeAutoCast(
+  projectId: number,
+  opts: {
+    episodeId?: number
+    characterIds?: number[]
+    generateMissingLooks?: boolean
+    allowReuseLibrary?: boolean
+    forceRegenerate?: boolean
+    enrollToLibrary?: boolean
+  } = {},
+): Promise<AutoCastProjectResult> {
+  return autoCastRemakeProject(projectId, {
+    ...opts,
+    generateLookSheetFn: generateRemakeCharacterLookSheet,
+    recompileProjectSegmentsFn: async (pid: number) => {
+      const segs = await db.select({ id: schema.remakeSegments.id }).from(schema.remakeSegments)
+        .where(eq(schema.remakeSegments.projectId, pid))
+      for (const s of segs) {
+        await recompileRemakeSegmentPrompt(s.id, undefined, undefined, { persist: true }).catch(() => {})
+      }
+    },
+  })
 }

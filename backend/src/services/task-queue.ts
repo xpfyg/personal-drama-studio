@@ -94,6 +94,23 @@ export function isChannelTaskActive(taskId: number): boolean {
   return allTrackedTaskIds.has(taskId)
 }
 
+/**
+ * 从所有通道的等待队列中立刻移除尚未开始的排队任务（防止已取消任务继续占用槽位或向外部发起计费提交）。
+ * 已开始运行中的任务由各自业务层检查 DB 状态主动退出。
+ */
+export function cancelChannelTask(taskId: number): boolean {
+  let removed = false
+  for (const bucket of buckets.values()) {
+    const idx = bucket.queue.findIndex(j => j.taskId === taskId)
+    if (idx >= 0) {
+      bucket.queue.splice(idx, 1)
+      allTrackedTaskIds.delete(taskId)
+      removed = true
+    }
+  }
+  return removed
+}
+
 export function getChannelQueueStats(): Record<string, { running: number; queued: number; limit: number }> {
   const out: Record<string, { running: number; queued: number; limit: number }> = {}
   for (const [key, b] of buckets.entries()) {

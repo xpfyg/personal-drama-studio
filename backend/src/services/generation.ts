@@ -18,7 +18,13 @@ import { getImageAdapter, getVideoAdapter } from './adapters/registry.js'
 import type { AIConfig } from './adapters/types.js'
 import { calculateFiremuxImageCost, calculateFiremuxVideoCost, isFiremuxBaseUrl, type FiremuxCostResult } from './firemux-pricing.js'
 import { signPublicStaticUrl } from '../middleware/auth.js'
-import { buildChannelKey, defaultConcurrencyLimit, isChannelTaskActive, scheduleChannelTask } from './task-queue.js'
+import {
+  buildChannelKey,
+  cancelChannelTask,
+  defaultConcurrencyLimit,
+  isChannelTaskActive,
+  scheduleChannelTask,
+} from './task-queue.js'
 import { logTaskError, logTaskPayload, logTaskProgress, logTaskStart, logTaskSuccess, logTaskWarn, redactUrl } from '../utils/task-logger.js'
 
 type TaskType = 'image' | 'video'
@@ -69,11 +75,37 @@ function enqueueGenerationTask(
       }
     },
     async () => {
+      const [fresh] = await db.select({ status: schema.sysTask.status })
+        .from(schema.sysTask)
+        .where(eq(schema.sysTask.id, id))
+      if (!fresh || fresh.status !== 'processing') return
       await db.update(schema.sysTask)
         .set({ stage: 'submitting', updatedAt: now() })
         .where(eq(schema.sysTask.id, id))
     },
   )
+}
+
+/**
+ * 取消单个底层生成任务（排队中的立即从内存队列剔除绝不向外部发起计费请求；轮询中的在下一次心跳自动退出）。
+ */
+export async function cancelSysTask(taskId: number, reason = '任务已手动取消'): Promise<boolean> {
+  cancelChannelTask(taskId)
+  const [existing] = await db.select({ id: schema.sysTask.id, status: schema.sysTask.status })
+    .from(schema.sysTask)
+    .where(eq(schema.sysTask.id, taskId))
+  if (!existing) return false
+  if (existing.status === 'completed' || existing.status === 'failed') return false
+  await db.update(schema.sysTask)
+    .set({
+      status: 'failed',
+      stage: 'cancelled',
+      errorCode: 'cancelled',
+      errorMsg: reason,
+      updatedAt: now(),
+    })
+    .where(eq(schema.sysTask.id, taskId))
+  return true
 }
 
 const taskLabel = (type: TaskType) => (type === 'image' ? 'ImageTask' : 'VideoTask')
@@ -334,7 +366,7 @@ function parseTaskParams(raw: string | null | undefined): Record<string, any> {
 async function processTask(id: number, config: AIConfig) {
   try {
     const [record] = await db.select().from(schema.sysTask).where(eq(schema.sysTask.id, id))
-    if (!record) return
+    if (!record || record.status !== 'processing') return
     const type = record.type as TaskType
     const label = taskLabel(type)
     const params = parseTaskParams(record.params)
@@ -532,11 +564,19 @@ async function pollTask(record: SysTaskRecord, config: AIConfig, taskId: string)
   const startedAt = Date.now()
 
   for (let i = 0; i < profile.attempts; i++) {
+    const [curStatus] = await db.select({ status: schema.sysTask.status })
+      .from(schema.sysTask)
+      .where(eq(schema.sysTask.id, record.id))
+    if (!curStatus || curStatus.status !== 'processing') return
     if (profile.maxDurationMs && Date.now() - startedAt >= profile.maxDurationMs) {
       await failTask(record.id, 'Timeout: Polling exceeded 10 minutes')
       return
     }
     await new Promise(r => setTimeout(r, getPollDelayMs(type, i, profile.intervalMs)))
+    const [afterWaitStatus] = await db.select({ status: schema.sysTask.status })
+      .from(schema.sysTask)
+      .where(eq(schema.sysTask.id, record.id))
+    if (!afterWaitStatus || afterWaitStatus.status !== 'processing') return
     try {
       const { url, method, headers } = adapter.buildPollRequest(config, taskId)
       logTaskProgress(label, 'poll-request', {

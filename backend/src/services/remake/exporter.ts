@@ -217,13 +217,19 @@ export async function exportRemakeEpisode(
     const pad = String(seg.segmentIndex).padStart(2, '0')
     const clipAbs = path.join(clipsDir, `seg${pad}_clip.mp4`)
 
+    // 若该段 Take 本身是用「保留原片BGM+音效」原声参考视频编辑生成的，模型原生音轨已内含原片 BGM，
+    // 导出时不再二次叠加外部 episodeBgmAudioAbs（防止双层 BGM 重影）；静音编辑(-an)或纯分镜模式则照常铺底外部 BGM
+    const takeHasEmbeddedSourceBgm =
+      adopted.referenceModeActual === 'edit'
+      && Boolean(adopted.refVideoPath && /_with_audio\.mp4$/i.test(adopted.refVideoPath))
+
     await buildStandaloneSegmentClip({
       normVideoAbs: toAbsPath(videoRel),
       startSec: seg.startSec,
       durationSec: seg.durationSec,
       audioChoice,
       episodeDubAudioAbs: dubAbs,
-      episodeBgmAudioAbs: bgmAbs,
+      episodeBgmAudioAbs: takeHasEmbeddedSourceBgm ? null : bgmAbs,
       bgmDuckDb: settings.bgmDuckDb,
       outClipAbs: clipAbs,
     })

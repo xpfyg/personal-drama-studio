@@ -2594,6 +2594,9 @@ async function handleRemakeCommand(
     if (!title) throw new Error('请通过 --title <剧目名> 指定复刻剧目名称')
     const rawRefMode = flagStr(flags, 'reference-mode') || flagStr(flags, 'mode')
     const referenceMode = rawRefMode === 'reference' ? 'reference' : 'edit'
+    const keepSourceAudioInEdit = flagBool(flags, 'mute-source-audio')
+      ? false
+      : (flags['keep-source-audio'] !== undefined ? flagBool(flags, 'keep-source-audio') : true)
     const resolution = flagStr(flags, 'resolution') || '480p'
     const concurrency = clampRemakeCliConcurrency(flagNum(flags, 'concurrency'))
     const body: Record<string, any> = {
@@ -2607,6 +2610,7 @@ async function handleRemakeCommand(
       settings: {
         resolution,
         referenceMode,
+        keepSourceAudioInEdit,
         concurrency,
       },
     }
@@ -2633,12 +2637,17 @@ async function handleRemakeCommand(
     const res = flagStr(flags, 'resolution')
     const rawRefMode = flagStr(flags, 'reference-mode') || flagStr(flags, 'mode')
     const rawConc = flagNum(flags, 'concurrency')
+    const hasKeepAudioFlag = flags['keep-source-audio'] !== undefined || flags['mute-source-audio'] !== undefined
+    const keepAudioVal = flagBool(flags, 'mute-source-audio')
+      ? false
+      : (flags['keep-source-audio'] !== undefined ? flagBool(flags, 'keep-source-audio') : undefined)
     const settingsJson = flagJson(flags, 'settings')
-    if (res || rawRefMode || rawConc !== undefined || settingsJson) {
+    if (res || rawRefMode || rawConc !== undefined || hasKeepAudioFlag || settingsJson) {
       body.settings = {
         ...(settingsJson || {}),
         ...(res ? { resolution: res } : {}),
         ...(rawRefMode === 'edit' || rawRefMode === 'reference' ? { referenceMode: rawRefMode } : {}),
+        ...(keepAudioVal !== undefined ? { keepSourceAudioInEdit: keepAudioVal } : {}),
         ...(rawConc !== undefined ? { concurrency: clampRemakeCliConcurrency(rawConc) } : {}),
       }
     }
@@ -2732,6 +2741,28 @@ async function handleRemakeCommand(
     const dm = flagStr(flags, 'director-model')
     if (dm) body.director_model = dm
     return await client.request('POST', `/remake/${projectId}/episodes/${episodeId}/analyze`, body, 600_000)
+  }
+
+  if (sub === 'auto-cast') {
+    const projectId = Number(flagNum(flags, 'project') || arg3)
+    if (!projectId) throw new Error('请通过 --project <id> 指定复刻项目 ID')
+    const cid = flagNum(flags, 'character')
+    const charIds = parseNumberList(flagStr(flags, 'characters'))
+    const sync = !flagBool(flags, 'async')
+    const body: Record<string, any> = {
+      sync,
+      generate_looks: !flagBool(flags, 'no-looks'),
+      allow_reuse_library: !flagBool(flags, 'no-reuse') && !flagBool(flags, 'force-generate'),
+      force_regenerate: flagBool(flags, 'force-generate'),
+      enroll_to_library: !flagBool(flags, 'no-enroll'),
+    }
+    const epId = flagNum(flags, 'episode')
+    if (epId) body.episode_id = epId
+    if (cid) {
+      return await client.request('POST', `/remake/${projectId}/characters/${cid}/auto-cast`, body, 600_000)
+    }
+    if (charIds?.length) body.character_ids = charIds
+    return await client.request('POST', `/remake/${projectId}/auto-cast`, body, 600_000)
   }
 
   if (sub === 'prepare-assets') {
@@ -2943,6 +2974,14 @@ async function handleRemakeCommand(
     return res
   }
 
+  if (sub === 'stop-renders') {
+    const projectId = Number(flagNum(flags, 'project'))
+    const episodeId = Number(flagNum(flags, 'episode') || arg3)
+    if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
+    const reason = flagStr(flags, 'reason')
+    return await client.request('POST', `/remake/${projectId}/episodes/${episodeId}/stop-renders`, reason ? { reason } : {})
+  }
+
   if (sub === 'reroll') {
     const projectId = Number(flagNum(flags, 'project'))
     const segId = Number(flagNum(flags, 'segment') || arg3)
@@ -3034,7 +3073,7 @@ async function handleRemakeCommand(
   }
 
   throw new Error(
-    `未知 remake 子命令: ${sub}（支持 models | list | get | create | update | delete | cancel-job | memory | upload-episode | delete-episode | upload-audio | dub | analyze | prepare-assets | recompile | prompts | bind-character | bind-voice | bind-look | bind-scene | create-prop | bind-prop | update-segment | generate | reroll | adopt-take | audio-choice | qa-take | export）`,
+    `未知 remake 子命令: ${sub}（支持 models | list | get | create | update | delete | cancel-job | memory | upload-episode | delete-episode | upload-audio | dub | analyze | auto-cast | prepare-assets | recompile | prompts | bind-character | bind-voice | bind-look | bind-scene | create-prop | bind-prop | update-segment | generate | stop-renders | reroll | adopt-take | audio-choice | qa-take | export）`,
   )
 }
 
@@ -3148,20 +3187,22 @@ function printHelp() {
   cast-assets update <assetId> [--name ...] [--appearance "..."] [--outfit "..."] | bind-voice <assetId> --file <audioPath> | delete <assetId>
   cast-assets lineup-create --name <n> [--description "..."] --asset-ids 26,27,13
   remake models                                查看复刻工作室支持的 4 款全模态拉片导演模型与全部视频编辑模型
-  remake list | get --project <id> [--episode <eid>] | create --title <t> [--director-model seed-2-2-turbo-261215|coze-2-2-turbo|qwen3.8-omni-flash|qwen3.5-omni-plus] [--video-model happywan] [--reference-mode edit|reference] [--resolution 480p] [--audio-strategy native_all|hybrid_native_spoken|external_dub_all] [--concurrency 1..4] [--glossary-file <txt>] | update --project <id> [...] | delete --project <id>
+  remake list | get --project <id> [--episode <eid>] | create --title <t> [--director-model seed-2-2-turbo-261215|coze-2-2-turbo|qwen3.8-omni-flash|qwen3.5-omni-plus] [--video-model happywan] [--reference-mode edit|reference] [--keep-source-audio|--mute-source-audio] [--resolution 480p] [--audio-strategy native_all|hybrid_native_spoken|external_dub_all] [--concurrency 1..4] [--glossary-file <txt>] | update --project <id> [...] | delete --project <id>
   remake memory --project <id> [--out <director_memory.json>]
                                                读取或导出复刻剧目的跨集拉片导演记忆（主线/人物/多造型/场景/道具演进/逐集衔接判定）
   remake upload-episode --project <id> --file <mp4Path> [--episode-no <n>] [--title <t>]
   remake upload-audio --project <id> --episode <eid> [--dub <mp3>] [--dry-vocal <wav>] [--bgm <mp3>] [--srt <srt>] | dub --project <id> --episode <eid>
   remake analyze --project <id> --episode <eid> [--director-model <m>] [--force-retranscribe] [--async]
-                                               按集串行执行全模态拉片（细粒度对白避让分段 + 跨集衔接判定 + 导演记忆更新 + 1:1 槽位提示词编译）
+                                               按集串行执行全模态拉片（细粒度对白避让分段 + 逐段服装变化检测防一套衣服通用 + 跨集衔接判定 + 导演记忆更新）
+  remake auto-cast --project <id> [--episode <eid>] [--character <cid>] [--no-looks] [--force-generate] [--async]
+                                               自动选角：优先匹配资产库合适风格角色，无合适则参考图生图生成角色三视图并入库；同步生成同人脸剧情换装落入全剧资产
   remake prepare-assets --project <id> --episode <eid> | recompile --project <id> --episode <eid> | prompts --project <id> --episode <eid> [--out <prompts.md>]
   remake bind-character --project <id> --character <cid> --asset <castAssetId> [--speaker-label <k>] | bind-voice --project <id> --character <cid> --file <audioPath>
   remake bind-look --project <id> --character <cid> --look-id <id> [--asset <castAssetId> | --file <imgPath> | --generate] [--explicit-outfit "..."]
   remake bind-scene --project <id> --scene <sid> [--name ...] [--en-prompt "..."] [--asset <castAssetId> | --file <imgPath> | --generate]
   remake bind-prop --project <id> --prop <pid> [--name ...] [--state-notes "..."] [--asset <castAssetId> | --file <imgPath> | --generate]
   remake update-segment --project <id> --segment <segId> [--audio-mode native_spoken|external_dub_os] [--reference-mode edit|reference] [--primary-scene <sid>] [--secondary-scene <sid>] [--prompt-override "..."]
-  remake generate --project <id> --episode <eid> [--segments 1,2] [--video-model <m>] [--reference-mode edit|reference] [--concurrency 1..4] [--wait] | reroll --project <id> --segment <segId> [--episode <eid>] [--mode edit|reference] [--prompt-append "..."] [--wait]
+  remake generate --project <id> --episode <eid> [--segments 1,2] [--video-model <m>] [--reference-mode edit|reference] [--concurrency 1..4] [--wait] | stop-renders --project <id> --episode <eid> | reroll --project <id> --segment <segId> [--episode <eid>] [--mode edit|reference] [--prompt-append "..."] [--wait]
                                                默认 happywan + edit(直接改语改嘴型免样音) + 480p(输入自动转480p) + native_all；受控并发 <5(最高4路)、防重复入队、绝不自动降级/自动重抽；仅在用户确认提示词并要求渲染时调用
   remake adopt-take --take <tid> | audio-choice --take <tid> --choice native|external_dub | qa-take --take <tid> [--no-visual] [--no-audio] | export --project <id> --episode <eid> [--burn-subtitles] [--out <mp4>] [--srt-out <srt>] [--bundle-out <zip>]
   pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]

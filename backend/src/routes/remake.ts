@@ -20,7 +20,11 @@ import { streamMultipartFileToDisk } from '../services/replace/multipart-stream.
 import { runRemakeTakeAudioQa, runRemakeTakeVisualQa } from '../services/remake/audio-qa.js'
 import { exportRemakeEpisode } from '../services/remake/exporter.js'
 import { cancelRemakeProjectJob } from '../services/remake/job-control.js'
-import { enqueueRemakeEpisodeBatch, enqueueRemakeSegmentTakes } from '../services/remake/runner.js'
+import {
+  enqueueRemakeEpisodeBatch,
+  enqueueRemakeSegmentTakes,
+  stopRemakeEpisodeRenders,
+} from '../services/remake/runner.js'
 import {
   analyzeRemakeEpisode,
   deriveRemakeSegmentAudioMode,
@@ -30,6 +34,7 @@ import {
   prepareRemakeEpisodeAssets,
   recompileRemakeSegmentPrompt,
   resolveEpisodePropStateNotes,
+  runRemakeAutoCast,
   runRemakeEpisodeDubbing,
 } from '../services/remake/series-bible.js'
 import { formatRemakePromptsMarkdown } from '../services/remake/prompt-builder.js'
@@ -433,6 +438,10 @@ app.patch('/:id', async (c) => {
       needRecompile = true
       clearPromptOverridesOnModeSwitch = true
     }
+    if (merged.keepSourceAudioInEdit !== prevSettings.keepSourceAudioInEdit) {
+      needRecompile = true
+      clearPromptOverridesOnModeSwitch = true
+    }
     updates.settingsJson = JSON.stringify(merged)
   }
 
@@ -778,7 +787,61 @@ app.get('/:id/episodes/:eid/prompts.md', async (c) => {
   return c.body(md)
 })
 
-// 一键备齐跨集资产圣经（仅合成缺失的新造型定妆照/场景母版/道具图卡，已有全部直接复用！）
+// 一键自动选角（优先匹配独立资产库合适风格现成角色；无合适风格则参考图生图生成三视图并入库；同步生成同人脸剧情换装写入全剧资产）
+app.post('/:id/auto-cast', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [project] = await db.select().from(schema.remakeProjects).where(eq(schema.remakeProjects.id, id))
+  if (!project) return notFound(c, '复刻项目不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const opts = {
+    episodeId: Number(body.episode_id) > 0 ? Number(body.episode_id) : undefined,
+    characterIds: Array.isArray(body.character_ids)
+      ? body.character_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+      : undefined,
+    generateMissingLooks: body.generate_looks !== false,
+    allowReuseLibrary: body.allow_reuse_library !== false,
+    forceRegenerate: body.force_regenerate === true,
+    enrollToLibrary: body.enroll_to_library !== false,
+  }
+  if (body.sync === true) {
+    try {
+      const res = await runRemakeAutoCast(id, opts)
+      return success(c, res)
+    } catch (err: any) {
+      return badRequest(c, err?.message || '自动选角失败')
+    }
+  }
+  void runRemakeAutoCast(id, opts).catch(() => {})
+  return success(c, { started: true, project_id: id })
+})
+
+// 单角色自动选角 / 参考图生图生成标准三视图并入库（同时补齐该角色全剧剧情换装）
+app.post('/:id/characters/:cid/auto-cast', async (c) => {
+  const id = Number(c.req.param('id'))
+  const cid = Number(c.req.param('cid'))
+  const [ch] = await db.select().from(schema.remakeCharacters).where(eq(schema.remakeCharacters.id, cid))
+  if (!ch || ch.projectId !== id) return notFound(c, '角色不存在')
+  const body = await c.req.json().catch(() => ({}))
+  const opts = {
+    characterIds: [cid],
+    generateMissingLooks: body.generate_looks !== false,
+    allowReuseLibrary: body.allow_reuse_library !== false,
+    forceRegenerate: body.force_regenerate === true,
+    enrollToLibrary: body.enroll_to_library !== false,
+  }
+  if (body.sync === false) {
+    void runRemakeAutoCast(id, opts).catch(() => {})
+    return success(c, { started: true, project_id: id, character_id: cid })
+  }
+  try {
+    const res = await runRemakeAutoCast(id, opts)
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '角色自动选角失败')
+  }
+})
+
+// 一键备齐跨集资产圣经（自动选角 + 仅合成缺失的新造型定妆照/场景母版/道具图卡，已有全部直接复用！）
 app.post('/:id/episodes/:eid/prepare-assets', async (c) => {
   const id = Number(c.req.param('id'))
   const eid = Number(c.req.param('eid'))
@@ -1191,6 +1254,15 @@ app.post('/:id/episodes/:eid/generate', async (c) => {
   } catch (err: any) {
     return badRequest(c, err?.message || '批量提交复刻生成失败')
   }
+})
+
+app.post('/:id/episodes/:eid/stop-renders', async (c) => {
+  const id = Number(c.req.param('id'))
+  const eid = Number(c.req.param('eid'))
+  const body = await c.req.json().catch(() => ({}))
+  const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : '用户手动停止渲染任务'
+  const res = await stopRemakeEpisodeRenders(id, eid, reason)
+  return success(c, res)
 })
 
 app.post('/:id/segments/:sid/reroll', async (c) => {

@@ -248,6 +248,13 @@
               <option :value="4">4 路并发（默认上限）</option>
             </select>
           </label>
+          <label v-if="form.reference_mode === 'edit'" class="f-item full f-check-card">
+            <input v-model="form.keep_source_audio_in_edit" type="checkbox" />
+            <div>
+              <strong>视频编辑输入保留原片 BGM 与物理音效（默认开启）</strong>
+              <span class="f-check-sub">开启后向视频编辑模型输入 480p 原声切片，由模型保留原片 BGM/音效并替换中文人声；关闭则改为静音（-an）输入以彻底杜绝中文串音。</span>
+            </div>
+          </label>
           <label class="f-item full">
             <span>对白口型与音轨策略</span>
             <select v-model="form.audio_strategy" class="f-select">
@@ -322,6 +329,7 @@ const form = reactive({
   director_model: 'seed-2-2-turbo-261215',
   video_model: 'happywan',
   reference_mode: 'edit' as 'edit' | 'reference',
+  keep_source_audio_in_edit: true,
   resolution: '480p' as '480p' | '720p' | '1080p',
   concurrency: 4,
   audio_strategy: 'native_all',
@@ -377,12 +385,13 @@ async function handleCreate() {
   if (!form.title.trim()) return
   creating.value = true
   try {
-    const { resolution, reference_mode, concurrency, ...rest } = form
+    const { resolution, reference_mode, keep_source_audio_in_edit, concurrency, ...rest } = form
     const created = await remakeAPI.create({
       ...rest,
       settings: {
         resolution,
         referenceMode: reference_mode,
+        keepSourceAudioInEdit: keep_source_audio_in_edit,
         concurrency: Math.min(4, Math.max(1, Number(concurrency) || 4)),
       },
     })
@@ -873,6 +882,19 @@ onMounted(fetchList)
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .f-item { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; font-weight: 500; color: var(--text-2, #475569); }
 .f-item.full { grid-column: 1 / -1; }
+.f-check-card {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, #cbd5e1);
+  background: var(--bg-1, #f8fafc);
+  cursor: pointer;
+}
+.f-check-card input { margin-top: 3px; accent-color: var(--accent, #4f46e5); cursor: pointer; }
+.f-check-card strong { display: block; font-size: 12.5px; color: var(--text-1, #0f172a); margin-bottom: 2px; }
+.f-check-sub { display: block; font-size: 11.5px; font-weight: 400; color: var(--text-2, #64748b); line-height: 1.45; }
 .f-input, .f-select, .f-textarea {
   width: 100%;
   box-sizing: border-box;

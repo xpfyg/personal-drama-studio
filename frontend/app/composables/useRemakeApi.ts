@@ -96,7 +96,14 @@ export interface CompiledRemakeSlotInput {
   kind: 'image' | 'video' | 'audio'
   slot: number
   tag: string
-  role: 'character_look' | 'character_base' | 'scene_master' | 'prop_master' | 'reference_video_silent' | 'voice_sample'
+  role:
+    | 'character_look'
+    | 'character_base'
+    | 'scene_master'
+    | 'prop_master'
+    | 'reference_video_silent'
+    | 'reference_video_with_audio'
+    | 'voice_sample'
   entityId?: number
   entityKey?: string
   lookId?: string
@@ -122,7 +129,7 @@ export interface RemakeCompiledInputsPayload {
 }
 
 export interface RemakeJobState {
-  type: 'dub' | 'analyze' | 'prepare_assets' | 'render' | 'export'
+  type: 'dub' | 'analyze' | 'auto_cast' | 'prepare_assets' | 'render' | 'export'
   episodeId?: number
   status: 'running' | 'completed' | 'failed' | 'cancelled'
   progress: number
@@ -136,6 +143,7 @@ export interface RemakeSettings {
   maxSegmentSec: number
   resolution: '480p' | '720p' | '1080p'
   referenceMode?: 'edit' | 'reference'
+  keepSourceAudioInEdit?: boolean
   concurrency: number
   enableVisualQa: boolean
   enableAudioQa: boolean
@@ -421,6 +429,27 @@ export const remakeAPI = {
   promptsMdUrl: (projectId: number, episodeId: number) => `/api/v1/remake/${projectId}/episodes/${episodeId}/prompts.md`,
   prepareAssets: (projectId: number, episodeId: number, sync = false) =>
     api.post(`/remake/${projectId}/episodes/${episodeId}/prepare-assets`, { sync }),
+  autoCast: (
+    projectId: number,
+    payload: {
+      sync?: boolean
+      episode_id?: number
+      character_ids?: number[]
+      generate_looks?: boolean
+      allow_reuse_library?: boolean
+      force_regenerate?: boolean
+    } = {},
+  ) => api.post(`/remake/${projectId}/auto-cast`, payload),
+  autoCastCharacter: (
+    projectId: number,
+    charId: number,
+    payload: {
+      sync?: boolean
+      generate_looks?: boolean
+      allow_reuse_library?: boolean
+      force_regenerate?: boolean
+    } = {},
+  ) => api.post(`/remake/${projectId}/characters/${charId}/auto-cast`, payload),
 
   updateCharacter: (projectId: number, charId: number, payload: Record<string, any>) =>
     api.patch<RemakeCharacterItem>(`/remake/${projectId}/characters/${charId}`, payload),
@@ -476,6 +505,11 @@ export const remakeAPI = {
     }>(`/remake/${projectId}/episodes/${episodeId}/generate`, payload),
   rerollSegment: (projectId: number, segId: number, payload: { video_model?: string; reference_mode?: string; prompt_override?: string; prompt_append?: string; retry_hint?: string } = {}) =>
     api.post<{ queued: Array<{ takeId: number; segmentId: number }> }>(`/remake/${projectId}/segments/${segId}/reroll`, payload),
+  stopEpisodeRenders: (projectId: number, episodeId: number, reason?: string) =>
+    api.post<{ stoppedCount: number; takeIds: number[]; sysTaskIds: number[] }>(
+      `/remake/${projectId}/episodes/${episodeId}/stop-renders`,
+      reason ? { reason } : {},
+    ),
 
   adoptTake: (takeId: number) => api.post(`/remake/takes/${takeId}/adopt`, {}),
   setTakeAudioChoice: (takeId: number, choice: 'native' | 'external_dub') =>
