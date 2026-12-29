@@ -113,9 +113,9 @@ export const DEFAULT_REMAKE_SETTINGS: RemakeSettings = {
   editAudioMode: 'dubbed', // 默认推荐：先用 DramaDub 替换原片音轨为英语人声+原BGM/音效，再带英文有声参考换人物对嘴
   keepSourceAudioInEdit: false, // 仅保留原片中文音轨时为 true（默认关闭强防中文串音）
   concurrency: 4,
-  enableVisualQa: true,
-  enableAudioQa: true,
-  maxQaAttempts: 1, // 禁用后台自动重抽，仅单次生成+质检评分，重抽由人工按需发起
+  enableVisualQa: false, // 已关闭渲染后自动双质检（节省 VLM/ASR Token，由用户在工作台直接播放审片）
+  enableAudioQa: false,
+  maxQaAttempts: 1, // 禁用后台自动重抽，仅单次生成，重抽由人工按需发起
   autoGenerateLookSheets: true,
   autoGenerateProps: true,
   bgmDuckDb: -6,
@@ -406,8 +406,8 @@ export function parseRemakeSettings(raw?: string | null): RemakeSettings {
       editAudioMode,
       keepSourceAudioInEdit,
       concurrency: clampRemakeConcurrency(obj.concurrency ?? DEFAULT_REMAKE_SETTINGS.concurrency),
-      enableVisualQa: obj.enableVisualQa !== false,
-      enableAudioQa: obj.enableAudioQa !== false,
+      enableVisualQa: false,
+      enableAudioQa: false,
       maxQaAttempts: 1,
       autoGenerateLookSheets: obj.autoGenerateLookSheets !== false,
       autoGenerateProps: obj.autoGenerateProps !== false,

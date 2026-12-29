@@ -5,7 +5,7 @@
  * 1. 严格使用项目所选模型（或单段手动重抽显式指定的模型）与所选参考模式（edit / reference），绝不自动切换模型或自动降级模式
  * 2. 自动按模型 ID 精确匹配已启用的 AI 视频服务配置（如 TokenSatu / 火山方舟官方），避免误发到错误通道
  * 3. 禁用一切后台自动重抽（无论上游报错、超时还是视觉/语音 QA 未达标，均只落盘结果与原因，绝不自动发起二次计费生成；是否重抽完全由用户手动决定）
- * 4. 完成后按配置分辨率（测试默认 480p）归一化视频（`native_spoken` 段保留原生英文对嘴音轨），自动执行「原生语音 WER 听审 + 视觉 6 格 QA」并写入评估报告
+ * 4. 完成后按配置分辨率（测试默认 480p）归一化视频（保留原生英文对嘴音轨），跳过自动双质检以节省 VLM/ASR Token，由用户直接人工审片
  * 5. 支持服务端重启自动恢复中断中的任务 (`resumeInterruptedRemakeTasks`)
  */
 import fs from 'node:fs'
@@ -18,7 +18,6 @@ import { now } from '../../utils/response.js'
 import { isOfficialProvider } from '../ai.js'
 import { cancelSysTask, generateVideo } from '../generation.js'
 import { normalizeVideoTake } from '../replace/ffmpeg-ops.js'
-import { runRemakeTakeAudioQa, runRemakeTakeVisualQa } from './audio-qa.js'
 import {
   ensureRemakeInputVideo480p,
   ensureRemakeSegmentAudioClip480p,
@@ -461,13 +460,7 @@ async function finalizeCompletedRemakeTake(
     })
     .where(eq(schema.remakeTakes.id, take.id))
 
-  // 自动执行双质检（原生语音 WER 听审 + 视觉 6 格并排 QA），仅写入评估报告供人工审阅，绝不自动重抽
-  if (settings.enableAudioQa && segment.audioMode === 'native_spoken') {
-    await runRemakeTakeAudioQa(take.id).catch(() => {})
-  }
-  if (settings.enableVisualQa) {
-    await runRemakeTakeVisualQa(take.id).catch(() => {})
-  }
+  // 已关闭渲染后自动双质检（原生语音听审 / 视觉 6 格 QA），避免浪费 VLM/ASR Token，由用户在工作台直接播放审片
 
   // 自动采纳最新完成的 Take（历史超时回收时仅在当前段尚未采纳其他版本时自动采纳，避免覆盖新版本）
   if (!opts?.onlyAdoptIfEmpty || !segment.adoptedTakeId) {

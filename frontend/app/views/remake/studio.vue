@@ -1264,12 +1264,12 @@
                   </div>
                 </div>
 
-                <!-- 6. 折叠式渲染版本与双质检抽屉 -->
+                <!-- 6. 折叠式渲染版本抽屉 -->
                 <div class="takes-drawer">
                   <button class="drawer-toggle" @click="takesExpanded = !takesExpanded">
                     <div class="drawer-left">
                       <ChevronDown :size="15" :class="{ rotated: !takesExpanded }" />
-                      <strong>渲染版本与双质检记录 ({{ activeSegTakes.length }})</strong>
+                      <strong>渲染版本记录 ({{ activeSegTakes.length }})</strong>
                       <span v-if="!activeSegTakes.length" class="muted-text">当前仅完成拉片与提示词编译，点击上方按钮按需发起生成</span>
                     </div>
                   </button>
@@ -1284,7 +1284,6 @@
                           <span v-if="activeSeg.adopted_take_id === tk.id" class="adopted-chip">当前已采纳</span>
                         </div>
                         <div class="take-actions">
-                          <button v-if="tk.status === 'completed'" class="btn btn-ghost btn-xs" @click="handleRunTakeQa(tk.id)">跑双质检</button>
                           <button v-if="tk.status === 'completed' && activeSeg.adopted_take_id !== tk.id" class="btn btn-primary btn-xs" @click="handleAdoptTake(tk.id)">
                             采纳此版
                           </button>
@@ -1305,16 +1304,6 @@
                                 外部译制音轨（可选）
                               </button>
                             </div>
-                          </div>
-                          <div v-if="tk.audio_qa" class="qa-box" :class="tk.audio_qa.pass ? 'qa-pass' : 'qa-warn'">
-                            <div class="qa-title">原生语音听审（WER {{ Math.round(tk.audio_qa.wordOverlapScore * 100) }}%）</div>
-                            <p class="qa-line"><strong>期望：</strong>{{ tk.audio_qa.expectedText || '(无)' }}</p>
-                            <p v-if="tk.audio_qa.heardText" class="qa-line"><strong>实听：</strong>{{ tk.audio_qa.heardText }}</p>
-                            <p class="qa-sum">{{ tk.audio_qa.summary }}</p>
-                          </div>
-                          <div v-if="tk.visual_qa" class="qa-box" :class="tk.visual_qa.pass ? 'qa-pass' : 'qa-warn'">
-                            <div class="qa-title">视觉 6 格 QA：{{ tk.visual_qa.score }}/10</div>
-                            <p class="qa-sum">{{ tk.visual_qa.summary }}</p>
                           </div>
                         </div>
                       </div>
@@ -2403,17 +2392,6 @@ async function handleSetAudioChoice(takeId: number, choice: 'native' | 'external
   await remakeAPI.setTakeAudioChoice(takeId, choice)
   toast.success(choice === 'native' ? '已切换为：保留原生英文对嘴声 + BGM' : '已切换为：使用外部译制音轨')
   await loadDetail(activeEpisodeId.value)
-}
-
-async function handleRunTakeQa(takeId: number) {
-  toast.info('正在执行原生语音 WER 听审 + 视觉 6 格 QA…')
-  try {
-    await remakeAPI.runTakeQa(takeId)
-    toast.success('双质检已完成')
-    await loadDetail(activeEpisodeId.value)
-  } catch (e: any) {
-    toast.error(e?.message || '质检失败')
-  }
 }
 
 async function handleExportEpisode() {

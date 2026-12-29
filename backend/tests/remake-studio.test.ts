@@ -71,8 +71,9 @@ test('Remake model & four-tier fallback classifiers work accurately', () => {
   assert.equal(def.resolution, '480p')
   assert.equal(parseRemakeSettings(JSON.stringify({ resolution: '480P' })).resolution, '480p')
   assert.equal(parseRemakeSettings(JSON.stringify({ resolution: '720p' })).resolution, '720p')
-  assert.equal(def.enableAudioQa, true)
-  assert.equal(def.enableVisualQa, true)
+  assert.equal(def.enableAudioQa, false)
+  assert.equal(def.enableVisualQa, false)
+  assert.equal(parseRemakeSettings(JSON.stringify({ enableAudioQa: true, enableVisualQa: true })).enableVisualQa, false)
   assert.equal(slugifyAssetKey('Ocean Surfwear!', 'look'), 'ocean_surfwear')
 })
 

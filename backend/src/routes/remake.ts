@@ -17,7 +17,6 @@ import { createZipArchiveBuffer, type ZipEntryInput } from '../services/jianying
 import { parseSrt } from '../services/subtitle.js'
 import { inferAspectRatio, probeSourceVideo } from '../services/replace/ffmpeg-ops.js'
 import { streamMultipartFileToDisk } from '../services/replace/multipart-stream.js'
-import { runRemakeTakeAudioQa, runRemakeTakeVisualQa } from '../services/remake/audio-qa.js'
 import { exportRemakeEpisode } from '../services/remake/exporter.js'
 import { cancelRemakeProjectJob } from '../services/remake/job-control.js'
 import {
@@ -1347,18 +1346,12 @@ app.post('/takes/:tid/qa', async (c) => {
   const tid = Number(c.req.param('tid'))
   const [tk] = await db.select().from(schema.remakeTakes).where(eq(schema.remakeTakes.id, tid))
   if (!tk) return notFound(c, '渲染版本不存在')
-  const body = await c.req.json().catch(() => ({}))
-  const runVisual = body.visual !== false
-  const runAudio = body.audio !== false
-  const result: { visual_qa?: RemakeVisualQaReport; audio_qa?: RemakeAudioQaReport; errors: string[] } = { errors: [] }
-
-  if (runAudio) {
-    try { result.audio_qa = await runRemakeTakeAudioQa(tid) } catch (e: any) { result.errors.push(`语音QA: ${e?.message || e}`) }
-  }
-  if (runVisual) {
-    try { result.visual_qa = await runRemakeTakeVisualQa(tid) } catch (e: any) { result.errors.push(`视觉QA: ${e?.message || e}`) }
-  }
-  return success(c, result)
+  return success(c, {
+    disabled: true,
+    take_id: tid,
+    message: '复刻工作室已关闭渲染双质检以节省 Token，请直接在工作台播放审片',
+    errors: [],
+  })
 })
 
 // ─── 5. 混合音轨合成导出 & 全套资产包 ZIP 下载 ───
