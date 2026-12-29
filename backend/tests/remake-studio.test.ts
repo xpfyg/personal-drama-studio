@@ -187,8 +187,8 @@ test('Prompt compiler binds locked cross-episode Look Sheets, Scene Masters, Her
   assert.match(resHwEdit.prompt, /视频1/)
   assert.doesNotMatch(resHwEdit.prompt, /音频1/)
   assert.match(resHwEdit.prompt, /This is a special wedding gift\.\.\. prepared just for you\./)
-  assert.match(resHwEdit.prompt, /直接将开口角色的说话语言改为英文并彻底重绘嘴唇开合与下颌动作/)
-  assert.match(resHwEdit.prompt, /直接开口改说自然地道英文并同步重绘嘴型/)
+  assert.match(resHwEdit.prompt, /直接将开口角色改为自然地道英文并同步重绘嘴型/)
+  assert.match(resHwEdit.prompt, /【多人防串脸锁】/)
   assert.match(resHwEdit.prompt, /严禁重复念同一句台词/)
 
   // 切换到纯分镜复刻模式（reference）时：去掉 视频1、提示词切换为纯分镜复刻，且仅按需绑定说话人样音
@@ -767,9 +767,9 @@ test('P0-2 & P1-2: Deduplicates identical image paths, uses face-only clause for
   assert.equal(compiled.refImagePaths.length, 3)
   assert.equal(new Set(compiled.refImagePaths).size, 3)
   assert.doesNotMatch(compiled.prompt, /跨空间双场景绑定/)
-  // P1-2: Guest has imagePath=null on look -> must use face-only lock, NOT "严格锁死 @图片2 所示的跨集专属造型定妆照"
-  assert.match(compiled.prompt, /仅锁定 @图片2 欧美演员的五官面容/)
-  assert.match(compiled.prompt, /严禁带入 @图片1 参考图自带的背景环境或与本段无关的手持物/)
+  // P1-2: Guest has imagePath=null on look -> must use face-only lock, NOT locked look sheet
+  assert.match(compiled.prompt, /仅锁定 @图片2 五官面容/)
+  assert.match(compiled.prompt, /去除参考图白底边框与无关背景/)
   // Conflicting source attire neutralized in shotBeats/keyPropsSummary
   assert.doesNotMatch(compiled.prompt, /湿乱发髻|蓝灰挂脖裙|玫瑰金腕表|高马尾/)
 })
@@ -1375,10 +1375,10 @@ test('Remake edit source-audio toggle preserves 480p audio stream and switches B
   const os = await import('node:os')
   const path = await import('node:path')
 
-  // 1) Settings 默认开启保留原片 BGM 与音效，并可显式关闭切回静音输入
-  assert.equal(DEFAULT_REMAKE_SETTINGS.keepSourceAudioInEdit, true)
-  assert.equal(parseRemakeSettings(null).keepSourceAudioInEdit, true)
-  assert.equal(parseRemakeSettings(JSON.stringify({})).keepSourceAudioInEdit, true)
+  // 1) Settings 默认关闭原片 BGM/音效参考（走静音 -an 防中文串音），并可显式开启保留原片 BGM 与音效
+  assert.equal(DEFAULT_REMAKE_SETTINGS.keepSourceAudioInEdit, false)
+  assert.equal(parseRemakeSettings(null).keepSourceAudioInEdit, false)
+  assert.equal(parseRemakeSettings(JSON.stringify({})).keepSourceAudioInEdit, false)
   assert.equal(parseRemakeSettings(JSON.stringify({ keepSourceAudioInEdit: false })).keepSourceAudioInEdit, false)
   assert.equal(parseRemakeSettings(JSON.stringify({ keepSourceAudioInEdit: true })).keepSourceAudioInEdit, true)
 
@@ -1443,7 +1443,7 @@ test('Remake edit source-audio toggle preserves 480p audio stream and switches B
   assert.equal(keepVidSlot?.role, 'reference_video_with_audio')
   assert.match(keepVidSlot?.label || '', /原声视频（保留原BGM\+音效）/)
   assert.doesNotMatch(keepRes.prompt, /不要生成背景音乐|无BGM\/无配乐/)
-  assert.match(keepRes.prompt, /保留并延续 视频1 中的原片背景音乐（BGM）/)
+  assert.match(keepRes.prompt, /保留并延续 视频1 原片背景音乐（BGM）/)
   assert.match(keepRes.prompt, /彻底替换掉 视频1 中的原片中文人声对白/)
   assert.match(keepRes.prompt, /低沉紧张悬疑配乐与车间机械轰鸣声/)
 
@@ -1625,8 +1625,8 @@ test('Prompt compiler preserves diegetic holographic/virtual UI screens and tran
   assert.match(legacyHoloRes.prompt, /蓝色全息属性面板悬浮在画面中央/, 'diegetic hologram beat must NOT be stripped')
   assert.doesNotMatch(legacyHoloRes.prompt, /一切屏幕文字|系统UI文字浮窗|无任何文字/, 'must NOT order model to wipe all UI/screen text blank')
   assert.match(legacyHoloRes.prompt, /严禁擦成空白空框/)
-  assert.match(legacyHoloRes.prompt, /【剧情内虚拟影像 \/ 全息界面文字英文本土化替换】/)
-  assert.match(legacyHoloRes.prompt, /统一翻译重绘为符合本段剧情语境的清晰地道英文文字/)
+  assert.match(legacyHoloRes.prompt, /【画面中文转英文】/)
+  assert.match(legacyHoloRes.prompt, /统一翻译重绘为清晰地道的英文文字/)
 
   // 2) 新拉片分段带明确 inWorldTextReplacements 且目标语种为西班牙语 → 精准下发目标语种译文，动态切换语种
   const explicitHoloRes = buildRemakeVideoEditPrompt({
@@ -1664,7 +1664,394 @@ test('Prompt compiler preserves diegetic holographic/virtual UI screens and tran
     },
   })
 
-  assert.match(explicitHoloRes.prompt, /【剧情内虚拟影像 \/ 屏幕 \/ 标牌文字西班牙语本土化替换】/)
+  assert.match(explicitHoloRes.prompt, /【画面中文转西班牙语】/)
   assert.match(explicitHoloRes.prompt, /蓝色全息警告屏：统一以清晰西班牙语显示 "ALERTA: SALDO INSUFICIENTE · SALDO: 0"/)
-  assert.match(explicitHoloRes.prompt, /西班牙语文字/)
+  assert.match(explicitHoloRes.prompt, /严禁留汉字或擦成空白空框/)
+
+  // 3) HappyWan 精炼度与权重置顶校验：即使上游喂入超长服饰/6段冗长分镜/多道具，编出的 edit 提示词必须紧凑高密度（< 950 字），
+  //    【去字幕】与【画面中文转英文】必须位于前 260 字内，且彻底剔除 originalLocator 中误注入的“欧美/冰蓝眼眸”污染词
+  const denseRes = buildRemakeVideoEditPrompt({
+    model: 'happywan',
+    referenceMode: 'edit',
+    aspectRatio: '16:9',
+    targetLanguage: 'English',
+    targetLocale: '欧美写实电影质感短剧',
+    sceneStyle: '',
+    episodeGenreAndTone: '废土生存题材，整体氛围压抑紧迫，带有底层求生的焦虑感与发现金手指后的短暂兴奋，最终回归疲惫现实感',
+    segmentIndex: 12,
+    startSec: 112.0,
+    endSec: 123.5,
+    durationSec: 11.5,
+    audioMode: 'native_spoken',
+    sourceSilentClipPath: 'static/remake/13/ep_22/segments/seg12_silent.mp4',
+    keepSourceAudioInEdit: false,
+    characters: [
+      {
+        characterId: 1,
+        charKey: 'silas',
+        name: 'Silas',
+        lookId: 'daily_jacket',
+        lookAsset: {
+          lookId: 'daily_jacket',
+          label: '游民区日常工装',
+          sceneTags: ['dorm'],
+          outfitDesc: '做旧磨损棕色翻领皮夹克，内搭脏污浅灰色翻领衬衫，深色多口袋工装裤，棕色旧皮靴，左手腕佩戴黑色金属身份手环，衣物带有明显油污与磨损痕迹',
+          imagePath: 'static/silas_daily.png',
+          createdInEpisodeNo: 1,
+          updatedAt: '2026-12-28T00:00:00Z',
+        },
+        imagePath: 'static/silas_daily.png',
+        voiceSamplePath: null,
+        originalLocator: '欧美年轻男性，黑色短发，冰蓝眼眸，左眉骨有细微旧疤，穿做旧磨损棕色翻领皮夹克，内搭脏污浅灰色翻领衬衫',
+      },
+      {
+        characterId: 2,
+        charKey: 'mara',
+        name: 'Mara',
+        lookId: 'medic_coat',
+        lookAsset: {
+          lookId: 'medic_coat',
+          label: '诊所白大褂',
+          sceneTags: ['dorm'],
+          outfitDesc: '泛黄旧白大褂配深灰工装内搭',
+          imagePath: 'static/mara_coat.png',
+          createdInEpisodeNo: 1,
+          updatedAt: '2026-12-28T00:00:00Z',
+        },
+        imagePath: 'static/mara_coat.png',
+        voiceSamplePath: null,
+        originalLocator: '画面右侧穿旧白大褂的女医生',
+      },
+    ],
+    scenes: [{ sceneId: 1, sceneKey: 'dorm', name: '游民区单人宿舍', lightingMood: '暖黄昏暗壁灯', masterImagePath: 'static/dorm.png' }],
+    props: [
+      { propId: 1, propKey: 'tools', name: '制弹工具组', category: 'prop', description: '', masterImagePath: 'static/tools.png', stateNotes: '留在工作台上带有油污' },
+      { propId: 2, propKey: 'clock', name: '复古双铃闹钟', category: 'prop', description: '', masterImagePath: 'static/clock.png', stateNotes: '放在角落持续计时' },
+    ],
+    dialogueLines: [
+      { id: 1, startSec: 112.0, endSec: 114.9, speaker: 'silas', mode: 'os', visibility: 'offscreen', visibleSpeakerCharId: null, sourceText: '看看面板。', targetText: 'Check the panel.', isochronicText: 'Check the panel.', emotion: '疲惫' },
+      { id: 2, startSec: 115.1, endSec: 118.0, speaker: 'silas', mode: 'spoken', visibility: 'onscreen', visibleSpeakerCharId: 1, sourceText: '最多每天造十五发。', targetText: 'Fifteen bullets a day.', isochronicText: 'At most... fifteen bullets a day.', emotion: '专注盘算' },
+      { id: 3, startSec: 118.2, endSec: 121.0, speaker: 'mara', mode: 'spoken', visibility: 'onscreen', visibleSpeakerCharId: 2, sourceText: '小心点。', targetText: 'Be careful.', isochronicText: 'Be careful out there.', emotion: '担忧' },
+    ],
+    directorPlan: {
+      isUnmannedShot: false,
+      shotBeats: [
+        '[0.0-1.6s] 中近景侧后方：Silas坐在工作台前抬起左手看向身份手环，背景墙上挂着工具，工作台角落闹钟与制弹工具隐约可见，他神情疲惫专注',
+        '[1.6-3.8s] 特写：蓝色全息属性面板悬浮在画面中央，显示Silas的姓名、状态、天赋与技能信息，面板冷光照亮周围昏暗空间',
+        '[3.8-5.8s] 近景正面：Silas坐在金属墙前右手比划计数眼神冷静盘算',
+        '[5.8-7.4s] 近景正面：Mara站在右侧担忧提醒他不要过度透支精力',
+        '[7.4-9.5s] 全景侧拍：两人走向摆着闹钟与成排子弹的木质工作台',
+        '[9.5-11.5s] 中景侧后方：Silas坐下低头看向工作台神情倦怠',
+      ],
+      sfxBeats: [
+        '[0.2s] 手环全息投影启动的轻微电子嗡鸣与蓝光展开的细碎电流声',
+        '[1.8s] 蓝色全息面板持续的低频能量嗡鸣与界面刷新声',
+        '[8.8s] 旧皮靴踩在金属地板上的沉闷脚步声与夹克衣料摩擦声',
+        '[10.5s] 木凳轻微挪动的吱呀声',
+      ],
+      nonSpeechMouthEvents: [{ t: '11.2s', character: 'Silas', action: '疲惫轻呼气' }],
+      visualToneShifts: '暖黄昏暗',
+      audioAtmosphere: '封闭金属宿舍低沉环境底噪',
+      keyPropsSummary: '工作台制弹工具组、复古闹钟、黑色金属身份手环',
+      chineseTextToErase: '底部中文字幕',
+      actionSummary: 'Silas 查看蓝色属性面板并与 Mara 核对制弹数量',
+    },
+  })
+
+  assert.ok(denseRes.prompt.length < 950, `expected concise HappyWan edit prompt < 950 chars, got ${denseRes.prompt.length}`)
+  const subIdx = denseRes.prompt.indexOf('【去字幕】')
+  const uiIdx = denseRes.prompt.indexOf('【画面中文转英文】')
+  assert.ok(subIdx > 0 && subIdx < 160, `【去字幕】 must be front-loaded in top 160 chars (at ${subIdx})`)
+  assert.ok(uiIdx > subIdx && uiIdx < 260, `【画面中文转英文】 must be front-loaded in top 260 chars (at ${uiIdx})`)
+  assert.match(denseRes.prompt, /人物1【Silas】→ 图1/)
+  assert.match(denseRes.prompt, /人物2【Mara】→ 图2/)
+  assert.match(denseRes.prompt, /【多人防串脸锁】/)
+  assert.doesNotMatch(denseRes.prompt, /替换 视频1 中「[^」]*欧美|冰蓝眼眸/, 'source locator must not carry target Western traits')
+  assert.doesNotMatch(denseRes.prompt, /内搭脏污浅灰色翻领衬衫，深色多口袋工装裤/, 'locked look sheet should not repeat verbose outfit wall')
+})
+
+test('Remake watcher timeout does not penalize local queue wait time and starts active clock only after leaving queued stage', async () => {
+  const {
+    evaluateRemakeTakeTimeout,
+    TAKE_ACTIVE_TIMEOUT_MS,
+    TAKE_QUEUE_MAX_WAIT_MS,
+  } = await import('../src/services/remake/runner.js')
+
+  assert.equal(TAKE_ACTIVE_TIMEOUT_MS, 30 * 60 * 1000)
+  assert.ok(TAKE_QUEUE_MAX_WAIT_MS >= 60 * 60 * 1000)
+
+  const t0 = 1_700_000_000_000
+  const min = 60 * 1000
+
+  // 1) 在本地并发池排队 45 分钟（远超原 25 分钟上限）仍绝不误报超时，且 activeStartedMs 保持 null
+  const q45 = evaluateRemakeTakeTimeout({ watchStartedMs: t0, activeStartedMs: null }, 'queued', t0 + 45 * min)
+  assert.equal(q45.timedOut, false)
+  assert.equal(q45.nextActiveStartedMs, null)
+
+  // 2) 第 45 分钟离开队列进入 submitting -> 此时才开启上游执行计时器
+  const startActive = evaluateRemakeTakeTimeout({ watchStartedMs: t0, activeStartedMs: null }, 'submitting', t0 + 45 * min)
+  assert.equal(startActive.timedOut, false)
+  assert.equal(startActive.nextActiveStartedMs, t0 + 45 * min)
+
+  // 3) 上游已执行 29 分钟（总耗时已 74 分钟）仍不超时
+  const run29 = evaluateRemakeTakeTimeout(
+    { watchStartedMs: t0, activeStartedMs: startActive.nextActiveStartedMs },
+    'polling',
+    t0 + (45 + 29) * min,
+  )
+  assert.equal(run29.timedOut, false)
+
+  // 4) 真正提交中转站执行满 30 分钟仍无返回 -> 精准触发上游超时
+  const run30 = evaluateRemakeTakeTimeout(
+    { watchStartedMs: t0, activeStartedMs: startActive.nextActiveStartedMs },
+    'polling',
+    t0 + (45 + 30) * min,
+  )
+  assert.equal(run30.timedOut, true)
+  assert.match(run30.reason || '', /上游视频生成超时/)
+
+  // 5) 极端兜底：本地排队超过 6 小时触发队列等待超时
+  const qOver = evaluateRemakeTakeTimeout({ watchStartedMs: t0, activeStartedMs: null }, 'queued', t0 + 361 * min)
+  assert.equal(qOver.timedOut, true)
+  assert.match(qOver.reason || '', /本地并发队列等待超时/)
+})
+
+test('Remake CLI agent view strips all render QA fields and produces missing/ready confirmation render_summary', async () => {
+  const {
+    buildRemakeEpisodeRenderSummary,
+    sanitizeRemakeDetailForAgent,
+    sanitizeRemakeTakeForAgent,
+  } = await import('../src/services/remake/agent-view.js')
+
+  const rawTake1 = {
+    id: 101,
+    segment_id: 11,
+    status: 'completed',
+    norm_video_path: 'static/remake/13/ep_22/takes/take_101_norm.mp4',
+    raw_video_path: 'static/remake/13/ep_22/takes/take_101_raw.mp4',
+    visual_qa: { pass: false, score: 42, issues: ['中文字幕残留'], retryHint: '请重抽并移除字幕' },
+    audio_qa: { pass: false, wordOverlapScore: 0.35, retryHint: '发音偏慢' },
+    error_msg: null,
+  }
+  const rawTake2Failed = {
+    id: 102,
+    segment_id: 12,
+    status: 'failed',
+    norm_video_path: null,
+    raw_video_path: null,
+    visual_qa: null,
+    audio_qa: null,
+    error_msg: '上游视频生成超时',
+  }
+
+  // 1) 单条 Take 彻底剔除所有质检字段
+  const cleanedTake = sanitizeRemakeTakeForAgent(rawTake1)
+  assert.equal('visual_qa' in cleanedTake, false)
+  assert.equal('audio_qa' in cleanedTake, false)
+  assert.doesNotMatch(JSON.stringify(cleanedTake), /visual_qa|audio_qa|retryHint|中文字幕残留|发音偏慢/)
+  assert.equal(cleanedTake.status, 'completed')
+
+  // 2) 有缺失/失败片段时，详情视图脱敏并输出缺失段号、segment_id、失败原因与人工确认指引
+  const partialDetail = sanitizeRemakeDetailForAgent(13, {
+    active_episode: { id: 22, episode_no: 2, export_path: null },
+    segments: [
+      { id: 11, segment_index: 1, adopted_take_id: 101 },
+      { id: 12, segment_index: 2, adopted_take_id: null },
+      { id: 13, segment_index: 3, adopted_take_id: null },
+    ],
+    takes: [rawTake2Failed, rawTake1],
+  })
+  assert.doesNotMatch(JSON.stringify(partialDetail), /visual_qa|audio_qa|retryHint|中文字幕残留/)
+  assert.equal(partialDetail.render_summary.total_segments, 3)
+  assert.equal(partialDetail.render_summary.completed_segments, 1)
+  assert.deepEqual(partialDetail.render_summary.missing_segment_indices, [2, 3])
+  assert.deepEqual(partialDetail.render_summary.missing_segment_ids, [12, 13])
+  assert.equal(partialDetail.render_summary.failed_segments.length, 1)
+  assert.equal(partialDetail.render_summary.failed_segments[0].segment_index, 2)
+  assert.equal(partialDetail.render_summary.failed_segments[0].error_msg, '上游视频生成超时')
+  assert.equal(partialDetail.render_summary.all_segments_ready, false)
+  assert.equal(partialDetail.render_summary.qa_hidden_from_agent, true)
+  assert.equal(partialDetail.render_summary.requires_user_confirmation, true)
+  assert.match(partialDetail.render_summary.next_step_for_agent, /缺失\/未完成片段.*第 2、3 段/)
+  assert.match(partialDetail.render_summary.next_step_for_agent, /严禁 Agent 自行补抽或重抽/)
+
+  // 3) 全部片段渲染完成但未导出时，all_segments_ready=true，强制引导用户去工作台审片重抽并确认是否合成
+  const readySummary = buildRemakeEpisodeRenderSummary(13, {
+    active_episode: { id: 22, episode_no: 2, export_path: null },
+    segments: [
+      { id: 11, segment_index: 1, adopted_take_id: 101 },
+      { id: 12, segment_index: 2, adopted_take_id: 103 },
+    ],
+    takes: [
+      rawTake1,
+      { id: 103, segment_id: 12, status: 'completed', norm_video_path: 'static/take_103.mp4' },
+    ],
+  })
+  assert.equal(readySummary.all_segments_ready, true)
+  assert.equal(readySummary.export_ready, true)
+  assert.equal(readySummary.exported, false)
+  assert.equal(readySummary.studio_url, '/remake/13')
+  assert.match(readySummary.next_step_for_agent, /严禁未经确认自动执行 export/)
+  assert.match(readySummary.next_step_for_agent, /引导用户打开工作台 \/remake\/13 亲自审看/)
+  assert.match(readySummary.next_step_for_agent, /确认.*合成导出最终成片/)
+})
+
+test('Remake dubbed reference video pipeline muxes English audio onto source video, cuts 480p dubbed edit clips, and emits dubbed lip-sync prompt', async () => {
+  const fsp = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'huobao-remake-dubbed-ref-'))
+
+  try {
+    const {
+      cutEditClipWithDubbedAudio480p,
+      muxEpisodeDubbedVideo,
+    } = await import('../src/services/remake/series-bible.js')
+    const { probeSourceVideo, runFfmpegArgs } = await import('../src/services/replace/ffmpeg-ops.js')
+    const { DEFAULT_REMAKE_SETTINGS, parseRemakeSettings } = await import('../src/services/remake/types.js')
+    const { buildRemakeVideoEditPrompt } = await import('../src/services/remake/prompt-builder.js')
+
+    // 1) 默认配置采用 dubbed（译制英文有声参考），且与旧 keepSourceAudioInEdit 完全兼容
+    assert.equal(DEFAULT_REMAKE_SETTINGS.editAudioMode, 'dubbed')
+    assert.equal(DEFAULT_REMAKE_SETTINGS.keepSourceAudioInEdit, false)
+    assert.equal(parseRemakeSettings(null).editAudioMode, 'dubbed')
+    assert.equal(parseRemakeSettings(JSON.stringify({ keepSourceAudioInEdit: true })).editAudioMode, 'source')
+    assert.equal(parseRemakeSettings(JSON.stringify({ editAudioMode: 'silent' })).editAudioMode, 'silent')
+    assert.equal(parseRemakeSettings(JSON.stringify({ editAudioMode: 'dubbed' })).keepSourceAudioInEdit, false)
+
+    // 2) 生成 1080x1920 带 440Hz“原片音频”的模拟原片 + 880Hz“DramaDub 英文混音”MP3，验证整集换音轨与 480p 分段切片
+    const srcMp4 = path.join(tmpDir, 'source_zh.mp4')
+    const dubMp3 = path.join(tmpDir, 'dubbed_en.mp3')
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-f', 'lavfi', '-i', 'color=c=navy:s=1080x1920:r=25:d=2.0',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-shortest',
+      srcMp4,
+    ])
+    await runFfmpegArgs([
+      '-y', '-hide_banner',
+      '-f', 'lavfi', '-i', 'sine=frequency=880:duration=1.6',
+      '-c:a', 'libmp3lame', '-b:a', '128k',
+      dubMp3,
+    ])
+
+    // 2a) 整集替换音轨（-c:v copy 无损视频，短于原片时自动补齐音频时长不截断原片）
+    const dubbedFullMp4 = path.join(tmpDir, 'source_dubbed.mp4')
+    await muxEpisodeDubbedVideo(srcMp4, dubMp3, dubbedFullMp4, 2.0)
+    const fullProbe = await probeSourceVideo(dubbedFullMp4)
+    assert.equal(fullProbe.width, 1080)
+    assert.equal(fullProbe.height, 1920)
+    assert.equal(fullProbe.hasAudio, true)
+    assert.ok(fullProbe.durationSec >= 1.9, `expected full dubbed video >= 1.9s, got ${fullProbe.durationSec}`)
+
+    // 2b) 480p 英文有声参考分段切片（seg01_dubbed.mp4）
+    const segDubbedMp4 = path.join(tmpDir, 'seg01_dubbed.mp4')
+    await cutEditClipWithDubbedAudio480p(srcMp4, dubMp3, 0.2, 1.4, segDubbedMp4, 1080, 1920)
+    const segProbe = await probeSourceVideo(segDubbedMp4)
+    assert.equal(segProbe.width, 480)
+    assert.equal(segProbe.height, 854)
+    assert.equal(segProbe.hasAudio, true)
+
+    // 3) 提示词编译：editAudioSource='dubbed' 时，槽位标记为 reference_video_dubbed，明确沿用 视频1 中的英语人声/音色/BGM 并精准对嘴
+    const compiledDubbed = buildRemakeVideoEditPrompt({
+      model: 'happywan',
+      referenceMode: 'edit',
+      aspectRatio: '9:16',
+      targetLanguage: 'English',
+      targetLocale: '欧美写实电影质感短剧',
+      sceneStyle: '',
+      episodeGenreAndTone: '废土生存',
+      segmentIndex: 1,
+      startSec: 0,
+      endSec: 6.0,
+      durationSec: 6.0,
+      audioMode: 'native_spoken',
+      sourceSilentClipPath: 'static/remake/13/ep_22/segments/seg01_dubbed.mp4',
+      editAudioSource: 'dubbed',
+      characters: [
+        {
+          characterId: 1,
+          charKey: 'silas',
+          name: 'Silas',
+          lookId: 'daily',
+          lookAsset: {
+            lookId: 'daily',
+            label: '工装夹克',
+            sceneTags: ['dorm'],
+            outfitDesc: '棕色旧夹克',
+            imagePath: 'static/silas.png',
+            createdInEpisodeNo: 1,
+            updatedAt: '2026-12-29T00:00:00Z',
+          },
+          imagePath: 'static/silas.png',
+          voiceSamplePath: null,
+          originalLocator: '穿工装夹克的男主',
+        },
+      ],
+      scenes: [{ sceneId: 1, sceneKey: 'dorm', name: '宿舍', lightingMood: '昏暗', masterImagePath: 'static/dorm.png' }],
+      props: [],
+      dialogueLines: [
+        {
+          id: 1,
+          startSec: 0.5,
+          endSec: 3.5,
+          speaker: 'Silas',
+          mode: 'spoken',
+          visibility: 'onscreen',
+          visibleSpeakerCharId: 1,
+          sourceText: '我们走吧。',
+          targetText: 'Let us get out of here.',
+          isochronicText: 'Let us get out of here.',
+          emotion: '紧迫',
+        },
+      ],
+      directorPlan: {
+        isUnmannedShot: false,
+        shotBeats: ['[0.0-6.0s] 近景：Silas 抬头说话'],
+        sfxBeats: [],
+        nonSpeechMouthEvents: [],
+        visualToneShifts: '',
+        audioAtmosphere: '低沉环境声',
+        keyPropsSummary: '',
+        chineseTextToErase: '底部中文字幕',
+        actionSummary: 'Silas 提醒离开',
+      },
+    })
+
+    const vidSlot = compiledDubbed.inputs.find(i => i.kind === 'video')
+    assert.equal(vidSlot?.role, 'reference_video_dubbed')
+    assert.match(vidSlot?.label || '', /译制有声底片/)
+    assert.match(compiledDubbed.prompt, /视频1 音轨已提前替换为目标英文人声配音/)
+    assert.match(compiledDubbed.prompt, /完整沿用 视频1 的角色音色/)
+    assert.match(compiledDubbed.prompt, /严格按 视频1 中的英文人声同步重绘开口角色嘴型/)
+    assert.doesNotMatch(compiledDubbed.prompt, /静音输入 -an|彻底替换掉 视频1 中的原片中文人声/)
+
+    // 4) 无正脸对白（OS/画外音段）同样完整保留 视频1 中的英语画外音/旁白与 BGM
+    const compiledOs = buildRemakeVideoEditPrompt({
+      model: 'happywan',
+      referenceMode: 'edit',
+      aspectRatio: '9:16',
+      targetLanguage: 'English',
+      targetLocale: '欧美写实电影质感短剧',
+      sceneStyle: '',
+      episodeGenreAndTone: '废土生存',
+      segmentIndex: 2,
+      startSec: 6.0,
+      endSec: 12.0,
+      durationSec: 6.0,
+      audioMode: 'external_dub_os',
+      sourceSilentClipPath: 'static/remake/13/ep_22/segments/seg02_dubbed.mp4',
+      editAudioSource: 'dubbed',
+      characters: [],
+      scenes: [],
+      props: [],
+      dialogueLines: [],
+      directorPlan: null,
+    })
+    assert.match(compiledOs.prompt, /完整保留并延续 视频1 音轨中的英文画外音\/旁白/)
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
 })

@@ -39,15 +39,17 @@
           <option value="edit">视频编辑 (edit)</option>
           <option value="reference">纯分镜复刻 (reference)</option>
         </select>
-        <label
+        <select
           v-if="projRefMode === 'edit'"
-          class="ctrl-toggle"
-          :class="{ active: projKeepSourceAudio }"
-          title="开启：视频编辑输入保留原片音轨（保留原片BGM与物理音效，由模型替换中文人声）；关闭：静音输入（-an），强防原片中文串音"
+          v-model="projEditAudioMode"
+          class="h-select compact"
+          title="视频编辑输入参考视频的音轨策略（推荐「译制英文有声」：先用 DramaDub 替换原片为英语人声+原BGM/音效，再带英文有声参考换人物对嘴，0中文串音且全集锁音色）"
+          @change="saveProjectSettings"
         >
-          <input v-model="projKeepSourceAudio" type="checkbox" @change="saveProjectSettings" />
-          <span>保留原BGM/音效</span>
-        </label>
+          <option value="dubbed">译制英文有声（推荐·锁音色+保BGM）</option>
+          <option value="silent">静音输入 (-an)</option>
+          <option value="source">原片中文音轨（易串中文）</option>
+        </select>
         <select v-model="projResolution" class="h-select compact" title="视频生成分辨率（测试默认 480p）" @change="saveProjectSettings">
           <option value="480p">480p（测试）</option>
           <option value="720p">720p（高清）</option>
@@ -186,8 +188,34 @@
           <section v-if="activeTab === 'ingest'" class="stage-panel">
             <div class="ingest-grid">
               <div class="panel-card">
-                <h3>原片信息 · 第 {{ ep.episode_no }} 集</h3>
-                <video v-if="ep.source_video_path" :src="remakeMediaUrl(ep.source_video_path)" controls class="preview-video" />
+                <div class="box-head" style="margin-bottom: 8px">
+                  <h3 style="margin: 0">原片信息 · 第 {{ ep.episode_no }} 集</h3>
+                  <div v-if="ep.dubbed_video_path" class="seg-mini-switch">
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      :class="ingestPreviewMode === 'dubbed' ? 'btn-primary' : 'btn-ghost'"
+                      @click="ingestPreviewMode = 'dubbed'"
+                    >
+                      英文有声底片（已换音轨）
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      :class="ingestPreviewMode === 'source' ? 'btn-primary' : 'btn-ghost'"
+                      @click="ingestPreviewMode = 'source'"
+                    >
+                      中文原片
+                    </button>
+                  </div>
+                </div>
+                <video
+                  v-if="ingestPreviewVideoPath"
+                  :key="ingestPreviewVideoPath"
+                  :src="remakeMediaUrl(ingestPreviewVideoPath)"
+                  controls
+                  class="preview-video"
+                />
                 <div class="meta-row">
                   <span>时长：<strong>{{ ep.duration_sec ? `${ep.duration_sec.toFixed(2)}s` : '-' }}</strong></span>
                   <span>分辨率：<strong>{{ ep.width || '-' }}×{{ ep.height || '-' }}</strong></span>
@@ -266,12 +294,12 @@
 
                 <div class="audio-status">
                   <div class="a-row">
-                    <span>外部译制音轨（{{ projAudioStrategy === 'native_all' ? '暂不用 · 可选' : 'OS/外配导出' }}）：</span>
-                    <strong :class="{ ok: ep.dubbed_audio_path }">{{ ep.dubbed_audio_path ? '已就绪' : (projAudioStrategy === 'native_all' ? '暂不用（默认原生对嘴）' : '拉片可自动听写原片') }}</strong>
+                    <span>译制英文混音轨（英文人声 + 原BGM/音效）：</span>
+                    <strong :class="{ ok: ep.dubbed_audio_path }">{{ ep.dubbed_audio_path ? '已就绪' : '待译制（点下方按钮一键换音轨）' }}</strong>
                   </div>
                   <div class="a-row">
-                    <span>原片去人声 BGM 轨（与原生对嘴混音）：</span>
-                    <strong :class="{ ok: ep.bgm_audio_path }">{{ ep.bgm_audio_path ? '已就绪' : '可选上传' }}</strong>
+                    <span>英文有声底片（替换原片音轨用于拆镜参考）：</span>
+                    <strong :class="{ ok: ep.dubbed_video_path }">{{ ep.dubbed_video_path ? '已合成 · 拆镜自动使用' : '译制完成后自动合成' }}</strong>
                   </div>
                   <div class="a-row">
                     <span>对齐字幕台词：</span>
@@ -282,7 +310,7 @@
                 <div class="action-row">
                   <button class="btn btn-primary" :disabled="isJobRunning" @click="handleRunDub">
                     <AudioWaveform :size="14" />
-                    一键 DramaDub 自动配音译制
+                    1. 一键 DramaDub 译制并替换原片英文音轨
                   </button>
                 </div>
 
@@ -841,7 +869,9 @@
                     <span class="slot-count-pill">
                       {{ activeImageSlots.length }} 张参考图 · {{
                         activeVideoSlot
-                          ? (activeVideoSlot.role === 'reference_video_with_audio' ? '1 段 480p 原声视频（含BGM/音效）' : '1 段 480p 静音视频')
+                          ? (activeVideoSlot.role === 'reference_video_dubbed'
+                            ? '1 段 480p 英文有声底片（已换英语+原BGM/音效）'
+                            : (activeVideoSlot.role === 'reference_video_with_audio' ? '1 段 480p 原声视频（含BGM/音效）' : '1 段 480p 静音视频'))
                           : '无参考视频'
                       }} · {{ activeAudioSlots.length }} 条样音
                     </span>
@@ -883,7 +913,11 @@
                       <div class="slot-card-top">
                         <span class="slot-tag-badge vid">{{ activeVideoSlot.tag }}</span>
                         <span class="slot-role-pill role-video">
-                          {{ activeVideoSlot.role === 'reference_video_with_audio' ? '原声视频 · 含BGM/音效' : '静音视频 -an' }}
+                          {{
+                            activeVideoSlot.role === 'reference_video_dubbed'
+                              ? '英文有声底片 · 锁音色+原BGM'
+                              : (activeVideoSlot.role === 'reference_video_with_audio' ? '原声视频 · 含BGM/音效' : '静音视频 -an')
+                          }}
                         </span>
                       </div>
                       <div class="slot-thumb video-slot-preview" @click="scrollToSourcePlayer">
@@ -946,7 +980,13 @@
                   <div ref="sourcePlayerCardRef" class="seg-box media-card">
                     <div class="box-head">
                       <span class="box-lbl">
-                        {{ activeSourceHasAudio ? '原片 480p 原声切片（保留原BGM/音效）与 3×3 分镜拼图' : '原片 480p 静音切片（-an）与 3×3 分镜拼图' }}
+                        {{
+                          activeSourceAudioKind === 'dubbed'
+                            ? '原片 480p 英文有声切片（已换英语人声+原BGM/音效）与 3×3 分镜拼图'
+                            : (activeSourceAudioKind === 'source'
+                              ? '原片 480p 原声切片（保留原BGM/音效）与 3×3 分镜拼图'
+                              : '原片 480p 静音切片（-an）与 3×3 分镜拼图')
+                        }}
                       </span>
                       <button
                         v-if="activeSeg.contact_sheet_path"
@@ -967,7 +1007,11 @@
                           class="seg-video-compact"
                         />
                         <span class="media-cap">
-                          {{ activeSourceHasAudio ? '原声输入 · 含原BGM与音效' : '静音原片 (-an)' }} ({{ activeSeg.duration_sec.toFixed(1) }}s)
+                          {{
+                            activeSourceAudioKind === 'dubbed'
+                              ? '英文有声底片 · 已换英语人声+原BGM'
+                              : (activeSourceAudioKind === 'source' ? '原声输入 · 含原BGM与音效' : '静音原片 (-an)')
+                          }} ({{ activeSeg.duration_sec.toFixed(1) }}s)
                         </span>
                       </div>
                       <div
@@ -1438,7 +1482,8 @@ const sourcePlayerCardRef = ref<HTMLElement | null>(null)
 const projDirectorModel = ref('seed-2-2-turbo-261215')
 const projModel = ref('happywan')
 const projRefMode = ref<'edit' | 'reference'>('edit')
-const projKeepSourceAudio = ref<boolean>(true)
+const projEditAudioMode = ref<'dubbed' | 'silent' | 'source'>('dubbed')
+const ingestPreviewMode = ref<'dubbed' | 'source'>('dubbed')
 const projResolution = ref<'480p' | '720p' | '1080p'>('480p')
 const projAudioStrategy = ref<'hybrid_native_spoken' | 'native_all' | 'external_dub_all'>('native_all')
 const projConcurrency = ref<number>(4)
@@ -1595,7 +1640,18 @@ const activeCompiledInputs = computed<CompiledRemakeSlotInput[]>(() => activeSeg
 const activeImageSlots = computed(() => activeCompiledInputs.value.filter(i => i.kind === 'image'))
 const activeVideoSlot = computed(() => activeCompiledInputs.value.find(i => i.kind === 'video') || null)
 const activeSourcePreviewPath = computed(() => activeVideoSlot.value?.path || activeSeg.value?.source_clip_path || null)
-const activeSourceHasAudio = computed(() => activeVideoSlot.value?.role === 'reference_video_with_audio')
+const activeSourceAudioKind = computed<'dubbed' | 'source' | 'silent'>(() => {
+  if (activeVideoSlot.value?.role === 'reference_video_dubbed') return 'dubbed'
+  if (activeVideoSlot.value?.role === 'reference_video_with_audio') return 'source'
+  return 'silent'
+})
+const ingestPreviewVideoPath = computed(() => {
+  if (!ep.value) return null
+  if (ingestPreviewMode.value === 'dubbed' && ep.value.dubbed_video_path) {
+    return ep.value.dubbed_video_path
+  }
+  return ep.value.source_video_path
+})
 const activeAudioSlots = computed(() => activeCompiledInputs.value.filter(i => i.kind === 'audio'))
 const activeMissingAssets = computed<RemakeMissingAssetWarning[]>(() => activeSeg.value?.compiled_inputs?.missingAssets || [])
 
@@ -1687,6 +1743,7 @@ function slotRoleLabel(role: CompiledRemakeSlotInput['role']): string {
   if (role === 'character_base') return '基础演员'
   if (role === 'scene_master') return '场景母版'
   if (role === 'prop_master') return '核心道具'
+  if (role === 'reference_video_dubbed') return '英文有声底片'
   if (role === 'reference_video_with_audio') return '原声原片'
   if (role === 'reference_video_silent') return '静音原片'
   return '角色样音'
@@ -1696,7 +1753,7 @@ function slotRoleClass(role: CompiledRemakeSlotInput['role']): string {
   if (role === 'character_look' || role === 'character_base') return 'role-char'
   if (role === 'scene_master') return 'role-scene'
   if (role === 'prop_master') return 'role-prop'
-  if (role === 'reference_video_silent' || role === 'reference_video_with_audio') return 'role-video'
+  if (role === 'reference_video_silent' || role === 'reference_video_with_audio' || role === 'reference_video_dubbed') return 'role-video'
   return 'role-audio'
 }
 
@@ -1810,7 +1867,8 @@ async function loadDetail(epId?: number | null) {
     projDirectorModel.value = res.project.director_model || 'seed-2-2-turbo-261215'
     projModel.value = res.project.video_model
     projRefMode.value = res.project.settings?.referenceMode || 'edit'
-    projKeepSourceAudio.value = res.project.settings?.keepSourceAudioInEdit !== false
+    projEditAudioMode.value = res.project.settings?.editAudioMode
+      || (res.project.settings?.keepSourceAudioInEdit === true ? 'source' : 'dubbed')
     projResolution.value = res.project.settings?.resolution || '480p'
     projAudioStrategy.value = res.project.audio_strategy
     projConcurrency.value = Math.min(4, Math.max(1, Number(res.project.settings?.concurrency || 4)))
@@ -1849,12 +1907,13 @@ async function saveProjectSettings() {
   if (!detail.value) return
   try {
     const prev = detail.value.project
-    const prevKeepAudio = prev.settings?.keepSourceAudioInEdit !== false
+    const prevEditAudio = prev.settings?.editAudioMode
+      || (prev.settings?.keepSourceAudioInEdit === true ? 'source' : 'dubbed')
     const modeChanged =
       projModel.value !== prev.video_model
       || projAudioStrategy.value !== prev.audio_strategy
       || projRefMode.value !== (prev.settings?.referenceMode || 'edit')
-      || projKeepSourceAudio.value !== prevKeepAudio
+      || projEditAudioMode.value !== prevEditAudio
     const safeConcurrency = Math.min(4, Math.max(1, Math.floor(Number(projConcurrency.value) || 4)))
     projConcurrency.value = safeConcurrency
     await remakeAPI.update(projectId.value, {
@@ -1866,13 +1925,17 @@ async function saveProjectSettings() {
       settings: {
         resolution: projResolution.value,
         referenceMode: projRefMode.value,
-        keepSourceAudioInEdit: projKeepSourceAudio.value,
+        editAudioMode: projEditAudioMode.value,
+        keepSourceAudioInEdit: projEditAudioMode.value === 'source',
         concurrency: safeConcurrency,
       },
     })
+    const editAudioLabel = projEditAudioMode.value === 'dubbed'
+      ? '译制英文有声底片'
+      : (projEditAudioMode.value === 'source' ? '原片中文音轨' : '静音 -an 输入')
     toast.success(
       modeChanged
-        ? `已同步重编译全剧提示词与切片（${projKeepSourceAudio.value ? '保留原BGM/音效' : '静音 -an 输入'}）`
+        ? `已同步重编译全剧提示词与切片（${editAudioLabel}）`
         : `项目配置已保存（并发 ${safeConcurrency} 路 · ${projResolution.value}）`,
     )
     await loadDetail(activeEpisodeId.value)
@@ -3190,6 +3253,7 @@ onBeforeUnmount(() => stopPolling())
 .modal-box h3 { margin: 0 0 14px; font-size: 16px; }
 .form-col { display: flex; flex-direction: column; gap: 10px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.seg-mini-switch { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 @media (max-width: 1180px) {
   .ingest-grid, .export-grid, .seg-evidence-grid, .mem-premise-row { grid-template-columns: 1fr; }

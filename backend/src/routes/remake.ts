@@ -28,6 +28,7 @@ import {
 import {
   analyzeRemakeEpisode,
   deriveRemakeSegmentAudioMode,
+  ensureRemakeEpisodeDubbedVideo,
   generateRemakeCharacterLookSheet,
   generateRemakePropMaster,
   generateRemakeSceneMaster,
@@ -102,12 +103,15 @@ function formatProject(row: typeof schema.remakeProjects.$inferSelect) {
 function formatEpisode(ep: typeof schema.remakeEpisodes.$inferSelect) {
   const firstFrameRel = `static/remake/${ep.projectId}/ep_${ep.id}/source_first_frame.jpg`
   const firstFramePath = fs.existsSync(toAbsPath(firstFrameRel)) ? firstFrameRel : ep.posterPath
+  const dubbedVideoRel = `static/remake/${ep.projectId}/ep_${ep.id}/dub/source_dubbed.mp4`
+  const dubbedVideoPath = fs.existsSync(toAbsPath(dubbedVideoRel)) ? dubbedVideoRel : null
   return {
     id: ep.id,
     project_id: ep.projectId,
     episode_no: ep.episodeNo,
     title: ep.title,
     source_video_path: ep.sourceVideoPath,
+    dubbed_video_path: dubbedVideoPath,
     poster_path: ep.posterPath,
     first_frame_path: firstFramePath,
     duration_sec: ep.durationSec,
@@ -432,13 +436,22 @@ app.patch('/:id', async (c) => {
     updates.directorMemoryJson = JSON.stringify({ ...body.director_memory, updatedAt: now() })
   }
   if (body.settings && typeof body.settings === 'object') {
-    const merged = parseRemakeSettings(JSON.stringify({ ...prevSettings, ...body.settings }))
+    const incomingSettings: Record<string, any> = { ...body.settings }
+    if (incomingSettings.editAudioMode === undefined && typeof incomingSettings.keepSourceAudioInEdit === 'boolean') {
+      incomingSettings.editAudioMode = incomingSettings.keepSourceAudioInEdit ? 'source' : 'silent'
+    } else if (incomingSettings.editAudioMode !== undefined) {
+      incomingSettings.keepSourceAudioInEdit = incomingSettings.editAudioMode === 'source'
+    }
+    const merged = parseRemakeSettings(JSON.stringify({ ...prevSettings, ...incomingSettings }))
     if (merged.referenceMode !== prevSettings.referenceMode) {
       nextRefModeOverride = merged.referenceMode
       needRecompile = true
       clearPromptOverridesOnModeSwitch = true
     }
-    if (merged.keepSourceAudioInEdit !== prevSettings.keepSourceAudioInEdit) {
+    if (
+      merged.editAudioMode !== prevSettings.editAudioMode
+      || merged.keepSourceAudioInEdit !== prevSettings.keepSourceAudioInEdit
+    ) {
       needRecompile = true
       clearPromptOverridesOnModeSwitch = true
     }
@@ -675,6 +688,25 @@ app.post('/:id/episodes/:eid/audio', async (c) => {
     .set(updates)
     .where(eq(schema.remakeEpisodes.id, eid))
     .returning()
+
+  // 若手动上传/更新了译制音轨，立即合成替换整集有声底片（source_dubbed.mp4）并重编译本集已有分段切片
+  if (updates.dubbedAudioPath && updated.sourceVideoPath && fs.existsSync(toAbsPath(updated.sourceVideoPath))) {
+    await ensureRemakeEpisodeDubbedVideo({
+      projectId: id,
+      episodeId: eid,
+      sourceVideoRelOrAbs: updated.sourceVideoPath,
+      dubbedAudioRelOrAbs: updates.dubbedAudioPath,
+      durationSec: updated.durationSec,
+      force: true,
+    }).catch(() => null)
+    const epSegs = await db.select({ id: schema.remakeSegments.id })
+      .from(schema.remakeSegments)
+      .where(eq(schema.remakeSegments.episodeId, eid))
+    for (const s of epSegs) {
+      await recompileRemakeSegmentPrompt(s.id, undefined, undefined, { persist: true }).catch(() => {})
+    }
+  }
+
   return success(c, formatEpisode(updated))
 })
 
@@ -686,6 +718,7 @@ app.post('/:id/episodes/:eid/analyze', async (c) => {
   const analyzeOpts = {
     directorModelOverride: typeof body.director_model === 'string' && body.director_model.trim() ? body.director_model.trim() : undefined,
     forceRetranscribe: body.force_retranscribe === true,
+    autoDub: body.auto_dub !== false,
   }
   if (body.sync === true) {
     try {

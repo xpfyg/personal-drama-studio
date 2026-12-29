@@ -16,6 +16,11 @@ import {
   pdsManageStudio,
   pdsManageVoices,
 } from '../services/pds-studio-ops.js'
+import {
+  buildRemakeEpisodeRenderSummary,
+  sanitizeRemakeDetailForAgent,
+  sanitizeRemakeTakeForAgent,
+} from '../services/remake/agent-view.js'
 import { readRuntimeManifest } from '../utils/runtime-manifest.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -2539,7 +2544,7 @@ async function waitForRemakeJobOrTakes(
   projectId: number,
   episodeId: number,
   targetTakeIds?: number[],
-  timeoutMs = 1_200_000,
+  timeoutMs = 90 * 60 * 1000,
 ) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -2586,7 +2591,8 @@ async function handleRemakeCommand(
     const projectId = Number(flagNum(flags, 'project') || arg3)
     if (!projectId) throw new Error('请通过 --project <id> 指定复刻项目 ID')
     const episodeId = flagNum(flags, 'episode')
-    return await client.request('GET', episodeId ? `/remake/${projectId}?episode_id=${episodeId}` : `/remake/${projectId}`)
+    const detail = await client.request<any>('GET', episodeId ? `/remake/${projectId}?episode_id=${episodeId}` : `/remake/${projectId}`)
+    return sanitizeRemakeDetailForAgent(projectId, detail)
   }
 
   if (sub === 'create') {
@@ -2594,9 +2600,14 @@ async function handleRemakeCommand(
     if (!title) throw new Error('请通过 --title <剧目名> 指定复刻剧目名称')
     const rawRefMode = flagStr(flags, 'reference-mode') || flagStr(flags, 'mode')
     const referenceMode = rawRefMode === 'reference' ? 'reference' : 'edit'
-    const keepSourceAudioInEdit = flagBool(flags, 'mute-source-audio')
-      ? false
-      : (flags['keep-source-audio'] !== undefined ? flagBool(flags, 'keep-source-audio') : true)
+    const rawEditAudio = flagStr(flags, 'edit-audio')?.trim().toLowerCase()
+    const editAudioMode: 'dubbed' | 'silent' | 'source' =
+      rawEditAudio === 'dubbed' || rawEditAudio === 'silent' || rawEditAudio === 'source'
+        ? rawEditAudio
+        : (flagBool(flags, 'mute-source-audio')
+          ? 'silent'
+          : (flagBool(flags, 'keep-source-audio') ? 'source' : 'dubbed'))
+    const keepSourceAudioInEdit = editAudioMode === 'source'
     const resolution = flagStr(flags, 'resolution') || '480p'
     const concurrency = clampRemakeCliConcurrency(flagNum(flags, 'concurrency'))
     const body: Record<string, any> = {
@@ -2610,6 +2621,7 @@ async function handleRemakeCommand(
       settings: {
         resolution,
         referenceMode,
+        editAudioMode,
         keepSourceAudioInEdit,
         concurrency,
       },
@@ -2637,17 +2649,24 @@ async function handleRemakeCommand(
     const res = flagStr(flags, 'resolution')
     const rawRefMode = flagStr(flags, 'reference-mode') || flagStr(flags, 'mode')
     const rawConc = flagNum(flags, 'concurrency')
-    const hasKeepAudioFlag = flags['keep-source-audio'] !== undefined || flags['mute-source-audio'] !== undefined
-    const keepAudioVal = flagBool(flags, 'mute-source-audio')
-      ? false
-      : (flags['keep-source-audio'] !== undefined ? flagBool(flags, 'keep-source-audio') : undefined)
+    const rawEditAudio = flagStr(flags, 'edit-audio')?.trim().toLowerCase()
+    const explicitEditAudio: 'dubbed' | 'silent' | 'source' | undefined =
+      rawEditAudio === 'dubbed' || rawEditAudio === 'silent' || rawEditAudio === 'source'
+        ? rawEditAudio
+        : (flagBool(flags, 'mute-source-audio')
+          ? 'silent'
+          : (flags['keep-source-audio'] !== undefined
+            ? (flagBool(flags, 'keep-source-audio') ? 'source' : 'silent')
+            : undefined))
     const settingsJson = flagJson(flags, 'settings')
-    if (res || rawRefMode || rawConc !== undefined || hasKeepAudioFlag || settingsJson) {
+    if (res || rawRefMode || rawConc !== undefined || explicitEditAudio !== undefined || settingsJson) {
       body.settings = {
         ...(settingsJson || {}),
         ...(res ? { resolution: res } : {}),
         ...(rawRefMode === 'edit' || rawRefMode === 'reference' ? { referenceMode: rawRefMode } : {}),
-        ...(keepAudioVal !== undefined ? { keepSourceAudioInEdit: keepAudioVal } : {}),
+        ...(explicitEditAudio !== undefined
+          ? { editAudioMode: explicitEditAudio, keepSourceAudioInEdit: explicitEditAudio === 'source' }
+          : {}),
         ...(rawConc !== undefined ? { concurrency: clampRemakeCliConcurrency(rawConc) } : {}),
       }
     }
@@ -2737,6 +2756,7 @@ async function handleRemakeCommand(
     const body: Record<string, any> = {
       sync,
       force_retranscribe: flagBool(flags, 'force-retranscribe'),
+      auto_dub: !flagBool(flags, 'no-auto-dub'),
     }
     const dm = flagStr(flags, 'director-model')
     if (dm) body.director_model = dm
@@ -2954,9 +2974,21 @@ async function handleRemakeCommand(
     const projectId = Number(flagNum(flags, 'project'))
     const episodeId = Number(flagNum(flags, 'episode'))
     if (!projectId || !episodeId) throw new Error('请提供 --project <id> 与 --episode <eid>')
-    const segIds = parseNumberList(flagStr(flags, 'segments'))
+    let segIds = parseNumberList(flagStr(flags, 'segments')) || []
+    const segIndices = parseNumberList(flagStr(flags, 'segment-indices'))
+    if (!segIds.length && segIndices?.length) {
+      const detailBefore = await client.request<any>('GET', `/remake/${projectId}?episode_id=${episodeId}`)
+      const indexSet = new Set(segIndices)
+      segIds = (detailBefore?.segments || [])
+        .filter((s: any) => indexSet.has(Number(s.segment_index)))
+        .map((s: any) => Number(s.id))
+        .filter((n: number) => Number.isInteger(n) && n > 0)
+      if (!segIds.length) {
+        throw new Error(`未在本集中找到对应段号的分段: ${segIndices.join(',')}`)
+      }
+    }
     const body: Record<string, any> = {
-      ...(segIds?.length ? { segment_ids: segIds } : {}),
+      ...(segIds.length ? { segment_ids: segIds } : {}),
     }
     if (flagStr(flags, 'video-model')) body.video_model = flagStr(flags, 'video-model')
     if (flagStr(flags, 'mode') || flagStr(flags, 'reference-mode')) {
@@ -2969,7 +3001,12 @@ async function handleRemakeCommand(
     const res = await client.request<any>('POST', `/remake/${projectId}/episodes/${episodeId}/generate`, body)
     if (flagBool(flags, 'wait')) {
       const detail = await waitForRemakeJobOrTakes(client, projectId, episodeId)
-      return { submitted: res, episode: detail?.active_episode, takes: detail?.takes || [] }
+      return {
+        submitted: res,
+        episode: detail?.active_episode || null,
+        render_summary: buildRemakeEpisodeRenderSummary(projectId, detail),
+        takes: (detail?.takes || []).map(sanitizeRemakeTakeForAgent),
+      }
     }
     return res
   }
@@ -3010,7 +3047,12 @@ async function handleRemakeCommand(
       }
       if (epId) {
         const detail = await waitForRemakeJobOrTakes(client, projectId, epId, [firstTakeId])
-        return { submitted: res, take: (detail?.takes || []).find((t: any) => Number(t.id) === firstTakeId) || null }
+        const matchedTake = (detail?.takes || []).find((t: any) => Number(t.id) === firstTakeId) || null
+        return {
+          submitted: res,
+          render_summary: buildRemakeEpisodeRenderSummary(projectId, detail),
+          take: sanitizeRemakeTakeForAgent(matchedTake),
+        }
       }
     }
     return res
@@ -3026,7 +3068,8 @@ async function handleRemakeCommand(
     const tid = Number(flagNum(flags, 'take') || arg3)
     const choice = flagStr(flags, 'choice')
     if (!tid || !choice) throw new Error('请提供 --take <takeId> 与 --choice native|external_dub')
-    return await client.request('PATCH', `/remake/takes/${tid}/audio-choice`, { audio_track_choice: choice })
+    const updated = await client.request<any>('PATCH', `/remake/takes/${tid}/audio-choice`, { audio_track_choice: choice })
+    return sanitizeRemakeTakeForAgent(updated)
   }
 
   if (sub === 'qa-take') {
@@ -3035,7 +3078,13 @@ async function handleRemakeCommand(
     const body: Record<string, any> = {}
     if (flagBool(flags, 'no-visual')) body.visual = false
     if (flagBool(flags, 'no-audio')) body.audio = false
-    return await client.request('POST', `/remake/takes/${tid}/qa`, body, 180_000)
+    await client.request('POST', `/remake/takes/${tid}/qa`, body, 180_000)
+    return {
+      take_id: tid,
+      qa_recorded: true,
+      qa_hidden_from_agent: true,
+      message: '渲染质检结果仅保存在工作台供用户人工审阅，不对外部 Agent 展示；请引导用户打开工作台查看画面与声音并自主决定是否重抽。',
+    }
   }
 
   if (sub === 'export') {
@@ -3187,13 +3236,14 @@ function printHelp() {
   cast-assets update <assetId> [--name ...] [--appearance "..."] [--outfit "..."] | bind-voice <assetId> --file <audioPath> | delete <assetId>
   cast-assets lineup-create --name <n> [--description "..."] --asset-ids 26,27,13
   remake models                                查看复刻工作室支持的 4 款全模态拉片导演模型与全部视频编辑模型
-  remake list | get --project <id> [--episode <eid>] | create --title <t> [--director-model seed-2-2-turbo-261215|coze-2-2-turbo|qwen3.8-omni-flash|qwen3.5-omni-plus] [--video-model happywan] [--reference-mode edit|reference] [--keep-source-audio|--mute-source-audio] [--resolution 480p] [--audio-strategy native_all|hybrid_native_spoken|external_dub_all] [--concurrency 1..4] [--glossary-file <txt>] | update --project <id> [...] | delete --project <id>
+  remake list | get --project <id> [--episode <eid>] | create --title <t> [--director-model seed-2-2-turbo-261215|coze-2-2-turbo|qwen3.8-omni-flash|qwen3.5-omni-plus] [--video-model happywan] [--reference-mode edit|reference] [--edit-audio dubbed|silent|source] [--resolution 480p] [--audio-strategy native_all|hybrid_native_spoken|external_dub_all] [--concurrency 1..4] [--glossary-file <txt>] | update --project <id> [...] | delete --project <id>
   remake memory --project <id> [--out <director_memory.json>]
                                                读取或导出复刻剧目的跨集拉片导演记忆（主线/人物/多造型/场景/道具演进/逐集衔接判定）
   remake upload-episode --project <id> --file <mp4Path> [--episode-no <n>] [--title <t>]
   remake upload-audio --project <id> --episode <eid> [--dub <mp3>] [--dry-vocal <wav>] [--bgm <mp3>] [--srt <srt>] | dub --project <id> --episode <eid>
-  remake analyze --project <id> --episode <eid> [--director-model <m>] [--force-retranscribe] [--async]
-                                               按集串行执行全模态拉片（细粒度对白避让分段 + 逐段服装变化检测防一套衣服通用 + 跨集衔接判定 + 导演记忆更新）
+                                               英语复刻优先执行 dub（DramaDub 换英语人声+保留原BGM/音效并直接合成替换原片音轨 source_dubbed.mp4）
+  remake analyze --project <id> --episode <eid> [--director-model <m>] [--force-retranscribe] [--no-auto-dub] [--async]
+                                               按集串行执行全模态拉片（editAudioMode=dubbed 且未译制时自动先 dub 换音轨，再切 480p 英文有声参考段 + 逐段服装变化检测 + 导演记忆）
   remake auto-cast --project <id> [--episode <eid>] [--character <cid>] [--no-looks] [--force-generate] [--async]
                                                自动选角：优先匹配资产库合适风格角色，无合适则参考图生图生成角色三视图并入库；同步生成同人脸剧情换装落入全剧资产
   remake prepare-assets --project <id> --episode <eid> | recompile --project <id> --episode <eid> | prompts --project <id> --episode <eid> [--out <prompts.md>]
@@ -3202,9 +3252,10 @@ function printHelp() {
   remake bind-scene --project <id> --scene <sid> [--name ...] [--en-prompt "..."] [--asset <castAssetId> | --file <imgPath> | --generate]
   remake bind-prop --project <id> --prop <pid> [--name ...] [--state-notes "..."] [--asset <castAssetId> | --file <imgPath> | --generate]
   remake update-segment --project <id> --segment <segId> [--audio-mode native_spoken|external_dub_os] [--reference-mode edit|reference] [--primary-scene <sid>] [--secondary-scene <sid>] [--prompt-override "..."]
-  remake generate --project <id> --episode <eid> [--segments 1,2] [--video-model <m>] [--reference-mode edit|reference] [--concurrency 1..4] [--wait] | stop-renders --project <id> --episode <eid> | reroll --project <id> --segment <segId> [--episode <eid>] [--mode edit|reference] [--prompt-append "..."] [--wait]
-                                               默认 happywan + edit(直接改语改嘴型免样音) + 480p(输入自动转480p) + native_all；受控并发 <5(最高4路)、防重复入队、绝不自动降级/自动重抽；仅在用户确认提示词并要求渲染时调用
-  remake adopt-take --take <tid> | audio-choice --take <tid> --choice native|external_dub | qa-take --take <tid> [--no-visual] [--no-audio] | export --project <id> --episode <eid> [--burn-subtitles] [--out <mp4>] [--srt-out <srt>] [--bundle-out <zip>]
+  remake generate --project <id> --episode <eid> [--segments <segId1,segId2> | --segment-indices 3,7] [--video-model <m>] [--reference-mode edit|reference] [--concurrency 1..4] [--wait] | stop-renders --project <id> --episode <eid> | reroll --project <id> --segment <segId> [--episode <eid>] [--mode edit|reference] [--prompt-append "..."] [--wait]
+                                               默认 happywan + edit + 480p + 译制英文有声底片参考(先换英语人声+原BGM/音效再换人物对嘴) + native_all；受控并发 <5(最高4路)、防重复入队、CLI 不返回渲染质检结果，仅输出 render_summary 供引导用户审片重抽与确认合成
+  remake adopt-take --take <tid> | audio-choice --take <tid> --choice native|external_dub | export --project <id> --episode <eid> [--burn-subtitles] [--out <mp4>] [--srt-out <srt>] [--bundle-out <zip>]
+                                               全部片段渲染完成并经用户确认后执行 export 合成导出最终成片 MP4 + SRT + 资产包 ZIP
   pipeline run --episode <id> [--until assets|final] [--auto] [--with-storyboards]
 `)
 }

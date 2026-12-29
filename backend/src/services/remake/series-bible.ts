@@ -74,6 +74,7 @@ import {
   type RemakeDialogueLine,
   type RemakeDirectorMemory,
   type RemakeDubCue,
+  type RemakeEditAudioMode,
   type RemakeEpisodeContinuityLink,
   type RemakeLookAsset,
   type RemakeSegmentAudioMode,
@@ -90,6 +91,14 @@ function toRelPath(abs: string): string {
   return path.relative(DATA_ROOT, abs).replace(/\\/g, '/')
 }
 
+function sanitizeSourceLocator(raw: string): string {
+  return String(raw || '')
+    .replace(/\s+/g, ' ')
+    .replace(/(?:欧美|西方|白人|拉美)(?:年轻|中年|老年)?/g, '')
+    .trim()
+    .slice(0, 36)
+}
+
 function sanitizeShotBeat(raw: string): string {
   return sanitizeDirectorText(String(raw || ''))
     // 仅剥离外部后期 2D 叠加层（对白字幕、人物名牌花字、平台水印），完整保留剧情内全息投影/虚拟影像/系统面板/电子屏幕节拍
@@ -99,6 +108,8 @@ function sanitizeShotBeat(raw: string): string {
     .trim()
 }
 
+const EXTERNAL_2D_OVERLAY_CARRIER_RE = /(?:人物名牌|角色名花字|人物介绍|角色介绍|竖排.*花字|横排.*花字|花字|对白字幕|底部.*字幕|顶部.*字幕|中文字幕|英文字幕|双语字幕|字幕条|平台水印|版权免责)/i
+
 function normalizeInWorldTextEntries(raw: unknown): Array<{ carrier: string; targetText: string }> {
   if (!Array.isArray(raw)) return []
   const out: Array<{ carrier: string; targetText: string }> = []
@@ -107,7 +118,7 @@ function normalizeInWorldTextEntries(raw: unknown): Array<{ carrier: string; tar
     const obj = item as Record<string, unknown>
     const carrier = sanitizeDirectorText(String(obj.carrier || obj.surface || obj.location || '')).trim()
     const targetText = String(obj.targetText || obj.translatedText || obj.text || '').trim()
-    if (carrier && targetText) {
+    if (carrier && targetText && !EXTERNAL_2D_OVERLAY_CARRIER_RE.test(carrier)) {
       out.push({ carrier, targetText })
     }
   }
@@ -441,7 +452,7 @@ function mergeDirectorMemory(opts: {
         name: String(rc.name || cKey).trim(),
         rolePosition: sanitizeDirectorText(String(rc.rolePosition || '')),
         relationships: sanitizeDirectorText(String(rc.relationships || '')),
-        originalVisualFingerprint: sanitizeDirectorText(String(rc.originalVisualLocator || '')),
+        originalVisualFingerprint: sanitizeSourceLocator(String(rc.originalVisualLocator || '')),
         knownLooks: [],
         latestState: { episodeNo: opts.episodeNo, lookId: 'base', condition: '' },
       }
@@ -451,7 +462,7 @@ function mergeDirectorMemory(opts: {
       if (rc.rolePosition?.trim()) existing.rolePosition = sanitizeDirectorText(rc.rolePosition)
       if (rc.relationships?.trim()) existing.relationships = sanitizeDirectorText(rc.relationships)
       if (rc.originalVisualLocator?.trim() && rc.originalVisualLocator.length > existing.originalVisualFingerprint.length) {
-        existing.originalVisualFingerprint = sanitizeDirectorText(rc.originalVisualLocator)
+        existing.originalVisualFingerprint = sanitizeSourceLocator(rc.originalVisualLocator)
       }
     }
 
@@ -597,6 +608,8 @@ export const REMAKE_INPUT_VIDEO_SHORT_SIDE = 480
 
 const inFlightInput480pJobs = new Map<string, Promise<string>>()
 const inFlightSegmentAudioClipJobs = new Map<string, Promise<string | null>>()
+const inFlightDubbedVideoJobs = new Map<string, Promise<string | null>>()
+const inFlightSegmentDubbedClipJobs = new Map<string, Promise<string | null>>()
 
 /**
  * 计算复刻工作室视频输入的目标 480p 画布尺寸（短边锁 480，等比缩放并对齐偶数；
@@ -649,6 +662,207 @@ export async function cutSilentEditClip(
     '-an', '-movflags', '+faststart',
     absOutMp4,
   ])
+}
+
+/**
+ * 将译制完成的目标语种混音音轨（如 DramaDub 英文人声 + 原片 BGM + 物理音效）直接合成替换原片音轨，
+ * 生成整集「有声底片」（视频流无损 copy，音轨 100% 替换为目标语种，0 原语言残留）。
+ */
+export async function muxEpisodeDubbedVideo(
+  absSourceVideo: string,
+  absDubbedAudio: string,
+  absOutMp4: string,
+  durationSec?: number | null,
+): Promise<void> {
+  await fsp.mkdir(path.dirname(absOutMp4), { recursive: true })
+  let targetDur = Number(durationSec || 0)
+  if (!Number.isFinite(targetDur) || targetDur <= 0.2) {
+    const probe = await probeSourceVideo(absSourceVideo).catch(() => null)
+    targetDur = Number(probe?.durationSec || 0)
+  }
+  const args = [
+    '-y', '-hide_banner',
+    '-i', absSourceVideo,
+    '-i', absDubbedAudio,
+    '-map', '0:v:0', '-map', '1:a:0',
+    '-c:v', 'copy',
+  ]
+  if (Number.isFinite(targetDur) && targetDur > 0.2) {
+    args.push(
+      '-af', `aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur=${targetDur.toFixed(3)}`,
+      '-t', targetDur.toFixed(3),
+    )
+  } else {
+    args.push('-af', 'aresample=48000,aformat=channel_layouts=stereo', '-shortest')
+  }
+  args.push(
+    '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+    '-movflags', '+faststart',
+    absOutMp4,
+  )
+  await runFfmpegArgs(args)
+}
+
+/**
+ * 幂等生成并缓存整集「已替换目标语种音轨的有声底片」（`dub/source_dubbed.mp4`），
+ * 便于前端直接预览英文有声底片，并为后续拆镜替换人物提供一致声纹参考。
+ */
+export async function ensureRemakeEpisodeDubbedVideo(opts: {
+  projectId: number
+  episodeId: number
+  sourceVideoRelOrAbs: string
+  dubbedAudioRelOrAbs: string
+  durationSec?: number | null
+  force?: boolean
+}): Promise<string | null> {
+  const absSrc = toAbsPath(opts.sourceVideoRelOrAbs)
+  const absDub = toAbsPath(opts.dubbedAudioRelOrAbs)
+  if (!fs.existsSync(absSrc) || !fs.existsSync(absDub)) return null
+
+  const dstAbs = path.join(
+    STORAGE_ROOT,
+    'remake',
+    String(opts.projectId),
+    `ep_${opts.episodeId}`,
+    'dub',
+    'source_dubbed.mp4',
+  )
+
+  const inflight = inFlightDubbedVideoJobs.get(dstAbs)
+  if (inflight) return inflight
+
+  const task = (async () => {
+    const [srcStat, dubStat] = await Promise.all([fsp.stat(absSrc), fsp.stat(absDub)])
+    const latestInputMtime = Math.max(srcStat.mtimeMs, dubStat.mtimeMs)
+    if (!opts.force && fs.existsSync(dstAbs)) {
+      const dstStat = await fsp.stat(dstAbs).catch(() => null)
+      if (dstStat && dstStat.size > 1024 && dstStat.mtimeMs >= latestInputMtime) {
+        return toRelPath(dstAbs)
+      }
+    }
+
+    await fsp.mkdir(path.dirname(dstAbs), { recursive: true })
+    const tmpAbs = `${dstAbs}.${process.pid}.${Date.now()}.tmp.mp4`
+    try {
+      await muxEpisodeDubbedVideo(absSrc, absDub, tmpAbs, opts.durationSec)
+      await fsp.rename(tmpAbs, dstAbs)
+      return toRelPath(dstAbs)
+    } finally {
+      await fsp.unlink(tmpAbs).catch(() => {})
+    }
+  })()
+
+  inFlightDubbedVideoJobs.set(dstAbs, task)
+  try {
+    return await task
+  } finally {
+    inFlightDubbedVideoJobs.delete(dstAbs)
+  }
+}
+
+/**
+ * 切割 480p「已替换目标语种音轨」的有声参考切片（画面 = 原片 480p，音频 = 对应时间段的 DramaDub 英文混音：
+ * 克隆固定角色音色 + 英文对白 + 原片 BGM + 物理音效，0 中文人声），用于 HappyWan/Seedance 有声视频编辑！
+ */
+export async function cutEditClipWithDubbedAudio480p(
+  absSourceVideo: string,
+  absDubbedAudio: string,
+  startSec: number,
+  durationSec: number,
+  absOutMp4: string,
+  width: number,
+  height: number,
+): Promise<void> {
+  await fsp.mkdir(path.dirname(absOutMp4), { recursive: true })
+  const { width: outW, height: outH } = resolveRemakeInput480pCanvas(width, height)
+  const safeStart = Math.max(0, startSec).toFixed(3)
+  const safeDur = Math.max(0.5, durationSec).toFixed(3)
+  await runFfmpegArgs([
+    '-y', '-hide_banner',
+    '-ss', safeStart,
+    '-t', safeDur,
+    '-i', absSourceVideo,
+    '-ss', safeStart,
+    '-t', safeDur,
+    '-i', absDubbedAudio,
+    '-map', '0:v:0', '-map', '1:a:0',
+    '-vf', `fps=24,scale=${outW}:${outH}:force_original_aspect_ratio=decrease,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2,setsar=1`,
+    '-af', `aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur=${safeDur}`,
+    '-t', safeDur,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
+    '-movflags', '+faststart',
+    absOutMp4,
+  ])
+}
+
+/**
+ * 为指定分段按需幂等生成并缓存 480p 译制英文有声参考切片（`segXX_dubbed.mp4`）。
+ */
+export async function ensureRemakeSegmentDubbedClip480p(opts: {
+  projectId: number
+  episodeId: number
+  segmentIndex: number
+  sourceVideoRelOrAbs: string
+  dubbedAudioRelOrAbs: string
+  startSec: number
+  durationSec: number
+  width?: number | null
+  height?: number | null
+  force?: boolean
+}): Promise<string | null> {
+  const absSrc = toAbsPath(opts.sourceVideoRelOrAbs)
+  const absDub = toAbsPath(opts.dubbedAudioRelOrAbs)
+  if (!fs.existsSync(absSrc) || !fs.existsSync(absDub)) return null
+
+  const pad = String(opts.segmentIndex).padStart(2, '0')
+  const dstAbs = path.join(
+    STORAGE_ROOT,
+    'remake',
+    String(opts.projectId),
+    `ep_${opts.episodeId}`,
+    'segments',
+    `seg${pad}_dubbed.mp4`,
+  )
+
+  const inflight = inFlightSegmentDubbedClipJobs.get(dstAbs)
+  if (inflight) return inflight
+
+  const task = (async () => {
+    const [srcStat, dubStat] = await Promise.all([fsp.stat(absSrc), fsp.stat(absDub)])
+    const latestInputMtime = Math.max(srcStat.mtimeMs, dubStat.mtimeMs)
+    if (!opts.force && fs.existsSync(dstAbs)) {
+      const dstStat = await fsp.stat(dstAbs).catch(() => null)
+      if (dstStat && dstStat.size > 1024 && dstStat.mtimeMs >= latestInputMtime) {
+        return toRelPath(dstAbs)
+      }
+    }
+
+    let w = Number(opts.width || 0)
+    let h = Number(opts.height || 0)
+    if (!w || !h) {
+      const probe = await probeSourceVideo(absSrc)
+      w = probe.width
+      h = probe.height
+    }
+
+    await fsp.mkdir(path.dirname(dstAbs), { recursive: true })
+    const tmpAbs = `${dstAbs}.${process.pid}.${Date.now()}.tmp.mp4`
+    try {
+      await cutEditClipWithDubbedAudio480p(absSrc, absDub, opts.startSec, opts.durationSec, tmpAbs, w, h)
+      await fsp.rename(tmpAbs, dstAbs)
+      return toRelPath(dstAbs)
+    } finally {
+      await fsp.unlink(tmpAbs).catch(() => {})
+    }
+  })()
+
+  inFlightSegmentDubbedClipJobs.set(dstAbs, task)
+  try {
+    return await task
+  } finally {
+    inFlightSegmentDubbedClipJobs.delete(dstAbs)
+  }
 }
 
 /**
@@ -861,7 +1075,7 @@ function parseGlossaryLines(glossaryText?: string | null): Array<{ source: strin
   for (const raw of String(glossaryText || '').split(/\r?\n/)) {
     const line = raw.trim()
     if (!line || line.startsWith('#')) continue
-    const parts = line.split(/=>|=|->|:/).map(s => s.trim()).filter(Boolean)
+    const parts = line.split(/=>|=|＝|->|→|:|：/).map(s => s.trim()).filter(Boolean)
     if (parts.length >= 2) out.push({ source: parts[0], target: parts[1] })
   }
   return out
@@ -872,6 +1086,7 @@ function parseGlossaryLines(glossaryText?: string | null): Array<{ source: strin
  */
 export async function runRemakeEpisodeDubbing(projectId: number, episodeId: number): Promise<{
   dubbedAudioPath: string
+  dubbedVideoPath: string | null
   dryVocalPath: string | null
   bgmAudioPath: string | null
   cueCount: number
@@ -913,13 +1128,15 @@ export async function runRemakeEpisodeDubbing(projectId: number, episodeId: numb
       targetLanguageCode: project.targetLanguage.toLowerCase().startsWith('en') ? 'en' : project.targetLanguage,
       glossaries: parseGlossaryLines(project.glossaryText),
       onProgress: async (pct, msg) => {
+        if (!isRemakeJobActive(projectId, token)) return
         await updateRemakeProjectJob(projectId, {
           type: 'dub', episodeId, status: 'running',
-          progress: Math.min(92, Math.max(10, Math.round(pct))),
+          progress: Math.min(86, Math.max(10, Math.round(pct * 0.85))),
           message: msg || 'DramaDub 音轨译制中…', startedAt, updatedAt: now(),
         }, token)
       },
     })
+    if (!isRemakeJobActive(projectId, token)) throw new Error('任务已被取消')
     await fsp.writeFile(outMixAbs, res.audioBuffer)
 
     const dubbedAudioRel = toRelPath(outMixAbs)
@@ -931,7 +1148,20 @@ export async function runRemakeEpisodeDubbing(projectId: number, episodeId: numb
       targetText: c.targetText,
     }))
 
-    // 若原片可抽干声，一并落盘供角色音色提取与 OS 混音
+    // 立即将译制完成的英文混音轨合成替换原片音轨，产出整集「英文有声底片（source_dubbed.mp4）」
+    await updateRemakeProjectJob(projectId, {
+      type: 'dub', episodeId, status: 'running', progress: 90,
+      message: '正在将译制英文音轨合成替换原片音轨，生成英文有声底片…', startedAt, updatedAt: now(),
+    }, token)
+    const dubbedVideoRel = await ensureRemakeEpisodeDubbedVideo({
+      projectId,
+      episodeId,
+      sourceVideoRelOrAbs: episode.sourceVideoPath,
+      dubbedAudioRelOrAbs: dubbedAudioRel,
+      durationSec: episode.durationSec,
+      force: true,
+    }).catch(() => null)
+
     await db.update(schema.remakeEpisodes)
       .set({
         dubbedAudioPath: dubbedAudioRel,
@@ -940,13 +1170,30 @@ export async function runRemakeEpisodeDubbing(projectId: number, episodeId: numb
       })
       .where(eq(schema.remakeEpisodes.id, episodeId))
 
+    // 若本集已有拆好的分段，立即重编译各段 480p 英文有声参考切片与提示词，无缝衔接后续换人渲染
+    const existingSegs = await db.select({ id: schema.remakeSegments.id })
+      .from(schema.remakeSegments)
+      .where(eq(schema.remakeSegments.episodeId, episodeId))
+      .orderBy(asc(schema.remakeSegments.segmentIndex))
+    if (existingSegs.length) {
+      await updateRemakeProjectJob(projectId, {
+        type: 'dub', episodeId, status: 'running', progress: 95,
+        message: `正在为已有 ${existingSegs.length} 个分段同步切换 480p 英文有声参考切片…`, startedAt, updatedAt: now(),
+      }, token)
+      for (const s of existingSegs) {
+        await recompileRemakeSegmentPrompt(s.id, undefined, undefined, { persist: true }).catch(() => {})
+      }
+    }
+
     await updateRemakeProjectJob(projectId, {
       type: 'dub', episodeId, status: 'completed', progress: 100,
-      message: `译制完成，共提取 ${cues.length} 条对齐台词`, startedAt, updatedAt: now(),
+      message: `英文音轨替换完成（${cues.length} 条对齐台词${dubbedVideoRel ? ' · 已合成英文有声底片' : ''}）`,
+      startedAt, updatedAt: now(),
     }, token)
 
     return {
       dubbedAudioPath: dubbedAudioRel,
+      dubbedVideoPath: dubbedVideoRel,
       dryVocalPath: episode.dryVocalPath || null,
       bgmAudioPath: episode.bgmAudioPath || null,
       cueCount: cues.length,
@@ -1337,26 +1584,47 @@ export async function recompileRemakeSegmentPrompt(
 
   let resolvedEditClipPath: string | null =
     segment.sourceClipPath && fs.existsSync(toAbsPath(segment.sourceClipPath)) ? segment.sourceClipPath : null
-  let editClipHasSourceAudio = false
+  let editAudioSource: RemakeEditAudioMode = 'silent'
   if (
     effectiveRefMode === 'edit'
-    && projSettings.keepSourceAudioInEdit
     && episode.sourceVideoPath
     && fs.existsSync(toAbsPath(episode.sourceVideoPath))
   ) {
-    const audioClipRel = await ensureRemakeSegmentAudioClip480p({
-      projectId: project.id,
-      episodeId: episode.id,
-      segmentIndex: segment.segmentIndex,
-      sourceVideoRelOrAbs: episode.sourceVideoPath,
-      startSec: segment.startSec,
-      durationSec: segment.durationSec,
-      width: episode.width,
-      height: episode.height,
-    }).catch(() => null)
-    if (audioClipRel && fs.existsSync(toAbsPath(audioClipRel))) {
-      resolvedEditClipPath = audioClipRel
-      editClipHasSourceAudio = true
+    if (
+      projSettings.editAudioMode === 'dubbed'
+      && episode.dubbedAudioPath
+      && fs.existsSync(toAbsPath(episode.dubbedAudioPath))
+    ) {
+      const dubbedClipRel = await ensureRemakeSegmentDubbedClip480p({
+        projectId: project.id,
+        episodeId: episode.id,
+        segmentIndex: segment.segmentIndex,
+        sourceVideoRelOrAbs: episode.sourceVideoPath,
+        dubbedAudioRelOrAbs: episode.dubbedAudioPath,
+        startSec: segment.startSec,
+        durationSec: segment.durationSec,
+        width: episode.width,
+        height: episode.height,
+      }).catch(() => null)
+      if (dubbedClipRel && fs.existsSync(toAbsPath(dubbedClipRel))) {
+        resolvedEditClipPath = dubbedClipRel
+        editAudioSource = 'dubbed'
+      }
+    } else if (projSettings.editAudioMode === 'source' || projSettings.keepSourceAudioInEdit) {
+      const audioClipRel = await ensureRemakeSegmentAudioClip480p({
+        projectId: project.id,
+        episodeId: episode.id,
+        segmentIndex: segment.segmentIndex,
+        sourceVideoRelOrAbs: episode.sourceVideoPath,
+        startSec: segment.startSec,
+        durationSec: segment.durationSec,
+        width: episode.width,
+        height: episode.height,
+      }).catch(() => null)
+      if (audioClipRel && fs.existsSync(toAbsPath(audioClipRel))) {
+        resolvedEditClipPath = audioClipRel
+        editAudioSource = 'source'
+      }
     }
   }
 
@@ -1374,7 +1642,8 @@ export async function recompileRemakeSegmentPrompt(
     durationSec: segment.durationSec,
     audioMode: (segment.audioMode as RemakeSegmentAudioMode) || 'external_dub_os',
     sourceSilentClipPath: resolvedEditClipPath,
-    keepSourceAudioInEdit: editClipHasSourceAudio,
+    editAudioSource,
+    keepSourceAudioInEdit: editAudioSource === 'source',
     characters: boundChars,
     scenes: boundScenes,
     props: boundProps,
@@ -1408,7 +1677,7 @@ export async function recompileRemakeSegmentPrompt(
 export async function analyzeRemakeEpisode(
   projectId: number,
   episodeId: number,
-  opts?: { directorModelOverride?: string; forceRetranscribe?: boolean },
+  opts?: { directorModelOverride?: string; forceRetranscribe?: boolean; autoDub?: boolean },
 ): Promise<{
   segmentCount: number
   reusedLooks: number
@@ -1421,9 +1690,10 @@ export async function analyzeRemakeEpisode(
   continuityMode: EpisodeContinuityMode
 }> {
   const [project] = await db.select().from(schema.remakeProjects).where(eq(schema.remakeProjects.id, projectId))
-  const [episode] = await db.select().from(schema.remakeEpisodes).where(eq(schema.remakeEpisodes.id, episodeId))
+  let [episode] = await db.select().from(schema.remakeEpisodes).where(eq(schema.remakeEpisodes.id, episodeId))
   if (!project || !episode || episode.projectId !== projectId) throw new Error('剧集不存在')
-  if (!episode.sourceVideoPath || !fs.existsSync(toAbsPath(episode.sourceVideoPath))) {
+  const sourceVideoPath = episode.sourceVideoPath
+  if (!sourceVideoPath || !fs.existsSync(toAbsPath(sourceVideoPath))) {
     throw new Error('请先上传本集原片视频')
   }
 
@@ -1431,6 +1701,25 @@ export async function analyzeRemakeEpisode(
   const settings = parseRemakeSettings(project.settingsJson)
   const existingMemory = parseJsonSafe<RemakeDirectorMemory | null>(project.directorMemoryJson, null)
   const glossaryItems = parseGlossaryTextItems(project.glossaryText)
+
+  // 0) 优先先换音轨再拆分镜：若处于「译制英文有声参考 (dubbed)」模式且本集尚未生成英文配音，
+  //    对于英语目标语种且已启用音频译制服务，自动先跑 DramaDub 替换整集英文音轨并生成 source_dubbed.mp4！
+  const isEnglishTarget = /^en\b|english|英/i.test(String(project.targetLanguage || 'English').trim())
+  const hasExistingDubAudio = Boolean(episode.dubbedAudioPath && fs.existsSync(toAbsPath(episode.dubbedAudioPath)))
+  if (
+    settings.editAudioMode === 'dubbed'
+    && opts?.autoDub !== false
+    && isEnglishTarget
+    && !hasExistingDubAudio
+  ) {
+    const audioCfg = await getActiveConfig('audio').catch(() => null)
+    if (audioCfg) {
+      await runRemakeEpisodeDubbing(projectId, episodeId)
+      const [refreshed] = await db.select().from(schema.remakeEpisodes).where(eq(schema.remakeEpisodes.id, episodeId))
+      if (refreshed) episode = refreshed
+    }
+  }
+
   const token = startRemakeJobToken(projectId)
   const startedAt = now()
   const epDir = path.join(STORAGE_ROOT, 'remake', String(projectId), `ep_${episodeId}`)
@@ -1443,10 +1732,20 @@ export async function analyzeRemakeEpisode(
   }, token)
 
   try {
-    const absVideo = toAbsPath(episode.sourceVideoPath)
+    const absVideo = toAbsPath(sourceVideoPath)
     const probe = await probeSourceVideo(absVideo)
     const aspectRatio = inferAspectRatio(probe.width, probe.height)
-    const posterRelAuto = episode.posterPath || await extractVideoPoster(episode.sourceVideoPath).catch(() => null)
+    const posterRelAuto = episode.posterPath || await extractVideoPoster(sourceVideoPath).catch(() => null)
+
+    if (episode.dubbedAudioPath && fs.existsSync(toAbsPath(episode.dubbedAudioPath))) {
+      await ensureRemakeEpisodeDubbedVideo({
+        projectId,
+        episodeId,
+        sourceVideoRelOrAbs: sourceVideoPath,
+        dubbedAudioRelOrAbs: episode.dubbedAudioPath,
+        durationSec: probe.durationSec,
+      }).catch(() => null)
+    }
 
     // 1) 先听写/整理细粒度单句对白时间轴（再结合 speechSpans 做对白避让分段，杜绝切点劈断角色连续说话！）
     let cues = opts?.forceRetranscribe ? [] : parseJsonSafe<RemakeDubCue[]>(episode.dubCuesJson, [])
@@ -1548,16 +1847,22 @@ export async function analyzeRemakeEpisode(
       const idx = i + 1
       const pad = String(idx).padStart(2, '0')
       const silentAbs = path.join(segDir, `seg${pad}_silent.mp4`)
+      const dubbedClipAbs = path.join(segDir, `seg${pad}_dubbed.mp4`)
       const withAudioAbs = path.join(segDir, `seg${pad}_with_audio.mp4`)
       const sheetAbs = path.join(segDir, `seg${pad}_sheet.jpg`)
       const audioLiteAbs = path.join(segDir, `seg${pad}_av_lite.mp3`)
       const dubClipAbs = path.join(segDir, `seg${pad}_dub.mp3`)
 
       await cutSilentEditClip(absVideo, p.startSec, segDur, silentAbs, probe.width, probe.height)
-      if (settings.keepSourceAudioInEdit) {
+      if (settings.editAudioMode === 'dubbed' && dubAudioAbs) {
+        await cutEditClipWithDubbedAudio480p(absVideo, dubAudioAbs, p.startSec, segDur, dubbedClipAbs, probe.width, probe.height)
+        await fsp.unlink(withAudioAbs).catch(() => {})
+      } else if (settings.editAudioMode === 'source' || settings.keepSourceAudioInEdit) {
         await cutEditClipWithAudio480p(absVideo, p.startSec, segDur, withAudioAbs, probe.width, probe.height)
+        await fsp.unlink(dubbedClipAbs).catch(() => {})
       } else {
         await fsp.unlink(withAudioAbs).catch(() => {})
+        await fsp.unlink(dubbedClipAbs).catch(() => {})
       }
       await buildContactSheet3x3(silentAbs, segDur, sheetAbs)
       const gotAudioLite = await extractSegmentAudioLiteMp3(
@@ -1613,7 +1918,7 @@ export async function analyzeRemakeEpisode(
     await Promise.all([
       extractSegmentKeyframe(absVideo, headAbs, Math.min(0.4, Math.max(0.05, probe.durationSec * 0.05))).catch(() => {}),
       extractSegmentKeyframe(absVideo, tailAbs, Math.max(0.1, probe.durationSec - 0.15)).catch(() => {}),
-      extractSegmentAudioLiteMp3(absVideo, 0, Math.min(200, probe.durationSec), epAudioLiteAbs).catch(() => false),
+      extractSegmentAudioLiteMp3(dubAudioAbs || absVideo, 0, Math.min(200, probe.durationSec), epAudioLiteAbs).catch(() => false),
     ])
 
     // Pass 1 视觉证据拼装：上集尾帧（仅用于首尾衔接比对，非本集画面）+ 本集首帧 + 均匀覆盖本集的最多 5 张 3×3 拼图 + 本集尾帧
@@ -1704,9 +2009,10 @@ export async function analyzeRemakeEpisode(
       ? (await fsp.readFile(epAudioLiteAbs)).toString('base64')
       : null
 
+    const isDubbedAudioAnalysis = Boolean(dubAudioAbs)
     const p1FullPrompt =
       '你是工业级出海短剧跨集连续性总导演（Pass 1 剧集记忆回顾 + 跨集衔接判定 + 资产圣经建档）。'
-      + '你同时具备视觉与听觉能力（下方附带本集关键帧/3×3拼图、上集尾帧、历史场景锚点图以及本集完整音频）。\n'
+      + `你同时具备视觉与听觉能力（下方附带本集关键帧/3×3拼图、上集尾帧以及本集完整${isDubbedAudioAnalysis ? `已替换后的 ${project.targetLanguage} 译制音轨（含克隆音色+原片BGM/音效）` : '原片音频'}）。\n`
       + '核心导演职责：\n'
       + '1. 【严格区分衔接与非衔接】：\n'
       + '   - 若本集是第 1 集，continuityFromPrev.mode 设为 "series_opening"。\n'
@@ -1863,7 +2169,7 @@ export async function analyzeRemakeEpisode(
           name: String(rc.name || cKey).trim(),
           speakerLabel: String(rc.speakerLabel || cKey).trim().toLowerCase(),
           gender: ['male', 'female'].includes(String(rc.gender || '').toLowerCase()) ? String(rc.gender).toLowerCase() : 'unknown',
-          originalVisualLocator: sanitizeDirectorText(String(rc.originalVisualLocator || '')),
+          originalVisualLocator: sanitizeSourceLocator(String(rc.originalVisualLocator || '')),
           sourceThumbPath: thumbRel,
           lookSheetsJson: '[]',
           firstEpisodeNo: episode.episodeNo,
@@ -2080,12 +2386,16 @@ export async function analyzeRemakeEpisode(
               + '   - 若本段角色**穿了与已有 availableLooks 明显不同的新衣服**（例如换场换装、穿脱外套、闪回旧衣、居家换睡衣、受伤战损等）→ **绝对不要强套旧 lookId！** 必须为该角色分配新的蛇形 lookId（如 look_bedroom_pajamas / look_gala_red_dress / look_torn_bloody），并在 `newLookHints` 中填报 `{ charKey, lookId, label, outfitDesc, sceneTags, anchorSec }`（anchorSec 为本段内该穿搭最清晰画面的秒数）！\n'
               + '   - 如无真人出镜设 isUnmannedShot=true 且 activeCharacters=[]；\n'
               + '2) 本段主/副场景 primarySceneKey / secondarySceneKey（单段内跨空间正反打/闪回时填 secondarySceneKey）及涉及的三维实体道具 activePropKeys，并在 sceneTransitionNote 中用一句话说明本段是承接上段、场景切换还是回忆闪回；\n'
-              + '3) **结合本段同步音频与 3×3 画面精准校准每条台词**：核查 mode（spoken/os）、visibility（onscreen/partial_offscreen/offscreen）、真实可见说话人 visibleSpeakerKey、emotion，并**精确校准 startSec/endSec 使其严格对齐说话人真正在镜头中张嘴说话的 shotBeat 区间**（如本段音频里确有开口说话但归属列表遗漏了前/后半句，必须补全本段真实发声的台词；若某句已落入镜头外或倾听者特写，则设 offscreen/partial_offscreen！）。针对 onscreen 开口台词写出**等拍口型英文 isochronicText**（约每秒 2.4-3.2 词，停顿用 ... 分隔，人名严守术语表）；\n'
-              + '4) 逐镜物理画面节拍 shotBeats（按相对秒数 [0.0-2.4s] 写清景别、运镜、人物动作与眼神交互）：**严禁把外部 2D 对白字幕/人物花字/平台水印写进 shotBeats，但剧情内真实存在的全息投影、虚拟影像、系统/属性/蓝图面板与电子屏幕必须保留在 shotBeats 中**；且严禁把原片人物与目标定妆照冲突的旧衣服/旧发型/旧配饰写进 shotBeats 或 keyPropsSummary（服装与发型统一以绑定定妆照为准）；\n'
-              + `5) **严格区分两类画面文字**：\n`
-              + '   - `chineseTextToErase`：仅标注外部非剧情叠加层（如“底部中文字幕、后期人物花字、角落平台水印”），仅写位置类型，严禁抄录具体中文台词原文，**绝不要把剧情内的全息投影/虚拟影像/系统面板/屏幕文字放进 `chineseTextToErase`**！\n'
-              + `   - \`inWorldTextReplacements\`：若本段画面出现剧情内的**虚拟影像、全息投影面板、系统/属性/蓝图界面、手环/手机/电脑屏幕或实景招牌标牌上的中文文字**，严禁将其擦成空白！必须将其核心显示文字直接翻译为简洁地道的 **${project.targetLanguage}** 写入 \`inWorldTextReplacements\`（如 \`[{"carrier":"蓝色全息属性面板","targetText":"NAME: SILAS | STATUS: EXHAUSTED"}]\`，\`targetText\` 必须使用目标语种 **${project.targetLanguage}**，严禁抄录中文原字；无此类画面则输出空数组 \`[]\`）；\n`
-              + '6) audioAtmosphere 与 sfxBeats 重点记录真实物理环境声与动作拟音（每条 sfxBeats 必须含具体声音描述，严禁输出仅有时间码的空项）；nonSpeechMouthEvents 仅写非对白生理动作。\n'
+              + (
+                (dubAudioAbs && settings.editAudioMode === 'dubbed')
+                  ? `3) **结合本段已替换好的 ${project.targetLanguage} 译制音轨与 3×3 原片画面精准校准每条台词**：本段同步音频已经是最终喂给视频模型的 ${project.targetLanguage} 配音音轨！必须**逐字保留音频里真实说出的 ${project.targetLanguage} 台词**作为 \`targetText\` 和 \`isochronicText\`（严禁擅自改词或另起炉灶重译，避免提示词文字与视频输入音轨冲突），重点核查 mode（spoken/os）、visibility（onscreen/partial_offscreen/offscreen）、真实可见说话人 visibleSpeakerKey、emotion，并精确校准 startSec/endSec 使其严格对齐说话人在镜头中张嘴说话的区间；\n`
+                  : '3) **结合本段同步音频与 3×3 画面精准校准每条台词**：核查 mode（spoken/os）、visibility（onscreen/partial_offscreen/offscreen）、真实可见说话人 visibleSpeakerKey、emotion，并**精确校准 startSec/endSec 使其严格对齐说话人真正在镜头中张嘴说话的 shotBeat 区间**（如本段音频里确有开口说话但归属列表遗漏了前/后半句，必须补全本段真实发声的台词；若某句已落入镜头外或倾听者特写，则设 offscreen/partial_offscreen！）。针对 onscreen 开口台词写出**等拍口型英文 isochronicText**（约每秒 2.4-3.2 词，停顿用 ... 分隔，人名严守术语表）；\n'
+              )
+              + '4) 逐镜物理画面节拍 shotBeats（精炼输出，每段最多 4 条、单条 ≤ 28 字，按 [0.0-2.4s] 写清主体动作与虚拟界面）：**严禁把外部 2D 对白字幕/人物花字/平台水印写进 shotBeats，但剧情内真实存在的系统虚拟界面/全息面板/屏幕必须保留**；同时为每个出镜角色写简短精准的 `originalLocator`（≤ 18 字，只写**原片中该角色的站位/衣色/性别定位**，如“画面左侧穿黑夹克男主”，用于防多人串脸，严禁写目标欧美演员外貌）；\n'
+              + `5) **严格区分两类画面文字（极重要）**：\n`
+              + '   - `chineseTextToErase`：仅标注外部叠加层位置（如“底部中文字幕、角落水印”），严禁抄录中文台词原文，**绝不要把系统虚拟界面/全息面板/电子屏幕塞进 `chineseTextToErase`**！\n'
+              + `   - \`inWorldTextReplacements\`：只要本段画面出现短剧常见的**系统虚拟界面、全息投影、属性/蓝图/商城/任务弹窗、手环/手机/电脑屏幕、聊天框或实景标牌上的中文**，**必须读取其核心文字并直接翻译成简洁地道的 ${project.targetLanguage}** 填入 \`inWorldTextReplacements\`（例：\`[{"carrier":"蓝色全息属性面板","targetText":"NAME: SILAS | STATUS: EXHAUSTED | SKILL: LV.1 AMMO"}]\` 或 \`[{"carrier":"手环全息警告屏","targetText":"WARNING: INSUFFICIENT BALANCE · 0"}]\`，\`targetText\` 必须用目标语种 **${project.targetLanguage}**，严禁抄录中文原字；无此类画面留空数组 \`[]\`）；\n`
+              + '6) audioAtmosphere（≤ 25 字）与 sfxBeats（最多 3 条、单条 ≤ 18 字）仅记关键物理环境声与拟音；nonSpeechMouthEvents 仅写非对白生理动作。\n'
               + '严格输出合法 JSON，不要 markdown。\n\n'
               + `全剧主线记忆：${p1.seriesPremise || existingMemory?.seriesPremise || ''}\n`
               + `本集（EP${episode.episodeNo}）跨集衔接判定：${continuityLink.mode} — ${continuityLink.reason}\n`
@@ -2260,7 +2570,7 @@ export async function analyzeRemakeEpisode(
             characterId: ch.id,
             charKey: ch.charKey,
             lookId: chosenLook,
-            originalLocator: sanitizeDirectorText(String(ac.originalLocator || ch.originalVisualLocator || ch.name)),
+            originalLocator: sanitizeSourceLocator(String(ac.originalLocator || ch.originalVisualLocator || ch.name)),
           })
         }
       }

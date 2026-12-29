@@ -79,12 +79,22 @@ export const DEFAULT_REMAKE_AUDIO_STRATEGY: RemakeAudioStrategy = 'native_all'
 export type RemakeSegmentAudioMode = 'native_spoken' | 'external_dub_os'
 export type RemakeAudioTrackChoice = 'native' | 'external_dub'
 export type RemakeReferenceMode = 'edit' | 'reference'
+/**
+ * 视频编辑参考视频的输入音轨来源：
+ * - `dubbed`（默认推荐）：先用 DramaDub 英文混音轨（克隆锁死角色音色 + 原片 BGM + 物理音效、0 中文人声）替换原片音轨，
+ *   再切 480p 英文有声参考切片（`segXX_dubbed.mp4`）喂给视频编辑模型；若本集尚未译制则自动退回静音输入防中文串音
+ * - `silent`：纯静音 `-an` 输入（`segXX_silent.mp4`）
+ * - `source`：保留原片中文音轨（`segXX_with_audio.mp4`，易串原语言，仅高级手动切换）
+ */
+export type RemakeEditAudioMode = 'dubbed' | 'silent' | 'source'
 
 export interface RemakeSettings {
   maxSegmentSec: number
   resolution: '480p' | '720p' | '1080p'
   referenceMode: RemakeReferenceMode
-  /** 视频编辑模式输入参考视频是否保留原片音轨（保留原 BGM 与物理音效；关闭则走 -an 静音输入防中文串音） */
+  /** 视频编辑输入参考视频的音轨策略（默认 `dubbed`：优先用译制英文有声底片） */
+  editAudioMode: RemakeEditAudioMode
+  /** 兼容旧字段：仅当 `editAudioMode === 'source'` 时为 true（保留中文原片音轨） */
   keepSourceAudioInEdit: boolean
   concurrency: number
   enableVisualQa: boolean
@@ -100,7 +110,8 @@ export const DEFAULT_REMAKE_SETTINGS: RemakeSettings = {
   maxSegmentSec: 14.8, // 严控 <= 14.8s 避免 MP3 帧填充超出 Seedance 15.2s 上限
   resolution: '480p', // 测试默认 480p 省钱提速，正式交付可在工作台切 720p/1080p
   referenceMode: 'edit',
-  keepSourceAudioInEdit: true, // 默认保留原片 BGM 与物理音效；若遇中文串音可在界面一键切回静音 -an 输入
+  editAudioMode: 'dubbed', // 默认推荐：先用 DramaDub 替换原片音轨为英语人声+原BGM/音效，再带英文有声参考换人物对嘴
+  keepSourceAudioInEdit: false, // 仅保留原片中文音轨时为 true（默认关闭强防中文串音）
   concurrency: 4,
   enableVisualQa: true,
   enableAudioQa: true,
@@ -291,6 +302,7 @@ export interface CompiledRemakeSlotInput {
     | 'prop_master'
     | 'reference_video_silent'
     | 'reference_video_with_audio'
+    | 'reference_video_dubbed'
     | 'voice_sample'
   entityId?: number
   entityKey?: string
@@ -381,11 +393,18 @@ export function parseRemakeSettings(raw?: string | null): RemakeSettings {
         : DEFAULT_REMAKE_SETTINGS.resolution
     const referenceMode: RemakeReferenceMode =
       obj.referenceMode === 'reference' ? 'reference' : 'edit'
+    const rawEditAudio = String(obj.editAudioMode || '').trim().toLowerCase()
+    const editAudioMode: RemakeEditAudioMode =
+      rawEditAudio === 'dubbed' || rawEditAudio === 'silent' || rawEditAudio === 'source'
+        ? (rawEditAudio as RemakeEditAudioMode)
+        : (obj.keepSourceAudioInEdit === true ? 'source' : DEFAULT_REMAKE_SETTINGS.editAudioMode)
+    const keepSourceAudioInEdit = editAudioMode === 'source'
     return {
       maxSegmentSec: Math.min(28, Math.max(6, Number(obj.maxSegmentSec ?? DEFAULT_REMAKE_SETTINGS.maxSegmentSec) || 14.8)),
       resolution,
       referenceMode,
-      keepSourceAudioInEdit: obj.keepSourceAudioInEdit !== false,
+      editAudioMode,
+      keepSourceAudioInEdit,
       concurrency: clampRemakeConcurrency(obj.concurrency ?? DEFAULT_REMAKE_SETTINGS.concurrency),
       enableVisualQa: obj.enableVisualQa !== false,
       enableAudioQa: obj.enableAudioQa !== false,

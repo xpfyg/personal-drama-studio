@@ -103,6 +103,7 @@ export interface CompiledRemakeSlotInput {
     | 'prop_master'
     | 'reference_video_silent'
     | 'reference_video_with_audio'
+    | 'reference_video_dubbed'
     | 'voice_sample'
   entityId?: number
   entityKey?: string
@@ -143,6 +144,7 @@ export interface RemakeSettings {
   maxSegmentSec: number
   resolution: '480p' | '720p' | '1080p'
   referenceMode?: 'edit' | 'reference'
+  editAudioMode?: 'dubbed' | 'silent' | 'source'
   keepSourceAudioInEdit?: boolean
   concurrency: number
   enableVisualQa: boolean
@@ -198,6 +200,7 @@ export interface RemakeEpisodeItem {
   episode_no: number
   title: string
   source_video_path: string | null
+  dubbed_video_path?: string | null
   poster_path: string | null
   first_frame_path?: string | null
   duration_sec: number | null

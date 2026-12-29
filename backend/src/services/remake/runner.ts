@@ -22,6 +22,7 @@ import { runRemakeTakeAudioQa, runRemakeTakeVisualQa } from './audio-qa.js'
 import {
   ensureRemakeInputVideo480p,
   ensureRemakeSegmentAudioClip480p,
+  ensureRemakeSegmentDubbedClip480p,
   recompileRemakeSegmentPrompt,
 } from './series-bible.js'
 import {
@@ -39,7 +40,50 @@ import {
 } from './types.js'
 
 const POLL_INTERVAL_MS = 4000
-const TAKE_TIMEOUT_MS = 25 * 60 * 1000 // 25 分钟（1500s）
+/** 单条任务在真正提交给上游（离开本地 queued 队列）后的执行超时上限：30 分钟 */
+export const TAKE_ACTIVE_TIMEOUT_MS = 30 * 60 * 1000
+/** 单条任务在本地并发队列等待槽位的最大兜底时长：6 小时（排队期间绝不扣减上游执行超时） */
+export const TAKE_QUEUE_MAX_WAIT_MS = 6 * 60 * 60 * 1000
+
+export interface RemakeTakeTimeoutState {
+  watchStartedMs: number
+  activeStartedMs: number | null
+}
+
+/**
+ * 复刻任务超时判定：
+ * - `sysTask.stage === 'queued'` 表示任务仍在本地并发池排队、尚未发往中转站，此时不消耗上游执行超时；
+ * - 仅当任务离开本地队列进入 `submitting` / `polling` / `transferring` / `downloading` 后，才开始计算 30 分钟执行超时。
+ */
+export function evaluateRemakeTakeTimeout(
+  state: RemakeTakeTimeoutState,
+  sysStage: string | null | undefined,
+  nowMs: number,
+  opts?: { activeTimeoutMs?: number; queueMaxWaitMs?: number },
+): { timedOut: boolean; reason: string | null; nextActiveStartedMs: number | null } {
+  const activeLimit = opts?.activeTimeoutMs ?? TAKE_ACTIVE_TIMEOUT_MS
+  const queueLimit = opts?.queueMaxWaitMs ?? TAKE_QUEUE_MAX_WAIT_MS
+  if (sysStage === 'queued') {
+    if (nowMs - state.watchStartedMs >= queueLimit) {
+      return {
+        timedOut: true,
+        reason: `本地并发队列等待超时（超过 ${Math.round(queueLimit / 60000)} 分钟仍未获得执行槽位）`,
+        nextActiveStartedMs: state.activeStartedMs,
+      }
+    }
+    return { timedOut: false, reason: null, nextActiveStartedMs: state.activeStartedMs }
+  }
+
+  const activeStart = state.activeStartedMs ?? nowMs
+  if (nowMs - activeStart >= activeLimit) {
+    return {
+      timedOut: true,
+      reason: `上游视频生成超时（提交执行后超过 ${Math.round(activeLimit / 60000)} 分钟未完成）`,
+      nextActiveStartedMs: activeStart,
+    }
+  }
+  return { timedOut: false, reason: null, nextActiveStartedMs: activeStart }
+}
 
 const activeWatchers = new Set<number>()
 const inFlightSegmentSubmissions = new Set<number>()
@@ -259,7 +303,28 @@ async function submitSingleTakeAttempt(
 
     let refVideo480pPath: string | null = null
     if (refMode === 'edit' && compiled.refVideoPath) {
-      if (settings.keepSourceAudioInEdit) {
+      if (
+        settings.editAudioMode === 'dubbed'
+        && episode.dubbedAudioPath
+        && fs.existsSync(toAbsPath(episode.dubbedAudioPath))
+        && episode.sourceVideoPath
+        && fs.existsSync(toAbsPath(episode.sourceVideoPath))
+      ) {
+        refVideo480pPath = await ensureRemakeSegmentDubbedClip480p({
+          projectId,
+          episodeId,
+          segmentIndex: segment.segmentIndex,
+          sourceVideoRelOrAbs: episode.sourceVideoPath,
+          dubbedAudioRelOrAbs: episode.dubbedAudioPath,
+          startSec: segment.startSec,
+          durationSec: segment.durationSec,
+          width: episode.width,
+          height: episode.height,
+        })
+        if (!refVideo480pPath) {
+          refVideo480pPath = await ensureRemakeInputVideo480p(compiled.refVideoPath, { preserveAudio: true })
+        }
+      } else if (settings.editAudioMode === 'source' || settings.keepSourceAudioInEdit) {
         if (episode.sourceVideoPath && fs.existsSync(toAbsPath(episode.sourceVideoPath))) {
           refVideo480pPath = await ensureRemakeSegmentAudioClip480p({
             projectId,
@@ -324,8 +389,13 @@ async function submitSingleTakeAttempt(
         maxConcurrency,
       })
 
+      const [createdSys] = await db.select({ stage: schema.sysTask.stage })
+        .from(schema.sysTask)
+        .where(eq(schema.sysTask.id, sysTaskId))
+      const initialTakeStatus = createdSys?.stage === 'queued' ? 'queued' : 'processing'
+
       await db.update(schema.remakeTakes)
-        .set({ sysTaskId, status: 'processing', updatedAt: now() })
+        .set({ sysTaskId, status: initialTakeStatus, updatedAt: now() })
         .where(eq(schema.remakeTakes.id, takeRow.id))
 
       await db.update(schema.remakeEpisodes)
@@ -346,13 +416,77 @@ async function submitSingleTakeAttempt(
   }
 }
 
+async function finalizeCompletedRemakeTake(
+  take: typeof schema.remakeTakes.$inferSelect,
+  sysTask: typeof schema.sysTask.$inferSelect,
+  opts?: { onlyAdoptIfEmpty?: boolean },
+): Promise<boolean> {
+  if (!sysTask.localPath || !fs.existsSync(toAbsPath(sysTask.localPath))) return false
+  const [project] = await db.select().from(schema.remakeProjects).where(eq(schema.remakeProjects.id, take.projectId))
+  const [episode] = await db.select().from(schema.remakeEpisodes).where(eq(schema.remakeEpisodes.id, take.episodeId))
+  const [segment] = await db.select().from(schema.remakeSegments).where(eq(schema.remakeSegments.id, take.segmentId))
+  if (!project || !episode || !segment) return false
+
+  const settings = parseRemakeSettings(project.settingsJson)
+  const takesDir = path.join(STORAGE_ROOT, 'remake', String(take.projectId), `ep_${take.episodeId}`, 'takes')
+  await fsp.mkdir(takesDir, { recursive: true })
+  const rawAbs = path.join(takesDir, `take_${take.id}_raw.mp4`)
+  const normAbs = path.join(takesDir, `take_${take.id}_norm.mp4`)
+  await fsp.copyFile(toAbsPath(sysTask.localPath), rawAbs)
+
+  // native_all、native_spoken 或有声底片参考（_dubbed / _with_audio）归一化时完整保留原生音频流，并按配置分辨率档位输出
+  const preserveAudio =
+    project.audioStrategy === 'native_all'
+    || segment.audioMode === 'native_spoken'
+    || Boolean(take.refVideoPath && /_(?:with_audio|dubbed)\.mp4$/i.test(take.refVideoPath))
+  const canvas = resolveNormCanvas(settings.resolution, episode.width, episode.height)
+  const normRes = await normalizeVideoTake(rawAbs, normAbs, {
+    targetDurationSec: segment.durationSec,
+    width: canvas.width,
+    height: canvas.height,
+    fps: Math.round(episode.fps || 25),
+    preserveAudio,
+  })
+
+  const rawRel = toRelPath(rawAbs)
+  const normRel = toRelPath(normAbs)
+  await db.update(schema.remakeTakes)
+    .set({
+      status: 'completed',
+      errorMsg: null,
+      rawVideoPath: rawRel,
+      normVideoPath: normRel,
+      actualDurationSec: normRes.actualDurationSec,
+      updatedAt: now(),
+    })
+    .where(eq(schema.remakeTakes.id, take.id))
+
+  // 自动执行双质检（原生语音 WER 听审 + 视觉 6 格并排 QA），仅写入评估报告供人工审阅，绝不自动重抽
+  if (settings.enableAudioQa && segment.audioMode === 'native_spoken') {
+    await runRemakeTakeAudioQa(take.id).catch(() => {})
+  }
+  if (settings.enableVisualQa) {
+    await runRemakeTakeVisualQa(take.id).catch(() => {})
+  }
+
+  // 自动采纳最新完成的 Take（历史超时回收时仅在当前段尚未采纳其他版本时自动采纳，避免覆盖新版本）
+  if (!opts?.onlyAdoptIfEmpty || !segment.adoptedTakeId) {
+    await db.update(schema.remakeSegments)
+      .set({ adoptedTakeId: take.id, updatedAt: now() })
+      .where(eq(schema.remakeSegments.id, segment.id))
+  }
+
+  return true
+}
+
 async function watchRemakeTake(takeId: number): Promise<void> {
   if (activeWatchers.has(takeId)) return
   activeWatchers.add(takeId)
-  const startedMs = Date.now()
+  const watchStartedMs = Date.now()
+  let activeStartedMs: number | null = null
 
   try {
-    while (Date.now() - startedMs < TAKE_TIMEOUT_MS) {
+    while (true) {
       const [take] = await db.select().from(schema.remakeTakes).where(eq(schema.remakeTakes.id, takeId))
       if (!take || take.status === 'completed' || take.status === 'failed') return
       if (!take.sysTaskId) return
@@ -374,64 +508,35 @@ async function watchRemakeTake(takeId: number): Promise<void> {
       }
 
       if (sysTask.status === 'completed' && sysTask.localPath && fs.existsSync(toAbsPath(sysTask.localPath))) {
-        const [project] = await db.select().from(schema.remakeProjects).where(eq(schema.remakeProjects.id, take.projectId))
-        const [episode] = await db.select().from(schema.remakeEpisodes).where(eq(schema.remakeEpisodes.id, take.episodeId))
-        const [segment] = await db.select().from(schema.remakeSegments).where(eq(schema.remakeSegments.id, take.segmentId))
-        if (!project || !episode || !segment) return
+        await finalizeCompletedRemakeTake(take, sysTask)
+        return
+      }
 
-        const settings = parseRemakeSettings(project.settingsJson)
-        const takesDir = path.join(STORAGE_ROOT, 'remake', String(take.projectId), `ep_${take.episodeId}`, 'takes')
-        await fsp.mkdir(takesDir, { recursive: true })
-        const rawAbs = path.join(takesDir, `take_${take.id}_raw.mp4`)
-        const normAbs = path.join(takesDir, `take_${take.id}_norm.mp4`)
-        await fsp.copyFile(toAbsPath(sysTask.localPath), rawAbs)
-
-        // native_all 或 native_spoken 段归一化时完整保留模型原生对嘴音频流，并按配置分辨率档位输出（避免 480p 盲目放大）
-        const preserveAudio = project.audioStrategy === 'native_all' || segment.audioMode === 'native_spoken'
-        const canvas = resolveNormCanvas(settings.resolution, episode.width, episode.height)
-        const normRes = await normalizeVideoTake(rawAbs, normAbs, {
-          targetDurationSec: segment.durationSec,
-          width: canvas.width,
-          height: canvas.height,
-          fps: Math.round(episode.fps || 25),
-          preserveAudio,
-        })
-
-        const rawRel = toRelPath(rawAbs)
-        const normRel = toRelPath(normAbs)
+      // 如实同步排队/执行状态，让界面区分「排队中」与「正在中转站生成」
+      const expectedStatus = sysTask.stage === 'queued' ? 'queued' : 'processing'
+      if (take.status !== expectedStatus) {
         await db.update(schema.remakeTakes)
-          .set({
-            status: 'completed',
-            rawVideoPath: rawRel,
-            normVideoPath: normRel,
-            actualDurationSec: normRes.actualDurationSec,
-            updatedAt: now(),
-          })
-          .where(eq(schema.remakeTakes.id, take.id))
+          .set({ status: expectedStatus, updatedAt: now() })
+          .where(eq(schema.remakeTakes.id, takeId))
+      }
 
-        // 自动执行双质检（原生语音 WER 听审 + 视觉 6 格并排 QA），仅写入评估报告供人工审阅，绝不自动重抽
-        if (settings.enableAudioQa && segment.audioMode === 'native_spoken') {
-          await runRemakeTakeAudioQa(take.id).catch(() => {})
-        }
-        if (settings.enableVisualQa) {
-          await runRemakeTakeVisualQa(take.id).catch(() => {})
-        }
-
-        // 自动采纳最新完成的 Take（是否重抽完全由用户在界面手动决定）
-        await db.update(schema.remakeSegments)
-          .set({ adoptedTakeId: take.id, updatedAt: now() })
-          .where(eq(schema.remakeSegments.id, segment.id))
-
+      const timeoutCheck = evaluateRemakeTakeTimeout(
+        { watchStartedMs, activeStartedMs },
+        sysTask.stage,
+        Date.now(),
+      )
+      activeStartedMs = timeoutCheck.nextActiveStartedMs
+      if (timeoutCheck.timedOut) {
+        const timeoutErr = timeoutCheck.reason || '上游视频生成超时'
+        await db.update(schema.remakeTakes)
+          .set({ status: 'failed', errorMsg: timeoutErr, updatedAt: now() })
+          .where(eq(schema.remakeTakes.id, takeId))
+        await cancelSysTask(sysTask.id, timeoutErr).catch(() => {})
         return
       }
 
       await new Promise(r => setTimeout(r, POLL_INTERVAL_MS))
     }
-
-    const timeoutErr = `任务等待超时（超过 ${Math.round(TAKE_TIMEOUT_MS / 60000)} 分钟）`
-    await db.update(schema.remakeTakes)
-      .set({ status: 'failed', errorMsg: timeoutErr, updatedAt: now() })
-      .where(eq(schema.remakeTakes.id, takeId))
   } finally {
     activeWatchers.delete(takeId)
   }
@@ -605,7 +710,8 @@ export async function stopRemakeEpisodeRenders(
 }
 
 /**
- * 服务端重启时自动恢复所有 processing 状态的复刻渲染监听，并收敛未完成入队的陈旧记录
+ * 服务端重启时自动恢复所有 queued/processing 状态的复刻渲染监听，
+ * 收敛未完成入队的陈旧记录，并自动回收因旧版 25 分钟排队计时误标超时但底层 sys_task 已实际完成出片的 Take
  */
 export async function resumeInterruptedRemakeTasks(): Promise<void> {
   const rows = await db.select().from(schema.remakeTakes)
@@ -618,6 +724,19 @@ export async function resumeInterruptedRemakeTasks(): Promise<void> {
       await db.update(schema.remakeTakes)
         .set({ status: 'failed', errorMsg: row.errorMsg || '服务重启前任务未完成入队，请重新提交', updatedAt: now() })
         .where(eq(schema.remakeTakes.id, row.id))
+    }
+  }
+
+  // 自动回收此前被误判「任务等待超时」但中转站已实际完成并落盘的 Take，避免白扣费丢片
+  const timedOutRows = await db.select().from(schema.remakeTakes)
+    .where(eq(schema.remakeTakes.status, 'failed'))
+    .orderBy(desc(schema.remakeTakes.id))
+    .limit(50)
+  for (const row of timedOutRows) {
+    if (!row.sysTaskId || !String(row.errorMsg || '').includes('超时')) continue
+    const [sysTask] = await db.select().from(schema.sysTask).where(eq(schema.sysTask.id, row.sysTaskId))
+    if (sysTask && sysTask.status === 'completed' && sysTask.localPath && fs.existsSync(toAbsPath(sysTask.localPath))) {
+      await finalizeCompletedRemakeTake(row, sysTask, { onlyAdoptIfEmpty: true }).catch(() => {})
     }
   }
 }

@@ -248,12 +248,13 @@
               <option :value="4">4 路并发（默认上限）</option>
             </select>
           </label>
-          <label v-if="form.reference_mode === 'edit'" class="f-item full f-check-card">
-            <input v-model="form.keep_source_audio_in_edit" type="checkbox" />
-            <div>
-              <strong>视频编辑输入保留原片 BGM 与物理音效（默认开启）</strong>
-              <span class="f-check-sub">开启后向视频编辑模型输入 480p 原声切片，由模型保留原片 BGM/音效并替换中文人声；关闭则改为静音（-an）输入以彻底杜绝中文串音。</span>
-            </div>
+          <label v-if="form.reference_mode === 'edit'" class="f-item full">
+            <span>视频编辑参考输入音轨（默认先换英语音轨再拆镜替换人物）</span>
+            <select v-model="form.edit_audio_mode" class="f-select">
+              <option value="dubbed">译制英文有声底片（默认推荐 · 先换 DramaDub 英语人声+原BGM/音效，0中文串音+全集锁音色）</option>
+              <option value="silent">静音输入 (-an · 纯靠提示词生成声音，无原片 BGM)</option>
+              <option value="source">原片中文音轨（易串中文，仅特殊无对白场景手动开启）</option>
+            </select>
           </label>
           <label class="f-item full">
             <span>对白口型与音轨策略</span>
@@ -329,7 +330,7 @@ const form = reactive({
   director_model: 'seed-2-2-turbo-261215',
   video_model: 'happywan',
   reference_mode: 'edit' as 'edit' | 'reference',
-  keep_source_audio_in_edit: true,
+  edit_audio_mode: 'dubbed' as 'dubbed' | 'silent' | 'source',
   resolution: '480p' as '480p' | '720p' | '1080p',
   concurrency: 4,
   audio_strategy: 'native_all',
@@ -385,13 +386,14 @@ async function handleCreate() {
   if (!form.title.trim()) return
   creating.value = true
   try {
-    const { resolution, reference_mode, keep_source_audio_in_edit, concurrency, ...rest } = form
+    const { resolution, reference_mode, edit_audio_mode, concurrency, ...rest } = form
     const created = await remakeAPI.create({
       ...rest,
       settings: {
         resolution,
         referenceMode: reference_mode,
-        keepSourceAudioInEdit: keep_source_audio_in_edit,
+        editAudioMode: edit_audio_mode,
+        keepSourceAudioInEdit: edit_audio_mode === 'source',
         concurrency: Math.min(4, Math.max(1, Number(concurrency) || 4)),
       },
     })

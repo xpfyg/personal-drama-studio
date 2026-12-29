@@ -13,6 +13,7 @@ import {
   isHappyWanModel,
   type CompiledRemakeSlotInput,
   type RemakeDialogueLine,
+  type RemakeEditAudioMode,
   type RemakeEpisodeContinuityLink,
   type RemakeLookAsset,
   type RemakeMissingAssetWarning,
@@ -133,7 +134,9 @@ function neutralizeConflictingSourceAttire(text: string, targetLooksConcat: stri
   return s
 }
 
-const IN_WORLD_DISPLAY_CARRIER_RE = /全息|虚拟影像|虚拟屏|虚拟界面|虚拟面板|属性面板|状态面板|蓝图面板|系统面板|系统界面|手环[^，,。；;]{0,6}屏|警告屏|电子屏|电脑屏|手机屏|监控屏|仪表盘|显示屏|光屏|投影屏|HUD|指示牌|路牌|霓虹招牌|招牌|标牌|铭牌/i
+const IN_WORLD_DISPLAY_CARRIER_RE = /全息|虚拟影像|虚拟屏|虚拟界面|虚拟面板|系统虚拟|属性面板|状态面板|蓝图面板|系统面板|系统界面|任务面板|商城界面|弹窗界面|手环[^，,。；;]{0,6}屏|警告屏|电子屏|电脑屏|手机屏|监控屏|仪表盘|显示屏|光屏|投影屏|HUD|指示牌|路牌|霓虹招牌|招牌|标牌|铭牌/i
+
+const SOURCE_BEAT_OVERLAY_RE = /[，,、；;：:\s]*(?:画面)?(?:[左右上下底顶中]*侧?)?(?:出现|带有|附带|显示|浮现|弹出)[^，,。；;]*(?:竖排|横排|人物介绍|角色介绍|人物名牌|花字|中文字幕|英文字幕|双语字幕|字幕条|字幕|平台水印|版权免责)[^，,。；;]*/gi
 
 function hasInWorldDisplayCarrier(plan: RemakeSegmentDirectorPlan | null): boolean {
   if (!plan) return false
@@ -147,6 +150,106 @@ function hasInWorldDisplayCarrier(plan: RemakeSegmentDirectorPlan | null): boole
   return IN_WORLD_DISPLAY_CARRIER_RE.test(hay)
 }
 
+function extractInWorldCarrierHints(plan: RemakeSegmentDirectorPlan | null): string[] {
+  if (!plan) return []
+  const hits: string[] = []
+  const candidates = [
+    ...(Array.isArray(plan.shotBeats) ? plan.shotBeats : []),
+    plan.actionSummary || '',
+  ]
+  for (const raw of candidates) {
+    const clean = String(raw || '').replace(SOURCE_BEAT_OVERLAY_RE, '').trim()
+    if (!clean || !IN_WORLD_DISPLAY_CARRIER_RE.test(clean)) continue
+    // 按句读/逗号取核心视觉短句，严禁在词中间硬截断
+    const firstClause = clean.split(/[，,。；;]+/).slice(0, 2).join('，').trim()
+    const compact = compactBeatLine(firstClause || clean, 42)
+    if (compact && !hits.includes(compact)) hits.push(compact)
+    if (hits.length >= 1) break
+  }
+  return hits
+}
+
+/**
+ * 清洗并压缩原片人物定位词（≤ 28 字），剔除误注入的“欧美/金发/冰蓝眼眸”等目标演员特征，
+ * 避免“替换 视频1 中「欧美年轻男性…」为 图1”的自相矛盾与长段服饰重复堆砌。
+ */
+function compactSourceLocator(raw: string | null | undefined, fallbackName: string): string {
+  const s = String(raw || '').trim()
+  if (!s) return fallbackName
+  const cleanedParts = s
+    .replace(/^(?:原片中?的?|视频1中?的?)/, '')
+    .split(/[，,；;。]+/)
+    .map(p => p
+      .replace(/(?:欧美|西方|白人|拉美|金发|碧眼|冰蓝眼眸|浅绿灰眸|祖母绿眸|冷绿眸|冷峻锐利|五官深邃|骨相立体)/g, '')
+      .replace(/^[\s的与及、]+|[\s的与及、]+$/g, '')
+      .trim())
+    .filter(p => p.length >= 2)
+  if (!cleanedParts.length) return fallbackName
+  let acc = ''
+  for (const part of cleanedParts) {
+    const next = acc ? `${acc}、${part}` : part
+    if (next.length > 28) {
+      if (!acc) acc = part.slice(0, 28)
+      break
+    }
+    acc = next
+    if (cleanedParts.indexOf(part) >= 1) break
+  }
+  return acc || fallbackName
+}
+
+function compactStyleSummary(targetLocale: string, sceneStyle: string, episodeGenreAndTone: string): string {
+  const parts: string[] = []
+  const loc = String(targetLocale || '欧美写实电影质感短剧').trim().replace(/[。；;.]+$/g, '')
+  if (loc) parts.push(loc)
+  const sc = String(sceneStyle || '').trim().replace(/[。；;.]+$/g, '')
+  if (sc && !parts.includes(sc)) parts.push(sc.slice(0, 24))
+  const genreFirst = String(episodeGenreAndTone || '').trim().split(/[，,。；;]+/)[0]?.trim() || ''
+  if (genreFirst && genreFirst.length <= 22 && !parts.some(p => p.includes(genreFirst))) {
+    parts.push(genreFirst)
+  }
+  return parts.join('，')
+}
+
+function closeUnbalancedParens(text: string): string {
+  let out = text
+  const openCn = (out.match(/（/g) || []).length
+  const closeCn = (out.match(/）/g) || []).length
+  if (openCn > closeCn) out += '）'.repeat(openCn - closeCn)
+  const openEn = (out.match(/\(/g) || []).length
+  const closeEn = (out.match(/\)/g) || []).length
+  if (openEn > closeEn) out += ')'.repeat(openEn - closeEn)
+  return out
+}
+
+function compactBeatLine(raw: string, maxChars: number): string {
+  const s = String(raw || '').trim().replace(/[。；;，,\s]+$/, '')
+  if (s.length <= maxChars) return s
+  const clauses = s.split(/[，,。；;]+/).map(c => c.trim()).filter(Boolean)
+  if (clauses.length > 1) {
+    let acc = ''
+    for (const c of clauses) {
+      const next = acc ? `${acc}，${c}` : c
+      if (next.length > maxChars) break
+      acc = next
+    }
+    if (acc.length >= Math.min(8, Math.floor(maxChars * 0.35))) return closeUnbalancedParens(acc)
+  }
+  const cut = s.slice(0, maxChars)
+  const lastSpace = cut.lastIndexOf(' ')
+  const trimmed = (lastSpace >= Math.floor(maxChars * 0.6) ? cut.slice(0, lastSpace) : cut).replace(/[，,、；;：\s]+$/, '')
+  return closeUnbalancedParens(trimmed)
+}
+
+function compactShortTag(raw: string | null | undefined, maxChars: number): string {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  const first = s.split(/[，,。；;、]+/)[0]?.trim() || s
+  return first.length <= maxChars ? first : first.slice(0, maxChars)
+}
+
+const EXTERNAL_2D_OVERLAY_CARRIER_RE = /(?:人物名牌|角色名花字|人物介绍|角色介绍|花字|对白字幕|底部.*字幕|顶部.*字幕|中文字幕|英文字幕|双语字幕|字幕条|平台水印|版权免责)/i
+
 function normalizeInWorldTextReplacements(
   items: RemakeSegmentDirectorPlan['inWorldTextReplacements'],
 ): Array<{ carrier: string; targetText: string }> {
@@ -156,7 +259,7 @@ function normalizeInWorldTextReplacements(
     if (!item || typeof item !== 'object') continue
     const carrier = String(item.carrier || '').trim().replace(/[。；;，,\s]+$/g, '')
     const targetText = String(item.targetText || '').trim()
-    if (carrier && targetText) {
+    if (carrier && targetText && !EXTERNAL_2D_OVERLAY_CARRIER_RE.test(carrier)) {
       out.push({ carrier, targetText })
     }
   }
@@ -205,7 +308,9 @@ export function buildRemakeVideoEditPrompt(opts: {
   durationSec: number
   audioMode: RemakeSegmentAudioMode
   sourceSilentClipPath: string | null
-  /** 视频编辑输入是否保留原片音频（保留原片 BGM 与物理音效；默认 false 保持旧调用兼容，由 series-bible 按项目设置显式透传） */
+  /** 视频编辑输入参考视频的音轨来源：dubbed(已换英文人声+原BGM/音效) | source(保留中文原声) | silent(静音 -an) */
+  editAudioSource?: RemakeEditAudioMode
+  /** 兼容旧入参：保留原片中文音轨（当未传 editAudioSource 时回退判定） */
   keepSourceAudioInEdit?: boolean
   characters: PromptBoundCharacter[]
   scenes: PromptBoundScene[]
@@ -220,7 +325,11 @@ export function buildRemakeVideoEditPrompt(opts: {
   const isHw = isHappyWanModel(opts.model)
   const isEditMode = opts.referenceMode === 'edit'
   const useRefVideo = isEditMode && Boolean(opts.sourceSilentClipPath)
-  const keepSourceAudio = useRefVideo && Boolean(opts.keepSourceAudioInEdit)
+  const resolvedEditAudio: RemakeEditAudioMode = useRefVideo
+    ? (opts.editAudioSource || (opts.keepSourceAudioInEdit ? 'source' : 'silent'))
+    : 'silent'
+  const isDubbedAudioRef = useRefVideo && resolvedEditAudio === 'dubbed'
+  const keepSourceAudio = useRefVideo && resolvedEditAudio === 'source'
   const imgPrefix = isHw ? '图' : '@图片'
   const vidRef = isHw ? '视频1' : '@视频1'
   const audPrefix = isHw ? '音频' : '@音频'
@@ -385,13 +494,19 @@ export function buildRemakeVideoEditPrompt(opts: {
       kind: 'video',
       slot: 1,
       tag: vidRef,
-      role: keepSourceAudio ? 'reference_video_with_audio' : 'reference_video_silent',
-      label: keepSourceAudio
-        ? `原片第 ${opts.segmentIndex} 段 480p 原声视频（保留原BGM+音效）`
-        : `原片第 ${opts.segmentIndex} 段 480p 静音视频`,
-      subLabel: keepSourceAudio
-        ? `${opts.startSec.toFixed(1)}s–${opts.endSec.toFixed(1)}s (${opts.durationSec.toFixed(1)}s · 480p 保留原BGM与音效)`
-        : `${opts.startSec.toFixed(1)}s–${opts.endSec.toFixed(1)}s (${opts.durationSec.toFixed(1)}s · 480p 静音 -an)`,
+      role: isDubbedAudioRef
+        ? 'reference_video_dubbed'
+        : (keepSourceAudio ? 'reference_video_with_audio' : 'reference_video_silent'),
+      label: isDubbedAudioRef
+        ? `原片第 ${opts.segmentIndex} 段 480p 译制有声底片（已换${localizeLangZh(opts.targetLanguage)}人声+原BGM/音效）`
+        : (keepSourceAudio
+          ? `原片第 ${opts.segmentIndex} 段 480p 原声视频（保留原BGM+音效）`
+          : `原片第 ${opts.segmentIndex} 段 480p 静音视频`),
+      subLabel: isDubbedAudioRef
+        ? `${opts.startSec.toFixed(1)}s–${opts.endSec.toFixed(1)}s (${opts.durationSec.toFixed(1)}s · 480p 已替换目标语种音轨)`
+        : (keepSourceAudio
+          ? `${opts.startSec.toFixed(1)}s–${opts.endSec.toFixed(1)}s (${opts.durationSec.toFixed(1)}s · 480p 保留原BGM与音效)`
+          : `${opts.startSec.toFixed(1)}s–${opts.endSec.toFixed(1)}s (${opts.durationSec.toFixed(1)}s · 480p 静音 -an)`),
       path: refVideoPath,
     })
   }
@@ -458,110 +573,123 @@ export function buildRemakeVideoEditPrompt(opts: {
     }
   }
 
-  // ─── 组装工业级视频编辑/兜底提示词 ───
+  // ─── 组装 HappyWan 精炼高权重四段式提示词（总长精控，去字幕与虚拟界面转目标语种置顶！） ───
   const arZh = localizeAspectZh(opts.aspectRatio)
   const langZh = localizeLangZh(opts.targetLanguage)
-  const styleParts = [
-    opts.targetLocale || '欧美写实电影质感短剧',
-    opts.episodeGenreAndTone,
-    opts.sceneStyle,
-  ].map(s => String(s || '').trim().replace(/[。；;.]+$/g, '')).filter(Boolean)
-  const mergedStyle = Array.from(new Set(styleParts)).join('，')
+  const mergedStyle = compactStyleSummary(opts.targetLocale, opts.sceneStyle, opts.episodeGenreAndTone)
+  const plan = opts.directorPlan
+  const inWorldTexts = normalizeInWorldTextReplacements(plan?.inWorldTextReplacements)
+  const hasInWorldUi = inWorldTexts.length > 0 || hasInWorldDisplayCarrier(plan)
+  const uiHints = inWorldTexts.length === 0 && hasInWorldUi ? extractInWorldCarrierHints(plan) : []
 
-  const lines: string[] = [
-    `${arZh}${mergedStyle}。`,
-    '【参考素材与跨集造型锁定（沿用/调整/排除）】',
-  ]
+  const lines: string[] = []
 
+  // 1) 顶部核心编辑指令（最高注意力区：参考底片 + 强制去字幕 + 强制系统虚拟界面/画面中文转目标语种）
   if (useRefVideo) {
-    const screenTextClause = `彻底清除 ${vidRef} 画面底部对白硬字幕条、后期人物名牌花字及角落平台水印并自然补全底层画面；若 ${vidRef} 画面内本身包含全息投影、虚拟影像、系统/属性/蓝图界面、电子屏幕或实体招牌标牌上的中文文字，**严禁擦成空白空框**，必须完整保留原有虚拟影像边框、发光质感与排版结构，并将其中所有中文文字统一翻译重绘为自然清晰、拼写准确的${langZh}文字`
-    if (keepSourceAudio) {
+    lines.push(
+      `基于 ${vidRef} 做${arZh}${mergedStyle}视频编辑，沿用 ${vidRef} 的切镜、景别、运镜与动作节奏，不要慢动作。`,
+      `【去字幕】彻底清除 ${vidRef} 画面底部与顶部硬字幕、花字及水印，自然补全底图，全片纯净无字幕无水印。`,
+    )
+    if (inWorldTexts.length > 0) {
       lines.push(
-        needsNativeVoice
-          ? `- 严格保留 ${vidRef} 的每一处切镜点、景别（特写/近景/中景/全景）、机位运镜与人物肢体动作轨迹，${screenTextClause}；保留并延续 ${vidRef} 原片的背景音乐（BGM）与物理环境音效，无需外部音色参考，**彻底替换原片中文人声对白，直接将开口角色的说话语言改为${langZh}并彻底重绘嘴唇开合与下颌动作，使其精准匹配下方${langZh}台词的音节与停顿（严禁照搬原片旧中文嘴型，严禁残留原片中文人声）**，不要慢动作。`
-          : `- 严格沿用 ${vidRef} 的每一处切镜点、景别（特写/近景/中景/全景）、机位运镜与人物肢体动作轨迹，${screenTextClause}；保留并延续 ${vidRef} 原片的背景音乐（BGM）与物理环境音效，仅去除原片中文人声，严禁新增或删减切镜，不要慢动作。`,
+        `【画面中文转${langZh}】保留 ${vidRef} 中系统虚拟界面、全息面板、电子屏幕与标牌的原发光框架与版式（严禁留汉字或擦成空白空框），按以下${langZh}重绘：`,
+      )
+      for (const item of inWorldTexts) {
+        lines.push(`- ${item.carrier}：统一以清晰${langZh}显示 "${item.targetText}"`)
+      }
+    } else if (hasInWorldUi) {
+      const hintSuffix = uiHints.length ? `（${uiHints[0]}）` : ''
+      lines.push(
+        `【画面中文转${langZh}】本段含系统虚拟界面/全息面板${hintSuffix}：完整保留原发光框架、特效与版式，将面板及画面内全部中文标题、姓名、属性、状态与标牌统一翻译重绘为清晰地道的${langZh}文字（严禁留汉字，严禁擦成空白空框）。`,
       )
     } else {
       lines.push(
-        needsNativeVoice
-          ? `- 严格保留 ${vidRef} 的每一处切镜点、景别（特写/近景/中景/全景）、机位运镜与人物肢体动作轨迹，${screenTextClause}；无需外部音色参考，**直接将开口角色的说话语言改为${langZh}并彻底重绘嘴唇开合与下颌动作，使其精准匹配下方${langZh}台词的音节与停顿（严禁照搬原片旧中文嘴型）**，不要慢动作。`
-          : `- 严格沿用 ${vidRef} 的每一处切镜点、景别（特写/近景/中景/全景）、机位运镜与人物肢体动作轨迹，${screenTextClause}，严禁新增或删减切镜，不要慢动作。`,
-      )
-    }
-    if (!isUnmanned && sceneTags.length) {
-      const sAll = sceneTags.map(s => s.tag).join(' / ')
-      lines.push(
-        `- 【严禁空景吞人与异常重影】${sAll} 仅用于替换环境风格、建筑材质与电影光影，绝不允许用无人空景顶替 ${vidRef} 中任何有人物出镜的镜头或特写，严禁制造非原片的半透明重影或双重曝光。`,
+        `【画面中文转${langZh}】若 ${vidRef} 出现系统虚拟界面、全息面板、电子屏幕或实景标牌上的中文，完整保留原发光框架与版式，统一翻译重绘为清晰地道的${langZh}文字（严禁留汉字，严禁擦成空白空框）。`,
       )
     }
   } else {
     lines.push(
-      `- 纯分镜复刻模式（无参考视频输入）：严格按照下方时间戳分镜节拍表还原每一镜的景别、人物动作与情绪张力，切镜利落紧凑，不要慢动作。`,
+      `纯分镜复刻模式（无参考视频输入）：${arZh}${mergedStyle}，按下方分镜节拍还原景别与动作，不要慢动作。`,
+      `【画面纯净】全片纯净无字幕无水印无白底边框；镜头内系统虚拟界面、全息面板、电子屏幕或标牌统一以清晰${langZh}文字呈现，严禁出现汉字或空白空框。`,
     )
-  }
-
-  if (isUnmanned) {
-    const sAll = sceneTags.map(s => s.tag).join(' / ') || '目标欧美场景风格'
-    lines.push(`- 本段为无人空镜/纯环境/纯物体特写，严禁凭空向画面中塞入任何人物或路人，环境材质与光影按 ${sAll} 彻底欧美化统一。`)
-  } else {
-    for (const ch of boundChars) {
-      const cTag = charTagById.get(ch.characterId)
-      if (!cTag) continue
-      const hasLockedLook = Boolean(ch.lookAsset?.imagePath)
-      const lookNote = (hasLockedLook && ch.lookAsset?.outfitDesc)
-        ? `严格锁死 ${cTag} 所示的跨集专属造型定妆照（${ch.lookAsset.label}：${ch.lookAsset.outfitDesc}），从头到脚完整复刻同款色号、面料、剪裁与伤痕/湿润状态，绝不跨镜变衣！`
-        : (!hasLockedLook && ch.lookAsset?.outfitDesc)
-          ? `仅锁定 ${cTag} 欧美演员的五官面容、瞳色、肤色与骨相（排除 ${cTag} 默认服装），本场着装严格按「${ch.lookAsset.label}：${ch.lookAsset.outfitDesc}」穿搭并跨镜统一！`
-          : `严格复刻 ${cTag} 所示欧美演员五官面容、瞳色、发色、发型与服装造型，跨镜头锁定不串脸！`
-      const excludeClause = `严禁带入 ${cTag} 参考图自带的背景环境或与本段无关的手持物，排除参考图白底与多视图边框`
-      if (useRefVideo) {
-        lines.push(
-          `- 将 ${vidRef} 中「${ch.originalLocator || ch.name}」全程完整替换为 ${cTag} 所示欧美演员【${ch.name}】（${lookNote}严禁保留原片东亚面孔，${excludeClause}）。`,
-        )
-      } else {
-        lines.push(
-          `- 角色【${ch.name}】严格以 ${cTag} 所示欧美演员出镜（${lookNote}${excludeClause}）。`,
-        )
+    if (inWorldTexts.length > 0) {
+      for (const item of inWorldTexts) {
+        lines.push(`- ${item.carrier}：统一以清晰${langZh}显示 "${item.targetText}"`)
       }
     }
   }
 
+  // 2) 人物、场景与核心道具 1:1 锁死（精炼直接，杜绝重复服饰堆砌，多人强制加防串脸锁！）
+  lines.push('【主体与场景锁定】')
+  if (isUnmanned) {
+    const sAll = sceneTags.map(s => s.tag).join(' / ') || '目标欧美场景风格'
+    lines.push(`- 无人空镜/纯物特写：严禁凭空加入人物，环境按 ${sAll} 统一。`)
+  } else {
+    const lockedMappings: string[] = []
+    let personIdx = 0
+    for (const ch of boundChars) {
+      const cTag = charTagById.get(ch.characterId)
+      if (!cTag) continue
+      personIdx += 1
+      lockedMappings.push(`人物${personIdx} ${ch.name}=${cTag}`)
+      const hasLockedLook = Boolean(ch.lookAsset?.imagePath)
+      const locator = compactSourceLocator(ch.originalLocator, ch.name)
+      const lookTitle = ch.lookAsset?.label ? `（${ch.lookAsset.label}）` : ''
+
+      if (hasLockedLook) {
+        lines.push(
+          useRefVideo
+            ? `- 人物${personIdx}【${ch.name}】→ ${cTag}${lookTitle}：替换 ${vidRef} 中「${locator}」，锁死五官与服装，不串脸不换衣，去除参考图白底边框与无关背景。`
+            : `- 人物${personIdx}【${ch.name}】→ ${cTag}${lookTitle}：锁死五官与服装，不串脸不换衣，去白底边框。`,
+        )
+      } else if (ch.lookAsset?.outfitDesc) {
+        const shortOutfit = compactBeatLine(ch.lookAsset.outfitDesc, 36)
+        lines.push(
+          useRefVideo
+            ? `- 人物${personIdx}【${ch.name}】→ ${cTag}：替换 ${vidRef} 中「${locator}」，仅锁定 ${cTag} 五官面容（排除原图服装），改穿「${ch.lookAsset.label}：${shortOutfit}」，去除参考图白底边框与无关背景。`
+            : `- 人物${personIdx}【${ch.name}】→ ${cTag}：仅锁定 ${cTag} 五官面容（排除原图服装），穿「${ch.lookAsset.label}：${shortOutfit}」，去白底边框。`,
+        )
+      } else {
+        lines.push(
+          useRefVideo
+            ? `- 人物${personIdx}【${ch.name}】→ ${cTag}：替换 ${vidRef} 中「${locator}」，锁定五官与造型，不串脸，去除参考图白底边框与无关背景。`
+            : `- 人物${personIdx}【${ch.name}】→ ${cTag}：锁定五官与造型，不串脸，去白底边框。`,
+        )
+      }
+    }
+    if (lockedMappings.length >= 2) {
+      lines.push(
+        `- 【多人防串脸锁】共 ${lockedMappings.length} 人同框（${lockedMappings.join('，')}），按${useRefVideo ? ` ${vidRef} ` : '画面'}位置与动作严格一对一锁定，严禁串脸或互换服装。`,
+      )
+    }
+  }
+
   if (sceneTags.length > 1) {
-    const scDesc = sceneTags.map(s => `${s.tag}（${s.scene.name}）`).join('；')
+    const scDesc = sceneTags.map(s => `${s.tag}（${s.scene.name}）`).join('、')
     lines.push(
       useRefVideo
-        ? `- 【跨空间双场景绑定】本段包含多个空间切换：${scDesc}，严格跟随 ${vidRef} 切镜瞬间精准切换对应欧美场景母版，彻底去除中式元素。`
-        : `- 【跨空间双场景绑定】按下方分镜节拍在 ${scDesc} 之间精准切换，光影透视统一，彻底无中式元素。`,
+        ? `- 双场景 → ${scDesc}：随 ${vidRef} 切镜同步切换，严禁空景吞人。`
+        : `- 双场景 → ${scDesc}：按分镜节拍精准切换，光影统一。`,
     )
   } else if (sceneTags.length === 1) {
     const s0 = sceneTags[0]
     lines.push(
       useRefVideo
-        ? `- 背景环境统一替换为 ${s0.tag} 所示跨集欧美场景母版（${s0.scene.name}${s0.scene.lightingMood ? ` · ${s0.scene.lightingMood}` : ''}），空间透视与人物受光严格跟随 ${vidRef} 机位同步变化，彻底去除中式元素。`
-        : `- 场景环境严格沿用 ${s0.tag}（${s0.scene.name}${s0.scene.lightingMood ? ` · ${s0.scene.lightingMood}` : ''}）的建筑结构、材质与光影色温，不沿用参考图的无人静止状态。`,
+        ? `- 场景 → ${s0.tag}（${s0.scene.name}）：仅替换环境质感与光影，严禁空景吞人。`
+        : `- 场景 → ${s0.tag}（${s0.scene.name}）：沿用建筑与光影，不沿用无人静止态。`,
     )
   }
 
   if (propTags.length) {
-    const pList = propTags.map(p => `${p.tag}（${p.prop.name}${p.prop.stateNotes ? `：${p.prop.stateNotes}` : ''}）`).join('；')
-    lines.push(`- 【跨集核心道具锁定】涉及关键剧情道具严格复刻 ${pList} 的外观、色号与材质，排除道具图白底背景，严禁跨镜丢失或变样。`)
+    const pList = propTags.map(p => `${p.tag}（${p.prop.name}）`).join('、')
+    lines.push(`- 道具 → ${pList}：保持外观一致，去白底。`)
   }
 
   if (opts.continuityNote) {
-    lines.push(`- 【跨集连贯状态约束】${opts.continuityNote}`)
+    lines.push(`- 连贯状态：${compactBeatLine(opts.continuityNote, 50)}`)
   }
 
-  // 分镜节拍与物理道具/音效
-  const plan = opts.directorPlan
-  if (plan?.actionSummary) {
-    lines.push(`- 机位与调度概要：${plan.actionSummary}`)
-  }
-  if (plan?.sceneTransitionNote) {
-    lines.push(`- 跨场与衔接说明：${plan.sceneTransitionNote}`)
-  }
-  if (plan?.visualToneShifts) {
-    lines.push(`- 闪回/特殊色调转场：${plan.visualToneShifts}`)
-  }
+  // 3) 分镜节拍（纯分镜 reference 模式完整输出；视频编辑 edit 模式由 视频1 承载动作运镜，仅无人物/无对白段保留简短动作锚点！）
   const lockedLooksConcat = boundChars
     .filter(c => Boolean(c.lookAsset?.imagePath && c.lookAsset?.outfitDesc))
     .map(c => `${c.lookAsset?.label || ''} ${c.lookAsset?.outfitDesc || ''}`)
@@ -571,8 +699,7 @@ export function buildRemakeVideoEditPrompt(opts: {
     const cleanBeats = plan.shotBeats
       .map(b => neutralizeConflictingSourceAttire(
         String(b || '')
-          // 仅剥离后期叠加的对白字幕、人物名牌花字与平台水印；完整保留剧情内全息投影/虚拟影像/系统面板/屏幕节拍！
-          .replace(/[，,、；;：:\s]*(?:画面)?(?:[左右上下底顶中]*侧?)?(?:出现|带有|附带|显示|浮现|弹出)[^，,。；;]*(?:竖排|横排|人物介绍|角色介绍|人物名牌|花字|中文字幕|英文字幕|双语字幕|字幕条|字幕|平台水印|版权免责)[^，,。；;]*/gi, '')
+          .replace(SOURCE_BEAT_OVERLAY_RE, '')
           .replace(/([，,；;。])\1+/g, '$1')
           .replace(/[，,；;：\s]+$/g, '')
           .trim(),
@@ -580,19 +707,84 @@ export function buildRemakeVideoEditPrompt(opts: {
       ))
       .filter(Boolean)
     if (cleanBeats.length) {
-      lines.push('【逐镜画面节拍】')
-      lines.push(`- ${cleanBeats.join(' -> ')}`)
+      if (!useRefVideo) {
+        lines.push('【逐镜分镜节拍】')
+        lines.push(`- ${cleanBeats.join(' -> ')}`)
+      } else if (!boundChars.length && !opts.dialogueLines.length) {
+        // edit 模式下仅无角色无对白动作段保留 1-2 条极简动作锚点；正常有人物有对白段由 视频1 直接驱动，不再重复赘述运镜！
+        const conciseBeats = cleanBeats.slice(0, 2).map(b => compactBeatLine(b, 42))
+        lines.push(`- 动作锚点：${conciseBeats.join(' -> ')}`)
+      }
     }
+  } else if (!useRefVideo && plan?.actionSummary) {
+    lines.push(`- 画面动作：${compactBeatLine(plan.actionSummary, 72)}`)
   }
-  if (plan?.keyPropsSummary) {
-    lines.push(`- 必须保留的三维实体道具与伤痕细节：${neutralizeConflictingSourceAttire(plan.keyPropsSummary, lockedLooksConcat)}`)
+  if (!useRefVideo && plan?.keyPropsSummary) {
+    lines.push(`- 实体道具细节：${compactBeatLine(neutralizeConflictingSourceAttire(plan.keyPropsSummary, lockedLooksConcat), 54)}`)
   }
+
+  // 4) 对白、口型与声音控制（核心规则声明一次，逐句极简时间戳不重复废话！）
+  lines.push(`【对白与声音】`)
+  if (needsNativeVoice) {
+    if (isDubbedAudioRef) {
+      lines.push(
+        `- ${vidRef} 音轨已提前替换为目标${langZh}人声配音、原片背景音乐（BGM）与物理音效：完整沿用 ${vidRef} 的角色音色、${langZh}对白节奏、BGM 与物理音效，不要改词也不要重新发明声线；严格按 ${vidRef} 中的${langZh}人声同步重绘开口角色嘴型（非说话人闭嘴）：`,
+      )
+    } else if (keepSourceAudio) {
+      const richAtmo = compactShortTag(plan?.audioAtmosphere, 22) || '原片环境声'
+      lines.push(
+        `- 保留并延续 ${vidRef} 原片背景音乐（BGM）与物理音效（${richAtmo}），彻底替换掉 ${vidRef} 中的原片中文人声对白：直接将开口角色改为自然地道${langZh}并同步重绘嘴型（无音色参考，非说话人闭嘴，严禁重复念同一句台词或乱加词）：`,
+      )
+    } else {
+      const cleanAtmo = compactShortTag(stripBgmMusicMentions(plan?.audioAtmosphere || ''), 20) || '自然环境声'
+      lines.push(
+        isEditMode
+          ? `- 静音输入 -an，不要生成背景音乐（无BGM/无配乐），保留${cleanAtmo}；直接将开口角色改为自然地道${langZh}并同步重绘嘴型（无音色参考，非说话人闭嘴，严禁重复念同一句台词或乱加词）：`
+          : `- 原生${langZh}直出，不要生成背景音乐（无BGM/无配乐），保留干净人声与${cleanAtmo}（非说话人闭嘴，严禁重复念同一句台词）：`,
+      )
+    }
+    for (const ln of opts.dialogueLines) {
+      const r0 = Math.max(0, ln.startSec - opts.startSec)
+      const r1 = Math.min(opts.durationSec, Math.max(r0 + 0.25, ln.endSec - opts.startSec))
+      const chId = Number(ln.visibleSpeakerCharId || 0)
+      const cTag = (chId ? charTagById.get(chId) : undefined) || charTagByKey.get(ln.speaker.toLowerCase())
+      const aTag = !isEditMode
+        ? ((chId ? charAudioTagById.get(chId) : undefined) || charAudioTagByKey.get(ln.speaker.toLowerCase()))
+        : undefined
+      const who = cTag ? `${ln.speaker}（${cTag}）` : ln.speaker
+      const voicePart = aTag ? `、复刻${aTag}` : ''
+      const emoShort = ln.emotion ? `、${compactShortTag(ln.emotion, 10)}` : ''
+      const spokenText = (ln.isochronicText || ln.targetText || '').trim()
+
+      if (ln.mode === 'os' || ln.visibility === 'offscreen') {
+        lines.push(`- [${r0.toFixed(1)}s-${r1.toFixed(1)}s] 画外音/OS：人物闭嘴。`)
+      } else if (ln.visibility === 'partial_offscreen') {
+        lines.push(`- [${r0.toFixed(1)}s-${r1.toFixed(1)}s] ${who}${voicePart}${emoShort}（仅正脸开口）："${spokenText}"`)
+      } else {
+        lines.push(`- [${r0.toFixed(1)}s-${r1.toFixed(1)}s] ${who}${voicePart}${emoShort}："${spokenText}"`)
+      }
+    }
+  } else {
+    lines.push(
+      isDubbedAudioRef
+        ? `- 本段无正脸对白：${isUnmanned ? '保持纯净环境画面' : '出镜人物自然闭嘴'}；完整保留并延续 ${vidRef} 音轨中的${langZh}画外音/旁白、原片背景音乐（BGM）与物理环境音效，不要删改声音。`
+        : (keepSourceAudio
+          ? `- 本段无正脸对白：${isUnmanned ? '保持纯净环境画面' : '出镜人物自然闭嘴'}；完整保留并延续 ${vidRef} 中的原片背景音乐（BGM）与物理环境音效，仅去中文人声。`
+          : `- 本段无正脸对白：${isUnmanned ? '保持纯净环境画面' : '出镜人物自然闭嘴'}；不要生成背景音乐或多余人声。`),
+    )
+  }
+
+  // 精简物理拟音与非对白嘴部动作豁免（edit 对白段限 2 条短拟音防稀释，确保不截断词尾）
+  const extraAudioParts: string[] = []
   if (plan?.sfxBeats?.length) {
+    const maxSfx = (useRefVideo && needsNativeVoice) ? 2 : 3
     const cleanSfx = (plan.sfxBeats as unknown[])
       .map(normalizeSfxBeatEntry)
       .filter(Boolean)
+      .slice(0, maxSfx)
+      .map(s => compactBeatLine(s, 28))
     if (cleanSfx.length) {
-      lines.push(`- 关键环境声与戏剧拟音卡点：${cleanSfx.join('；')}`)
+      extraAudioParts.push(`物理拟音：${cleanSfx.join('；')}`)
     }
   }
   if (plan?.nonSpeechMouthEvents?.length) {
@@ -613,108 +805,24 @@ export function buildRemakeVideoEditPrompt(opts: {
         return parts.join(' ').trim()
       })
       .filter(Boolean)
+      .slice(0, 2)
       .join('；')
     if (nsm) {
-      lines.push(`- 非对白生理嘴部动作豁免（保留自然表现不要强行闭嘴）：${nsm}`)
+      extraAudioParts.push(`非对白嘴部：${nsm}`)
     }
   }
-
-  // ─── 声音与口型控制（核心：视频编辑原声保BGM / 静音编辑直接改语改嘴型 vs 纯分镜原生对白 vs 闭嘴 OS 外部音轨） ───
-  lines.push(`【原生${langZh}语音与精准口型控制】`)
-  if (needsNativeVoice) {
-    if (keepSourceAudio) {
-      const richAtmo = String(plan?.audioAtmosphere || '').trim() || '贴合场景的原片配乐氛围、真实自然环境声与动作拟音'
-      lines.push(
-        `- 本段 ${vidRef} 保留原片完整音轨：请自然保留并延续 ${vidRef} 中的原片背景音乐（BGM）、配乐节奏与真实物理环境音效（${richAtmo}），同时彻底替换掉 ${vidRef} 中的原片中文人声对白，按角色性别、年龄与情绪特征直接发出自然地道的${langZh}对白并同步重绘嘴型（无音色参考音频，严禁残留或夹杂原片中文人声）。`,
-      )
-    } else {
-      const cleanAtmo = stripBgmMusicMentions(plan?.audioAtmosphere || '') || '贴合场景的真实自然环境声与动作拟音'
-      lines.push(
-        isEditMode
-          ? `- 本段启用视频编辑直接改语言与嘴型（静音输入 -an，无音色参考音频）：不要生成背景音乐（无BGM/无配乐），按角色性别、年龄与情绪特征直接发出自然地道的${langZh}对白并保留真实环境拟音（${cleanAtmo}）。`
-          : `- 本段启用原生${langZh}对白直出：不要生成背景音乐（无BGM/无配乐），仅保留干净的人声对白与自然环境拟音（${cleanAtmo}）。`,
-      )
-    }
-    for (const ln of opts.dialogueLines) {
-      const r0 = Math.max(0, ln.startSec - opts.startSec)
-      const r1 = Math.min(opts.durationSec, Math.max(r0 + 0.25, ln.endSec - opts.startSec))
-      const chId = Number(ln.visibleSpeakerCharId || 0)
-      const cTag = (chId ? charTagById.get(chId) : undefined) || charTagByKey.get(ln.speaker.toLowerCase())
-      const aTag = !isEditMode
-        ? ((chId ? charAudioTagById.get(chId) : undefined) || charAudioTagByKey.get(ln.speaker.toLowerCase()))
-        : undefined
-      const who = cTag ? `${ln.speaker}（${cTag}）` : ln.speaker
-      const voiceClause = aTag ? `严格复刻 ${aTag} 的声线与音色质感，` : ''
-      const emoClause = ln.emotion ? `以【${ln.emotion}】语气与微表情` : ''
-      const spokenText = (ln.isochronicText || ln.targetText || '').trim()
-
-      if (ln.mode === 'os' || ln.visibility === 'offscreen') {
-        lines.push(`- [${r0.toFixed(1)}s - ${r1.toFixed(1)}s] 此时段为内心独白/画外音：画面中所有出镜人物必须全程紧闭双唇、只做眼神与神态倾听反应，绝对不要张嘴对口型！`)
-      } else if (ln.visibility === 'partial_offscreen') {
-        lines.push(
-          isEditMode
-            ? `- [${r0.toFixed(1)}s - ${r1.toFixed(1)}s] 跨切镜对白：仅在镜头切到 ${who} 正脸时，${emoClause}直接开口改说自然地道${langZh}并同步重绘嘴型："${spokenText}"（唇齿开合与语音帧级同步；切到其他倾听者反应镜头时倾听者全程闭嘴！）。`
-            : `- [${r0.toFixed(1)}s - ${r1.toFixed(1)}s] 跨切镜对白：仅在镜头切到 ${who} 正脸时，${voiceClause}${emoClause}用自然地道${langZh}清晰说出："${spokenText}"（唇齿开合与语音帧级同步；切到其他倾听者反应镜头时倾听者全程闭嘴！）。`,
-        )
-      } else {
-        lines.push(
-          isEditMode
-            ? `- [${r0.toFixed(1)}s - ${r1.toFixed(1)}s] ${who} ${emoClause}直接开口改说自然地道${langZh}并同步重绘嘴型："${spokenText}"（唇齿开合与语音帧级同步，同框其他角色全程闭嘴）。`
-            : `- [${r0.toFixed(1)}s - ${r1.toFixed(1)}s] ${who} ${voiceClause}${emoClause}用自然地道${langZh}清晰说出："${spokenText}"（唇齿开合与语音帧级同步，同框其他角色全程闭嘴）。`,
-        )
-      }
-    }
-    lines.push('- 严禁重复念同一句台词，严禁说出未列出的多余词语；台词说完后的空白时段人物立刻闭嘴自然呼吸。')
-  } else {
-    lines.push(
-      keepSourceAudio
-        ? `- 本段仅含内心独白（OS）/画外音或无台词动作：${
-            isUnmanned
-              ? '保持纯净环境画面'
-              : `除上述非对白生理动作豁免时刻外，将 ${vidRef} 中所有出镜人物嘴部重绘为自然紧闭双唇状态，保持神态与动作，不要张嘴说话`
-          }；完整保留并延续 ${vidRef} 中的原片背景音乐（BGM）与物理环境音效，仅去除原片中文人声，不要凭空新增多余人声。`
-        : `- 本段仅含内心独白（OS）/画外音或无台词动作：${
-            isUnmanned
-              ? '保持纯净环境画面'
-              : useRefVideo
-                ? `除上述非对白生理动作豁免时刻外，将 ${vidRef} 中所有出镜人物嘴部重绘为自然紧闭双唇状态，保持神态与动作，不要张嘴说话`
-                : '除上述非对白生理动作豁免时刻外，所有出镜人物全程紧闭双唇保持自然神态与动作，不要张嘴说话'
-          }；不要生成背景音乐或多余人声。`,
-    )
+  if (extraAudioParts.length) {
+    lines.push(`- ${extraAudioParts.join(' | ')}`)
   }
-
-  // 剧情内虚拟影像 / 全息投影 / 屏幕界面 / 标牌文字目标语种本土化（严禁把原片全息屏/系统面板擦成空白壳子！）
-  const inWorldTexts = normalizeInWorldTextReplacements(plan?.inWorldTextReplacements)
-  if (inWorldTexts.length > 0) {
-    lines.push(`【剧情内虚拟影像 / 屏幕 / 标牌文字${langZh}本土化替换】`)
-    lines.push(
-      `- 严禁将画面内的全息投影、虚拟影像、系统面板、电子屏幕或实景标牌擦成空白空框！必须完整保留原片界面的边框结构、发光色调、排版布局与闪烁动效，仅将原有中文文字逐项替换为清晰、自然、拼写准确的${langZh}文字（绝不残留任何中文汉字）：`,
-    )
-    for (const item of inWorldTexts) {
-      lines.push(`  - ${item.carrier}：统一以清晰${langZh}显示 "${item.targetText}"`)
-    }
-  } else if (hasInWorldDisplayCarrier(plan)) {
-    lines.push(`【剧情内虚拟影像 / 全息界面文字${langZh}本土化替换】`)
-    lines.push(
-      `- 本段包含剧情内全息投影、虚拟影像、系统/属性/蓝图面板、手环/电子屏幕或实景标牌：**严禁将面板或屏幕内部擦成空白空框**！必须完整保留原片虚拟影像的边框线条、发光质感、信息层级与动态效果，将其内部原本显示的全部中文标题、属性字段、状态词、警告提示与数据标签统一翻译重绘为符合本段剧情语境的清晰地道${langZh}文字（字体锐利可读、拼写准确，绝不残留任何中文字形）。`,
-    )
-  }
-
-  // 全局净化（严禁把原片中文字幕原文拼入 Prompt，避免视频模型“反向喂词”反而把字幕原样保留/重绘）
-  lines.push(
-    useRefVideo
-      ? `【全局画面净化与画面文字本土化】彻底清除 ${vidRef} 画面底部全部对白硬字幕条、后期竖排人物花字及角落平台水印，并自然重绘补全被字幕遮挡的底层衣物与背景纹理；但对于剧情世界内本身存在的全息投影、虚拟影像面板、系统/蓝图/电子屏幕与实景招牌标牌，严禁擦成空白框，须保留其载体与版式并将原有中文统一替换为清晰的${langZh}文字（绝不残留汉字）；全片底部纯净无字幕、无平台水印、无设定板白底边框。`
-      : `【全局画面净化与画面文字本土化】全片底部纯净无字幕、无平台水印、无设定板白底边框；镜头内出现的全息投影、虚拟系统界面、电子屏幕或实景标牌统一以清晰地道的${langZh}文字呈现，严禁出现中文字符或空白面板。`,
-  )
 
   if (opts.safetyRewrite) {
-    lines.push('【安全合规修正】采用克制优雅的电影化镜头语言与合规着装，避免血腥暴露特写，严格保留核心叙事动作与人物连贯性。')
+    lines.push('- 安全合规：克制电影镜头语言与合规着装，避免血腥暴露特写。')
   }
   if (opts.qaRetryHint?.trim()) {
-    lines.push(`【上轮质检打回硬修正（必须解决）】${opts.qaRetryHint.trim()}`)
+    lines.push(`- 质检必改：${opts.qaRetryHint.trim()}`)
   }
   if (opts.promptAppend?.trim()) {
-    lines.push(`【人工微调要求】${opts.promptAppend.trim()}`)
+    lines.push(`- 人工微调：${opts.promptAppend.trim()}`)
   }
 
   return {
