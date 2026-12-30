@@ -2415,7 +2415,9 @@ async function handleCastAssetsCommand(
     const roleFilter = flagStr(flags, 'role')?.trim().toLowerCase()
     const seriesFilter = flagStr(flags, 'series')?.trim().toLowerCase()
     const qFilter = flagStr(flags, 'q')?.trim().toLowerCase()
-    let assets: any[] = Array.isArray(res?.assets) ? res.assets : (Array.isArray(res?.items) ? res.items : [])
+    let assets: any[] = Array.isArray(res?.characters)
+      ? res.characters
+      : (Array.isArray(res?.assets) ? res.assets : (Array.isArray(res?.items) ? res.items : []))
     if (roleFilter) assets = assets.filter(a => String(a.role || '').toLowerCase().includes(roleFilter))
     if (seriesFilter) assets = assets.filter(a => String(a.series || '').toLowerCase().includes(seriesFilter))
     if (qFilter) {
@@ -2534,8 +2536,67 @@ async function handleCastAssetsCommand(
     })
   }
 
+  if (sub === 'ark-config') {
+    return await client.request('GET', '/cast-assets/ark/config')
+  }
+
+  if (sub === 'ark-list') {
+    const includeDeleted = flagBool(flags, 'include-deleted') ? '?include_deleted=1' : ''
+    return await client.request('GET', `/cast-assets/ark/assets${includeDeleted}`)
+  }
+
+  if (sub === 'ark-sync') {
+    const groupId = flagStr(flags, 'group')
+    return await client.request('POST', '/cast-assets/ark/sync', groupId ? { group_id: groupId } : {}, 60_000)
+  }
+
+  if (sub === 'ark-status') {
+    const arkAssetId = arg3 || flagStr(flags, 'ark-id')
+    if (!arkAssetId) throw new Error('请提供字节素材 ID（如 asset-xxxx）')
+    return await client.request('POST', `/cast-assets/ark/assets/${encodeURIComponent(arkAssetId)}/sync`, {})
+  }
+
+  if (sub === 'ark-upload') {
+    const castAssetId = Number(arg3 || flagNum(flags, 'id') || flagNum(flags, 'asset'))
+    if (!castAssetId) throw new Error('请指定要上传的本地人物资产 ID')
+    const uploaded = await client.request<any>('POST', '/cast-assets/ark/upload', {
+      cast_asset_id: castAssetId,
+      group_id: flagStr(flags, 'group'),
+      name: flagStr(flags, 'name'),
+      replace_existing: flagBool(flags, 'replace'),
+    }, 120_000)
+    if (!flagBool(flags, 'wait')) return uploaded
+    const arkId = uploaded?.ark_asset?.ark_asset_id
+    if (!arkId) return uploaded
+    const deadline = Date.now() + 180_000
+    let latest = uploaded
+    while (Date.now() < deadline && latest?.ark_asset?.status === 'Processing') {
+      await new Promise(r => setTimeout(r, 3000))
+      latest = await client.request<any>('POST', `/cast-assets/ark/assets/${encodeURIComponent(arkId)}/sync`, {})
+    }
+    return latest
+  }
+
+  if (sub === 'ark-bind') {
+    const arkAssetId = arg3 || flagStr(flags, 'ark-id')
+    if (!arkAssetId) throw new Error('请提供字节素材 ID（如 asset-xxxx）')
+    const unbind = flagBool(flags, 'unbind')
+    const castAssetId = unbind ? null : Number(flagNum(flags, 'cast-asset') || flagNum(flags, 'asset'))
+    if (!unbind && !castAssetId) throw new Error('请提供 --cast-asset <id> 或 --unbind')
+    return await client.request('POST', `/cast-assets/ark/assets/${encodeURIComponent(arkAssetId)}/bind`, {
+      cast_asset_id: castAssetId,
+    })
+  }
+
+  if (sub === 'ark-delete') {
+    const arkAssetId = arg3 || flagStr(flags, 'ark-id')
+    if (!arkAssetId) throw new Error('请提供要删除的字节素材 ID（如 asset-xxxx）')
+    const localOnly = flagBool(flags, 'local-only') ? '?local_only=1' : ''
+    return await client.request('DELETE', `/cast-assets/ark/assets/${encodeURIComponent(arkAssetId)}${localOnly}`)
+  }
+
   throw new Error(
-    `未知 cast-assets 子命令: ${sub}（支持 list | import-dir | create | update | bind-voice | delete | lineup-create）`,
+    `未知 cast-assets 子命令: ${sub}（支持 list | import-dir | create | update | bind-voice | delete | lineup-create | ark-config | ark-list | ark-sync | ark-upload | ark-status | ark-bind | ark-delete）`,
   )
 }
 
@@ -3235,6 +3296,9 @@ function printHelp() {
   cast-assets create --file <imgPath> --name <n> [--en-name ...] [--role ...] [--gender ...] [--series ...] [--appearance "..."] [--outfit "..."] [--voice <audioPath>]
   cast-assets update <assetId> [--name ...] [--appearance "..."] [--outfit "..."] | bind-voice <assetId> --file <audioPath> | delete <assetId>
   cast-assets lineup-create --name <n> [--description "..."] --asset-ids 26,27,13
+  cast-assets ark-config | ark-list | ark-sync [--group <gid>]
+  cast-assets ark-upload <assetId> [--group <gid>] [--name "..."] [--replace] [--wait]
+  cast-assets ark-status <arkAssetId> | ark-bind <arkAssetId> (--cast-asset <id> | --unbind) | ark-delete <arkAssetId>
   remake models                                查看复刻工作室支持的 4 款全模态拉片导演模型与全部视频编辑模型
   remake list | get --project <id> [--episode <eid>] | create --title <t> [--director-model seed-2-2-turbo-261215|coze-2-2-turbo|qwen3.8-omni-flash|qwen3.5-omni-plus] [--video-model happywan] [--reference-mode edit|reference] [--edit-audio dubbed|silent|source] [--resolution 480p] [--audio-strategy native_all|hybrid_native_spoken|external_dub_all] [--concurrency 1..4] [--glossary-file <txt>] | update --project <id> [...] | delete --project <id>
   remake memory --project <id> [--out <director_memory.json>]

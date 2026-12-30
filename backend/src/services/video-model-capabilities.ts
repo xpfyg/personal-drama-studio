@@ -95,7 +95,7 @@ export function resolveVideoModelCapabilityBySpec(
       supportsLongTakeMerge: false,
     }
   }
-  if (p === 'minimax' || /^(?:minimax-h3|hailuo)/i.test(m)) {
+  if (p === 'minimax' || /^(?:minimax-?h3|hailuo)/i.test(m)) {
     return {
       family: 'minimax-h3',
       promptSkillId: VIDEO_MODEL_PROMPT_SKILL_MAP['minimax-h3'],

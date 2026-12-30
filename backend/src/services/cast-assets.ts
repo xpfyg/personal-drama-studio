@@ -19,6 +19,14 @@ import { db, schema } from '../db/index.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { now } from '../utils/response.js'
 import { generateImageThumb } from '../utils/storage.js'
+import {
+  type ArkAssetBindingSummary,
+  computeArkQuotaSummary,
+  getArkAssetByLocalImage,
+  getArkAssetForCastAsset,
+  getArkAssetMapByCastAssetIds,
+  getRedactedVolcengineArkAssetConfig,
+} from './volcengine-ark-assets.js'
 
 export const ROLE_ORDER = ['女主', '男主', '女反', '男反', '女配', '男配', '场景', '道具'] as const
 const FEMALE_ROLES = new Set(['女主', '女反', '女配'])
@@ -47,7 +55,13 @@ function parseJsonArray<T>(raw?: string | null): T[] {
   }
 }
 
-export function formatCastAsset(row: typeof schema.castAssets.$inferSelect) {
+export function formatCastAsset(
+  row: typeof schema.castAssets.$inferSelect,
+  arkAsset?: ArkAssetBindingSummary | null,
+) {
+  const resolvedArk = arkAsset !== undefined
+    ? (arkAsset ?? getArkAssetByLocalImage(row.imagePath))
+    : (getArkAssetForCastAsset(row.id) ?? getArkAssetByLocalImage(row.imagePath))
   return {
     id: row.id,
     source_key: row.sourceKey || '',
@@ -74,6 +88,7 @@ export function formatCastAsset(row: typeof schema.castAssets.$inferSelect) {
     size_bytes: row.sizeBytes || 0,
     ext: row.ext || 'PNG',
     source_abs_path: row.sourceAbsPath || '',
+    ark_asset: resolvedArk,
     created_at: row.createdAt,
     updated_at: row.updatedAt,
   }
@@ -407,10 +422,16 @@ export async function listCastAssetsAndLineups() {
     ...ROLE_ORDER.filter(r => sorted.some(s => s.role === r)),
     ...sorted.map(s => s.role).filter(r => !ROLE_ORDER.includes(r as any)),
   ]))
+  const arkMap = getArkAssetMapByCastAssetIds(sorted.map(s => s.id))
+  const allArkRows = db.select().from(schema.volcengineArkAssets).all()
+  const arkConfig = getRedactedVolcengineArkAssetConfig()
+  const arkSummary = computeArkQuotaSummary(allArkRows, arkConfig.quota_limit)
   return {
     roles: roles.length ? roles : [...ROLE_ORDER],
-    characters: sorted.map(formatCastAsset),
+    characters: sorted.map(row => formatCastAsset(row, arkMap.get(row.id) ?? null)),
     lineups: lineups.map(formatCastLineup),
     default_source_dir: fs.existsSync(DEFAULT_LOCAL_CAST_DIR) ? DEFAULT_LOCAL_CAST_DIR : '',
+    ark_config: arkConfig,
+    ark_summary: arkSummary,
   }
 }

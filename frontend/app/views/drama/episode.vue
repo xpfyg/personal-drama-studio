@@ -3164,12 +3164,13 @@ const visualChars = computed(() => chars.value.filter(c => !isNarratorCharacter(
 const lockedVideoConfigId = computed(() => episode.value?.video_config_id || episode.value?.videoConfigId || null)
 // 集视频分辨率：顶栏直接修改（持久化 episodes.resolution，生成任务按此值锁定）。
 // 内部统一存 480p/720p/1080p 三档，界面按当前选中的视频模型显示厂商原生档位
-// （Seedance 2.0 480p/720p、Seedance 2.5 480p/720p/1080p、MiniMax H3 768P/2K、MiniMax H3-Max 480P/768P、Wan 3.0 480P/720P/1080P）
+// （Seedance 2.0 480p/720p、Seedance 2.5 480p/720p/1080p、MiniMax H3 768P/2K、MiniMax H3-Max 480P/768P、自建 minimaxh3 576p/720p、Wan 3.0 480P/720P/1080P）
 const RESOLUTION_TIERS = {
   volcengine: ['480p', '720p'],
   'volcengine-25': ['480p', '720p', '1080p'],
   minimax: ['720p', '1080p'],
   'minimax-max': ['480p', '720p'],
+  'minimaxh3-selfhosted': ['480p', '720p'],
   aliyun: ['480p', '720p', '1080p'],
 }
 const RESOLUTION_DISPLAY = {
@@ -3177,11 +3178,13 @@ const RESOLUTION_DISPLAY = {
   'volcengine-25': { '480p': '480p', '720p': '720p', '1080p': '1080p' },
   minimax: { '480p': '768P', '720p': '768P', '1080p': '2K' },
   'minimax-max': { '480p': '480P', '720p': '768P', '1080p': '768P' },
+  'minimaxh3-selfhosted': { '480p': '576p', '720p': '720p', '1080p': '720p' },
   aliyun: { '480p': '480P', '720p': '720P', '1080p': '1080P' },
 }
 const resolutionProvider = computed(() => {
   const provider = selectedVideoConfig.value?.provider || 'volcengine'
   const activeModel = (effectiveVideoModelLabel.value || '').toLowerCase()
+  if (/^minimaxh3(?:-[\w.]+)?$/i.test(activeModel)) return 'minimaxh3-selfhosted'
   if (provider === 'aliyun' || /^(?:wan3\.0-video|happywan)/i.test(activeModel)) return 'aliyun'
   if ((provider === 'volcengine' || provider === 'openai') && /^(?:doubao-)?seedance-(?:2-[56]|2-0-\d{6})/.test(activeModel)) return 'volcengine-25'
   if (provider === 'minimax' && /^minimax-h3-(max|highspeed|lite)/i.test(activeModel)) return 'minimax-max'
@@ -5737,8 +5740,13 @@ async function removeClayRender(sb) {
 }
 
 // 分镜时长（视频生成参数区直接编辑并保存到分镜）：
-// HappyWan 支持最高 45s（白模长镜推荐 18-30s），其他模型 2-30s；超出厂商支持范围由后端适配器收敛
-const maxShotDuration = computed(() => (/happywan/i.test(String(effectiveVideoModelLabel.value || '')) ? 45 : 30))
+// HappyWan 支持最高 45s（白模长镜推荐 18-30s），MiniMax H3 / 自建 minimaxh3 支持 4-15s，其他模型 2-30s；超出厂商支持范围由后端适配器收敛
+const maxShotDuration = computed(() => {
+  const m = String(effectiveVideoModelLabel.value || '')
+  if (/happywan/i.test(m)) return 45
+  if (/^minimax-?h3/i.test(m)) return 15
+  return 30
+})
 function onVideoDurationChange(e) {
   const sb = selectedSb.value
   if (!sb) return

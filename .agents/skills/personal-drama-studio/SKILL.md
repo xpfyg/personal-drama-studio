@@ -4,11 +4,11 @@ description: >-
   「拓途短剧工作台」(Tuotu Drama Studio) 唯一统一外部 Agent 技能入口，通过本地 `pds ... --json` CLI 接管全部能力：
   (1) 原创 AI 短剧/漫剧全流程制作（剧本策划、资产定妆、角色音色、分镜拆解、SeedAudio 1.5 整集原声先行、3D 空间站位规划与本地 Blender 白模视频/单帧白模站位图、实拍视频生成、多模态审片与快剪成片）；
   (2) 独立「视频翻译与多语种字幕」（`pds translate` 严格逐集串行五步流：① 提取当前集音频 → ② 中转站多模态模型带前序剧集上下文理解剧情/人物/术语 → ③ 总结本集 ≤20 词术语表录入对应集数 → ④ 调用工作台视频译制，遇版权问题立即交由用户决定 → ⑤ 一集一集顺序执行，严禁先全局理解或瞎指挥）；
-  (3) 独立「复刻工作室（视频编辑本土化翻拍）」与「独立资产库」（`pds remake` / `pds cast-assets`：【最高铁律：① 外部 Agent 只做 CLI 执行，严禁自己拉片/抽帧/看图/手写分镜或提示词；② 严禁 Agent 自行发起任何重新抽卡/批量重抽/自动重绘；③ 渲染质检结果不向外部 Agent 暴露，由 Agent 引导用户去工作台人工审片并自主决定重抽；④ 缺少/失败片段须向用户确认是否补抽，全部片段渲染完成须找用户确认后再执行 `export` 合成最终成片】所有音轨译制替换（先用 DramaDub 替换原片为英语人声+原BGM/音效生成英文有声底片）、音画拉片、换装检测、自动选角、三视图入库、同人脸换装、提示词编译、有声参考渲染与导出 100% 交给工作台后端执行；默认 `happywan` + `edit` 视频编辑模式 + `480p` + `editAudioMode: dubbed`（先换英语音轨再带英文有声参考换人物对嘴，0 中文串音且全集锁音色） + `native_all`，防重复入队、禁后台自动重抽、并发 `< 5` 最高 4 路）；
+  (3) 独立「复刻工作室（视频编辑本土化翻拍）」与「独立资产库 + 火山方舟字节私域素材库」（`pds remake` / `pds cast-assets` / `pds cast-assets ark-*`：【最高铁律：① 外部 Agent 只做 CLI 执行，严禁自己拉片/抽帧/看图/手写分镜或提示词；② 严禁 Agent 自行发起任何重新抽卡/批量重抽/自动重绘；③ 渲染质检结果不向外部 Agent 暴露，由 Agent 引导用户去工作台人工审片并自主决定重抽；④ 缺少/失败片段须向用户确认是否补抽，全部片段渲染完成须找用户确认后再执行 `export` 合成最终成片；⑤ 自动化任务中允许外部 Agent 自主上传人物到字节私域素材库并同步至 `Active`（无需确认），但**删除字节云端素材（含 `ark-delete` 与会删旧的 `--replace`）必须先经用户明确确认**】所有音轨译制替换（先用 DramaDub 替换原片为英语人声+原BGM/音效生成英文有声底片）、音画拉片、换装检测、自动选角、三视图入库、同人脸换装、提示词编译、有声参考渲染与导出 100% 交给工作台后端执行；默认 `happywan` + `edit` 视频编辑模式 + `480p` + `editAudioMode: dubbed`（先换英语音轨再带英文有声参考换人物对嘴，0 中文串音且全集锁音色） + `native_all`，防重复入队、禁后台自动重抽、并发 `< 5` 最高 4 路）；
   (4) 独立「多模态音频提取、理解与翻译」（`pds audio` / `pds translate extract-audio` / `understand-audio`，底层封装中转站 `seed-2-2-turbo-261215` 极速精简模式）；
-  (5) 单点专项协助（SeedAudio 音频提示词润色，或单镜 Blender 白模/站位图渲染）。
+  (5) 单点专项协助（SeedAudio 音频提示词润色，单镜 Blender 白模/站位图渲染，或火山方舟字节私域素材库上传/同步/关联/释额管理）。
 metadata:
-  skill_version: "2.5.5"
+  skill_version: "2.5.6"
 ---
 
 # 拓途短剧工作台 · 统一总控路由与导演编排手册（`personal-drama-studio`）
@@ -41,6 +41,7 @@ metadata:
 | 意图分支 / 触发场景 | 必读内置手册（`read_file`） | 调用时机与严格边界 |
 | :--- | :--- | :--- |
 | **意图分支 D · 复刻工作室（视频编辑本土化翻拍）与独立资产库**（已有短剧换欧美/海外演员与场景翻拍、先 DramaDub 替换原片英语音轨合成有声底片再拆镜换人物、跨集拉片、自动选角三视图入库、剧情换装、默认 HappyWan + edit + 480p + 英文有声参考） | [`./references/remake-studio.md`](./references/remake-studio.md) | **【死命令：① 只做执行严禁自己拉片；② 严禁私自重抽；③ 不看/不评渲染质检结果，改为引导用户去工作台审片重抽；④ 缺片与全片就绪后均须找用户确认，最终由用户确认后合成成片！】**立即只读本手册并纯用 `pds remake` 驱动后端：❌ 严禁抽帧/看图/用 `ffmpeg`/`pds audio` 拉片、严禁手写分镜或提示词、严禁私自调用 `generate` / `reroll` 或替用户评判质检；✅ 串行跑完 `create → upload-episode → dub（先换英文音轨生成英文有声底片）→ analyze → auto-cast → prepare-assets` 后等用户确认再 `generate --wait`（有声参考换人物对嘴，0 中文串音且全集锁音色）；渲染结束后依据 `render_summary`：有缺失/失败段先找用户确认是否补抽，全部完成先引导用户去 `/remake/<projectId>` 审片（可重抽）并**向用户确认是否合成导出成片**，经确认后执行 `pds remake export` 交付最终成片；**严禁阅读无关的原创短剧 / Blender / SeedAudio 写词文档**。 |
+| **意图分支 D+ · 火山方舟（字节）私域素材库上传、关联人物、同步 `Active` 状态与删云释额**（Seedance `asset://` 人物入库、避免 `InputImageSensitiveContentDetected.PrivacyInformation`、管理字节额度占用与删旧重传） | [`./references/volcengine-ark-assets.md`](./references/volcengine-ark-assets.md) | 涉及火山方舟私域素材库时，先 `read_file` 加载本手册并通过 `pds cast-assets ark-*` 执行：**自动化任务中允许外部 Agent 自主执行上传（`ark-upload --wait`）、状态同步（`ark-sync` / `ark-status`）与人物关联（`ark-bind`），无需先向用户确认**；但**任何删除字节云端素材的操作（`ark-delete`、删除素材组、以及会先删掉已有 `Active/Processing` 资产的 `ark-upload --replace`）必须先列出清单并取得用户明确确认后方可执行**；严禁将非 `Active` 资产用于 Seedance 推理。 |
 | **意图分支 B · 独立视频翻译配音与多语种出海字幕**（已有短剧/成片翻译为英/西/日/韩等 13 语种、按集独立 ≤20 词术语表、单/双语 MP4 或 SRT/ASS） | [`./references/video-translate.md`](./references/video-translate.md)<br>（按需读 [`./references/audio-understand.md`](./references/audio-understand.md)） | **立即跳转只读本手册并直接开干**！严格按单集 `① 提音频 → ② 带前情多模态理解 → ③ 录本集术语表 → ④ 视频译制（遇版权问题停下让用户决定）→ ⑤ 一集一集顺序做` 执行；**严禁先全局扫描所有剧集，严禁跑原创短剧第 0 步探测或阅读下方原创短剧/SeedAudio 写词/Blender 文档**。 |
 | **意图分支 B+ · 独立多模态音频理解与翻译**（外部 Agent 自身无听音能力，需要听懂任意本地视频/音频、逐句转写翻译、自由问答音频或提取本集推荐术语表） | [`./references/audio-understand.md`](./references/audio-understand.md) | 仅需听音/转写/翻译/问答时直接读本手册并调用 `./pds audio ... --json` 或 `./pds translate understand-audio ... --json`。 |
 | **意图分支 A · 原创短剧阶段 2.1：整集/分镜音频提示词精写（SeedAudio 1.5）** | [`./references/seed-audio-pe.md`](./references/seed-audio-pe.md)<br>（按需深读 [`./references/seed-audio-sound-writing-guide.md`](./references/seed-audio-sound-writing-guide.md)、[`./references/seed-audio-api-rules.md`](./references/seed-audio-api-rules.md)、[`./references/seed-audio-troubleshooting.md`](./references/seed-audio-troubleshooting.md)） | 资产与分镜定妆完成后、调用 `prelay-audio` / `dub-clay` 之前**必须先读**，统筹编写全集每镜对白表演 + 物理拟音提示词清单 `episode_audio_prompts.json`。 |
@@ -197,6 +198,7 @@ metadata:
 ./pds episode merge-clay --episode <id> --json
 
 # 3. 阶段三：实拍视频生成 + 质检 + BGM 库 + 精剪成片
+./pds cast-assets ark-sync --json && ./pds cast-assets ark-upload <castAssetId> --wait --json   # 跑 Seedance 前按需将人物上传字节并等 Active
 ./pds shots generate-videos --episode <id> --wait --json
 ./pds qa videos --episode <id> --json
 ./pds bgm list --json && ./pds bgm sync-curated --json

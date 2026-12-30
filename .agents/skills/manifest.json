@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "pack_version": "2.5.5",
+  "pack_version": "2.5.6",
   "skills": {
     "personal-drama-studio": {
       "name": "personal-drama-studio",
-      "version": "2.5.5"
+      "version": "2.5.6"
     }
   }
 }

@@ -308,6 +308,7 @@ const FALLBACK_CATALOG: Record<string, FiremuxModelPricing> = {
   'seedance-2-0-mini-260615': { name: 'seedance-2-0-mini-260615', fullName: 'Seedance 2.0 Mini', serviceType: 'video', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 3.382353, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', defaultFps: 24, inputVideoOutputPrice: 2.058824 } },
   'happywan': { name: 'happywan', fullName: 'HappyWan', serviceType: 'video', factory: 'qwen', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.2, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720P', maxDuration: 45 } },
   'happywan-prime': { name: 'happywan-prime', fullName: 'HappyWan Prime', serviceType: 'video', factory: 'qwen', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.25, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720P', maxDuration: 45 } },
+  'minimaxh3': { name: 'minimaxh3', fullName: 'MiniMax H3 自建 (720p/576p)', serviceType: 'video', factory: 'minimax', billingType: 'specs', priceUnit: 'second', currency: 'USD', discountRate: 0.95, price: 0.073529411765, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY', defaultResolution: '720p', maxDuration: 15, resolutionPricing: { '576p': 0.044117647059, '720p': 0.073529411765 } } },
   'doubao-seed-audio-1-5-261128': { name: 'doubao-seed-audio-1-5-261128', fullName: 'SeedAudio 1.5', serviceType: 'audio', factory: 'volcengine', billingType: 'separated', priceUnit: 'token', currency: 'USD', discountRate: 0.95, price: null, inputPrice: null, outputPrice: 75, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
   'dramadub': { name: 'dramadub', fullName: 'DramaDub 视频配音译制 (4090D)', serviceType: 'audio', factory: 'openai', billingType: 'unified', priceUnit: 'call', currency: 'USD', discountRate: 0.95, price: 0.147058823529, inputPrice: null, outputPrice: null, pricingConfig: { conversionRate: 6.8, displayCurrency: 'CNY' } },
 }
@@ -469,6 +470,34 @@ function parseTokensatuPricingRecords(json: any): FiremuxModelPricing[] {
           displayCurrency: 'CNY',
           defaultResolution: '720P',
           resolutionPricing: { '480P': p480, '720P': p720, '1080P': p1080 },
+        },
+      })
+      continue
+    }
+
+    if (/^minimaxh3(?:-[\w.]+)?$/i.test(lower)) {
+      const m576 = expr.match(/576p["']\s*,\s*u\(["']seconds["']\)\s*\*\s*([\d.]+)/i)
+      const m720 = expr.match(/720p["']\s*,\s*u\(["']seconds["']\)\s*\*\s*([\d.]+)/i)
+      const p576 = m576 ? Number(m576[1]) : 0.044117647059
+      const p720 = m720 ? Number(m720[1]) : 0.073529411765
+      out.push({
+        name,
+        fullName: lower === 'minimaxh3' ? 'MiniMax H3 自建 (720p/576p)' : name,
+        serviceType: 'video',
+        factory: 'minimax',
+        billingType: 'specs',
+        priceUnit: 'second',
+        currency: 'USD',
+        discountRate,
+        price: p720,
+        inputPrice: null,
+        outputPrice: null,
+        pricingConfig: {
+          conversionRate: TOKENSATU_CNY_RATE,
+          displayCurrency: 'CNY',
+          defaultResolution: '720p',
+          maxDuration: 15,
+          resolutionPricing: { '576p': p576, '720p': p720 },
         },
       })
       continue
@@ -892,6 +921,9 @@ function inferImageSizeTier(size?: string | null, fallback = '2K'): string {
 function normalizeBillingVideoResolution(model: string, resolution?: string | null): string {
   const m = model.toLowerCase()
   const r = (resolution || '720p').toLowerCase()
+  if (m === 'minimaxh3' || m.startsWith('minimaxh3-')) {
+    return (r === '480p' || r === '576p') ? '576p' : '720p'
+  }
   if (m.startsWith('minimax-h3-max') || m.startsWith('minimax-h3-lite') || m.startsWith('minimax-h3-highspeed')) {
     return r === '480p' ? '480P' : '768P'
   }

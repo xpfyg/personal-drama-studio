@@ -246,7 +246,11 @@ export function inferDiscoveredModelType(
     : []
   const tags = String(meta?.tags || '')
 
-  if (/^dramadub(?:[-_:/].+)?$/i.test(modelId) || schemaKeys.includes('seg_count') || /配音|译制/i.test(tags)) {
+  if (
+    /^dramadub(?:[-_:/].+)?$/i.test(modelId)
+    || schemaKeys.includes('seg_count')
+    || (/配音|译制/i.test(tags) && !/文生视频|图生视频|视频生成/i.test(tags))
+  ) {
     return 'audio'
   }
 
@@ -267,7 +271,7 @@ export function inferDiscoveredModelType(
   if (/音乐|music/i.test(tags)) return 'music'
   if (/语音合成|\btts\b/i.test(tags)) return 'tts'
 
-  if (/seedance|veo|kling|jimeng|sora|vidu|runway|luma|hailuo|pika|(?:^|[-_/])wan\d*.*video|happywan|cogvideo|hunyuan-video/i.test(modelId)) {
+  if (/seedance|veo|kling|jimeng|sora|vidu|runway|luma|hailuo|minimax-?h3|pika|(?:^|[-_/])wan\d*.*video|happywan|cogvideo|hunyuan-video/i.test(modelId)) {
     return 'video'
   }
   if (/seedream|image|dall-e|flux|midjourney|\bmj\b|ideogram|recraft|stable-diffusion|sdxl|kolors|banana/i.test(modelId)) {

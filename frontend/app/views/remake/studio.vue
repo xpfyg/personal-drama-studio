@@ -580,6 +580,14 @@
                           <span class="look-status" :class="{ locked: Boolean(lk.imagePath) }">
                             {{ lk.imagePath ? '已锁定' : '待定妆' }}
                           </span>
+                          <span
+                            v-if="lk.ark_asset"
+                            class="look-ark-badge"
+                            :class="`is-${String(lk.ark_asset.status || '').toLowerCase()}`"
+                            :title="lk.ark_asset.asset_uri || lk.ark_asset.error_message || lk.ark_asset.ark_asset_id"
+                          >
+                            {{ lk.ark_asset.status === 'Active' ? '字节 Active' : lk.ark_asset.status === 'Processing' ? '字节审核中' : '字节失败' }}
+                          </span>
                           <span v-if="lk.imagePath || lk.sourceRefPath" class="zoom-icon"><ZoomIn :size="13" /></span>
                         </div>
                         <div class="look-meta">
@@ -595,6 +603,37 @@
                           <button class="btn btn-primary btn-xs" :disabled="busyKey === `look_${ch.id}_${lk.lookId}`" @click="handleGenerateLook(ch.id, lk)">
                             {{ busyKey === `look_${ch.id}_${lk.lookId}` ? '生成中…' : 'AI换装' }}
                           </button>
+                          <template v-if="lk.imagePath">
+                            <button
+                              v-if="!lk.ark_asset || lk.ark_asset.status === 'Failed'"
+                              class="btn btn-ghost btn-xs"
+                              :disabled="busyKey === `ark_${ch.id}_${lk.lookId}`"
+                              title="上传当前造型照至火山方舟私域素材库，变为 Active 后 Seedance 将自动使用 asset:// 引用"
+                              @click="handleRemakeLookArkUpload(ch, lk, Boolean(lk.ark_asset))"
+                            >
+                              <UploadCloud :size="11" />
+                              {{ busyKey === `ark_${ch.id}_${lk.lookId}` ? '上传中…' : '上传字节' }}
+                            </button>
+                            <button
+                              v-else-if="lk.ark_asset.status === 'Processing'"
+                              class="btn btn-ghost btn-xs"
+                              :disabled="busyKey === `ark_${ch.id}_${lk.lookId}`"
+                              @click="handleRemakeLookArkSync(ch, lk)"
+                            >
+                              <RefreshCw :size="11" />
+                              同步字节
+                            </button>
+                            <button
+                              v-else-if="lk.ark_asset.status === 'Active'"
+                              class="btn btn-ghost btn-xs look-ark-del-btn"
+                              :disabled="busyKey === `ark_${ch.id}_${lk.lookId}`"
+                              :title="`已就绪 (${lk.ark_asset.asset_uri})，点击可删除云端释放额度`"
+                              @click="handleRemakeLookArkDelete(ch, lk)"
+                            >
+                              <Trash2 :size="11" />
+                              删云释额
+                            </button>
+                          </template>
                         </div>
                       </div>
                     </div>
@@ -2186,6 +2225,55 @@ async function handleGenerateLook(charId: number, lk: RemakeLookAsset) {
   }
 }
 
+async function handleRemakeLookArkUpload(ch: RemakeCharacterItem, lk: RemakeLookAsset, replaceExisting: boolean) {
+  busyKey.value = `ark_${ch.id}_${lk.lookId}`
+  try {
+    await remakeAPI.arkUploadCharacter(projectId.value, ch.id, {
+      look_id: lk.lookId,
+      replace_existing: replaceExisting,
+    })
+    toast.success(`造型「${lk.label}」已上传至火山方舟，等待变为 Active 后 Seedance 自动生效`)
+    await loadDetail(activeEpisodeId.value)
+    setTimeout(() => {
+      void remakeAPI.arkSyncCharacter(projectId.value, ch.id, { look_id: lk.lookId })
+        .then(() => loadDetail(activeEpisodeId.value))
+        .catch(() => {})
+    }, 4000)
+  } catch (e: any) {
+    toast.error(e?.message || '上传字节素材库失败')
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function handleRemakeLookArkSync(ch: RemakeCharacterItem, lk: RemakeLookAsset) {
+  busyKey.value = `ark_${ch.id}_${lk.lookId}`
+  try {
+    const res = await remakeAPI.arkSyncCharacter(projectId.value, ch.id, { look_id: lk.lookId })
+    const st = res?.ark_asset?.status
+    toast.success(st === 'Active' ? `造型「${lk.label}」字节状态已就绪（Active）` : `当前字节状态：${st || '未知'}`)
+    await loadDetail(activeEpisodeId.value)
+  } catch (e: any) {
+    toast.error(e?.message || '同步字节状态失败')
+  } finally {
+    busyKey.value = ''
+  }
+}
+
+async function handleRemakeLookArkDelete(ch: RemakeCharacterItem, lk: RemakeLookAsset) {
+  if (!window.confirm(`确定删除火山方舟云端资产 ${lk.ark_asset?.ark_asset_id || ''} 以释放额度吗？（保留本地造型定妆照）`)) return
+  busyKey.value = `ark_${ch.id}_${lk.lookId}`
+  try {
+    await remakeAPI.arkDeleteCharacter(projectId.value, ch.id, lk.lookId)
+    toast.success('已删除字节云端资产并释放额度')
+    await loadDetail(activeEpisodeId.value)
+  } catch (e: any) {
+    toast.error(e?.message || '删除字节云端资产失败')
+  } finally {
+    busyKey.value = ''
+  }
+}
+
 async function handleGenerateScene(sceneId: number) {
   busyKey.value = `scene_${sceneId}`
   try {
@@ -2787,6 +2875,14 @@ onBeforeUnmount(() => stopPolling())
   padding: 2px 7px; border-radius: 999px; background: rgba(245, 158, 11, 0.9); color: #fff;
 }
 .look-status.locked { background: rgba(16, 185, 129, 0.92); }
+.look-ark-badge {
+  position: absolute; bottom: 6px; left: 6px; font-size: 10px; font-weight: 600;
+  padding: 2px 7px; border-radius: 999px; color: #fff;
+}
+.look-ark-badge.is-active { background: rgba(5, 150, 105, 0.94); }
+.look-ark-badge.is-processing { background: rgba(217, 119, 6, 0.94); }
+.look-ark-badge.is-failed { background: rgba(220, 38, 38, 0.94); }
+.look-ark-del-btn { color: #dc2626; }
 .look-meta { display: flex; flex-direction: column; gap: 2px; font-size: 11px; margin-bottom: 6px; }
 .look-meta code { font-size: 10px; color: #6366f1; }
 .look-outfit {

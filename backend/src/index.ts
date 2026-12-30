@@ -39,6 +39,7 @@ import { resumeInterruptedTasks } from './services/generation.js'
 import { resumeInterruptedVideoChains } from './services/video-chain.js'
 import { resumeInterruptedReplaceTasks } from './services/replace/runner.js'
 import { resumeInterruptedRemakeTasks } from './services/remake/runner.js'
+import { resumePendingArkAssetPolls } from './services/volcengine-ark-assets.js'
 import { registerInternalAppFetch } from './services/pds-client.js'
 import { recoverStaleAssistantSessions } from './services/assistant-runner.js'
 import { DATA_ROOT } from './utils/paths.js'
@@ -176,6 +177,7 @@ async function bootstrapServer() {
         await resumeInterruptedVideoChains()
         await resumeInterruptedReplaceTasks()
         await resumeInterruptedRemakeTasks()
+        resumePendingArkAssetPolls()
       })().catch((err) => {
         console.error('⚠️ 启动后恢复中断任务异常:', err?.message || err)
       })

@@ -66,6 +66,12 @@ import {
 import { AudioUploadError, saveAudioUpload } from '../utils/audio-upload.js'
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { badRequest, created, notFound, now, success } from '../utils/response.js'
+import {
+  deleteArkAssetAndFreeQuota,
+  getArkAssetByLocalImage,
+  syncArkAssetStatus,
+  uploadLocalImageToArk,
+} from '../services/volcengine-ark-assets.js'
 import { generateImageThumb } from '../utils/storage.js'
 import { extractVideoPoster } from '../utils/video-poster.js'
 
@@ -136,6 +142,10 @@ function formatEpisode(ep: typeof schema.remakeEpisodes.$inferSelect) {
 }
 
 function formatCharacter(ch: typeof schema.remakeCharacters.$inferSelect) {
+  const looks = parseJsonSafe<RemakeLookAsset[]>(ch.lookSheetsJson, []).map(lk => ({
+    ...lk,
+    ark_asset: lk.imagePath ? getArkAssetByLocalImage(lk.imagePath) : null,
+  }))
   return {
     id: ch.id,
     project_id: ch.projectId,
@@ -147,8 +157,9 @@ function formatCharacter(ch: typeof schema.remakeCharacters.$inferSelect) {
     original_visual_locator: ch.originalVisualLocator || '',
     source_thumb_path: ch.sourceThumbPath,
     base_image_path: ch.baseImagePath,
+    ark_asset: ch.baseImagePath ? getArkAssetByLocalImage(ch.baseImagePath) : null,
     voice_sample_path: ch.voiceSamplePath,
-    look_sheets: parseJsonSafe<RemakeLookAsset[]>(ch.lookSheetsJson, []),
+    look_sheets: looks,
     first_episode_no: ch.firstEpisodeNo,
     created_at: ch.createdAt,
     updated_at: ch.updatedAt,
@@ -1073,6 +1084,80 @@ app.delete('/:id/characters/:cid/looks/:lookId', async (c) => {
     .returning()
   await recompileAllProjectSegments(id)
   return success(c, formatCharacter(updated))
+})
+
+// POST /remake/:id/characters/:cid/ark-upload — 将复刻工作室角色基础形象或指定造型照一键上传至火山方舟私域素材库
+app.post('/:id/characters/:cid/ark-upload', async (c) => {
+  const id = Number(c.req.param('id'))
+  const cid = Number(c.req.param('cid'))
+  const body = await c.req.json().catch(() => ({}))
+  const [ch] = await db.select().from(schema.remakeCharacters).where(eq(schema.remakeCharacters.id, cid))
+  if (!ch || ch.projectId !== id) return notFound(c, '角色不存在')
+
+  const lookId = typeof body?.look_id === 'string' && body.look_id.trim() ? body.look_id.trim() : ''
+  let imgPath = ch.baseImagePath || ''
+  let label = ch.name
+  let castAssetId = ch.castAssetId ?? null
+  if (lookId) {
+    const lk = parseJsonSafe<RemakeLookAsset[]>(ch.lookSheetsJson, []).find(l => l.lookId === lookId)
+    if (!lk) return notFound(c, '造型不存在')
+    imgPath = lk.imagePath || ''
+    label = `${ch.name}_${lk.label}`
+    castAssetId = null
+  }
+  if (!imgPath) return badRequest(c, '当前角色/造型暂无定妆照，请先选角或生成定妆照')
+  try {
+    const arkAsset = await uploadLocalImageToArk({
+      localImagePath: imgPath,
+      name: label,
+      castAssetId,
+      replaceExisting: Boolean(body?.replace_existing),
+    })
+    return created(c, { ark_asset: arkAsset, character: formatCharacter(ch) })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '上传至火山方舟素材库失败')
+  }
+})
+
+app.post('/:id/characters/:cid/ark-sync', async (c) => {
+  const id = Number(c.req.param('id'))
+  const cid = Number(c.req.param('cid'))
+  const body = await c.req.json().catch(() => ({}))
+  const [ch] = await db.select().from(schema.remakeCharacters).where(eq(schema.remakeCharacters.id, cid))
+  if (!ch || ch.projectId !== id) return notFound(c, '角色不存在')
+
+  const lookId = typeof body?.look_id === 'string' && body.look_id.trim() ? body.look_id.trim() : ''
+  const imgPath = lookId
+    ? (parseJsonSafe<RemakeLookAsset[]>(ch.lookSheetsJson, []).find(l => l.lookId === lookId)?.imagePath || '')
+    : (ch.baseImagePath || '')
+  const existing = getArkAssetByLocalImage(imgPath)
+  if (!existing) return badRequest(c, '当前角色/造型尚未上传至火山方舟')
+  try {
+    const synced = await syncArkAssetStatus(existing.ark_asset_id)
+    return success(c, { ark_asset: synced, character: formatCharacter(ch) })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '同步字节素材状态失败')
+  }
+})
+
+app.delete('/:id/characters/:cid/ark-asset', async (c) => {
+  const id = Number(c.req.param('id'))
+  const cid = Number(c.req.param('cid'))
+  const lookId = (c.req.query('look_id') || '').trim()
+  const [ch] = await db.select().from(schema.remakeCharacters).where(eq(schema.remakeCharacters.id, cid))
+  if (!ch || ch.projectId !== id) return notFound(c, '角色不存在')
+
+  const imgPath = lookId
+    ? (parseJsonSafe<RemakeLookAsset[]>(ch.lookSheetsJson, []).find(l => l.lookId === lookId)?.imagePath || '')
+    : (ch.baseImagePath || '')
+  const existing = getArkAssetByLocalImage(imgPath)
+  if (!existing) return success(c, { deleted: true, character: formatCharacter(ch) })
+  try {
+    const res = await deleteArkAssetAndFreeQuota(existing.ark_asset_id)
+    return success(c, { ...res, character: formatCharacter(ch) })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '删除字节云端资产失败')
+  }
 })
 
 app.patch('/:id/scenes/:sid', async (c) => {

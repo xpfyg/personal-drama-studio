@@ -14,6 +14,12 @@
  * - 不传顶层 `body.images`（否则 alibaba 插件会默认映射为首尾帧 first_frame / last_frame）
  * - 通过 `metadata.input.media` + `metadata.parameters` 原生透传四模态全能参考（reference_image / reference_video / reference_audio / file / link）
  * - 自动将提示词中的 `@图片N` 转为 `图N`、`音色参考音频N` 转为 `音频N`
+ *
+ * 针对自建 MiniMax-H3（minimaxh3，经 TokenSatu / New API task plugin 转发至 4090D TELA Route 1 网关）：
+ * - 支持 t2v / fl2v / ref2v（最多 9 张参考图 + 1 段参考视频 + 3 段参考音色，支持公网 URL 与 base64 data URI）
+ * - 支持 576p 原生 / 720p 人像友好清晰化、1~15 秒、原生立体声（audio_mode="native"）或静音（"silent"）
+ * - 自动将提示词中的 `@图片N` → `<Picture N>`、`参考视频N` → `<Video N>`、`音色参考音频N` → `<Audio N>`
+ * - 顶层与 `metadata` 双写标准字段以确保中转站 task plugin 完整透传
  */
 import type {
   VideoProviderAdapter,
@@ -31,8 +37,36 @@ const WAN_REF_LIMITS = { images: 10, videos: 5, audios: 5, total: 20 } as const
 const HAPPYWAN_REF_LIMITS = { images: 50, videos: 10, audios: 10, total: 70 } as const
 const WAN_VALID_RATIOS = new Set(['adaptive', '16:9', '4:3', '1:1', '3:4', '9:16'])
 const HAPPYWAN_VALID_RATIOS = new Set(['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'])
+const MINIMAXH3_VALID_RATIOS = new Set(['9:16', '16:9', '1:1', '3:4', '4:3'])
+const MINIMAXH3_REF_LIMITS = { images: 9, videos: 1, audios: 3 } as const
+const MINIMAXH3_PROMPT_MAX_CHARS = 7_000
 const WAN_PROMPT_MAX_CHARS = 20_000
 const WAN_MAX_SEED = 2_147_483_647
+
+function isSelfHostedMiniMaxH3Model(model: string): boolean {
+  return /^minimaxh3(?:-[\w.]+)?$/i.test(model)
+}
+
+function unwrapTaskEnvelope(result: any): any {
+  if (
+    result?.data
+    && typeof result.data === 'object'
+    && !Array.isArray(result.data)
+    && (result.data.id || result.data.task_id || result.data.status || result.data.video_url || result.data.url)
+  ) {
+    return result.data
+  }
+  return result || {}
+}
+
+function parsePositiveNumber(...candidates: unknown[]): number | undefined {
+  for (const cand of candidates) {
+    if (cand === null || cand === undefined || cand === '') continue
+    const n = Number(cand)
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  return undefined
+}
 
 function isSeedanceModel(model: string): boolean {
   return /^(?:doubao-)?seedance-2/i.test(model)
@@ -69,6 +103,9 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
 
   buildGenerateRequest(config: AIConfig, record: VideoGenerationRecord): ProviderRequest {
     const model = (record.model || config.model || DEFAULT_MODEL).trim()
+    if (isSelfHostedMiniMaxH3Model(model)) {
+      return this.buildSelfHostedMiniMaxH3Request(config, model, record)
+    }
     if (isWan3Model(model)) {
       return this.buildWan3Request(config, model, record)
     }
@@ -116,9 +153,10 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
       content.push({ type: 'audio_url', audio_url: { url }, role: 'reference_audio' })
     }
 
-    const duration = this.normalizeDuration(record.duration, is25)
+    const isSeedanceEdit = seedance && ((record.referenceMode === 'edit' && refVideos.length > 0) || Number(record.duration) === -1)
+    const duration = isSeedanceEdit ? -1 : this.normalizeDuration(record.duration, is25)
     const resolution = this.normalizeResolution(record.resolution, seedance, can1080p)
-    const aspectRatio = record.aspectRatio || '16:9'
+    const aspectRatio = isSeedanceEdit ? 'adaptive' : (record.aspectRatio || '16:9')
     const generateAudio = record.generateAudio !== 0 && record.generateAudio !== false
 
     const body: Record<string, any> = {
@@ -134,7 +172,7 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
       body.metadata = {
         content,
         generate_audio: generateAudio,
-        ratio: record.aspectRatio || 'adaptive',
+        ratio: isSeedanceEdit ? 'adaptive' : (record.aspectRatio || 'adaptive'),
         duration,
         resolution,
         watermark: false,
@@ -162,9 +200,10 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
   }
 
   parseGenerateResponse(result: any): VideoGenResponse {
-    const videoUrl = this.extractVideoUrl(result)
-    const id = result?.id || result?.task_id
-    const status = String(result?.status || '').toLowerCase()
+    const payload = unwrapTaskEnvelope(result)
+    const videoUrl = this.extractVideoUrl(payload) ?? this.extractVideoUrl(result)
+    const id = payload?.id || payload?.task_id || result?.id || result?.task_id
+    const status = String(payload?.status || result?.status || '').toLowerCase()
 
     if (id && (!videoUrl || (status && status !== 'completed' && status !== 'succeeded'))) {
       return { isAsync: true, taskId: String(id) }
@@ -173,7 +212,7 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
       return {
         isAsync: false,
         videoUrl,
-        duration: typeof result?.duration === 'number' ? result.duration : undefined,
+        duration: parsePositiveNumber(payload?.duration, payload?.seconds, payload?.usage?.seconds, payload?.metadata?.duration_sec),
       }
     }
     if (id) {
@@ -194,27 +233,32 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
   }
 
   parsePollResponse(result: any, config?: AIConfig, taskId?: string): VideoPollResponse {
-    const status = String(result?.status || '').toLowerCase()
+    const payload = unwrapTaskEnvelope(result)
+    const status = String(payload?.status || result?.status || '').toLowerCase()
     if (status === 'completed' || status === 'succeeded') {
-      const effectiveId = result?.id || result?.task_id || taskId
-      const videoUrl = this.extractVideoUrl(result)
+      const effectiveId = payload?.id || payload?.task_id || result?.id || result?.task_id || taskId
+      const videoUrl = this.extractVideoUrl(payload)
+        || this.extractVideoUrl(result)
         || (config && effectiveId
           ? joinProviderUrl(config.baseUrl, '/v1', `/videos/${encodeURIComponent(String(effectiveId))}/content`)
           : undefined)
-      const duration = typeof result?.duration === 'number'
-        ? result.duration
-        : (typeof result?.seconds === 'number' ? result.seconds : undefined)
+      const duration = parsePositiveNumber(
+        payload?.duration,
+        payload?.seconds,
+        payload?.usage?.seconds,
+        payload?.metadata?.duration_sec,
+      )
       return {
         status: 'completed',
         videoUrl,
         duration,
       }
     }
-    if (status === 'failed' || status === 'cancelled' || status === 'canceled' || result?.error) {
-      const err = result?.error
+    const err = payload?.error ?? result?.error
+    if (status === 'failed' || status === 'cancelled' || status === 'canceled' || err) {
       const msg = typeof err === 'string'
         ? err
-        : (err?.message || (err ? JSON.stringify(err) : '') || result?.message || 'Video generation failed')
+        : (err?.message || (err ? JSON.stringify(err) : '') || payload?.message || result?.message || 'Video generation failed')
       const code = err && typeof err === 'object' && err.code ? `[${err.code}] ` : ''
       return { status: 'failed', error: `${code}${msg}` }
     }
@@ -224,11 +268,111 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
   extractVideoUrl(result: any): string | null {
     return result?.video_url
       || result?.url
+      || result?.metadata?.outputs?.video_mp4_url
+      || result?.metadata?.video_url
+      || result?.metadata?.url
       || result?.content?.video_url
       || result?.data?.video_url
       || result?.data?.url
       || result?.output?.video_url
       || null
+  }
+
+  private buildSelfHostedMiniMaxH3Request(config: AIConfig, model: string, record: VideoGenerationRecord): ProviderRequest {
+    const prompt = (record.prompt || '')
+      .trim()
+      .replace(/@(?:图片|Image|图)(\d+)/gi, '<Picture $1>')
+      .replace(/(?:参考视频|@(?:Video|视频))(\d+)/gi, '<Video $1>')
+      .replace(/(?:音色参考音频|@(?:Audio|音频))(\d+)/gi, '<Audio $1>')
+      .slice(0, MINIMAXH3_PROMPT_MAX_CHARS)
+
+    const refImages = parseUrlArray(record.referenceImageUrls)
+    const singleImage = (record.imageUrl || '').trim()
+    if (singleImage && !refImages.includes(singleImage)) {
+      refImages.push(singleImage)
+    }
+    const refVideos = parseUrlArray(record.referenceVideoUrls)
+    const refAudios = parseUrlArray(record.referenceAudioUrls)
+    const firstFrame = (record.firstFrameUrl || '').trim()
+    const lastFrame = (record.lastFrameUrl || '').trim()
+
+    if (refImages.length > MINIMAXH3_REF_LIMITS.images) {
+      throw new Error(`自建 MiniMax-H3 参考图超限：最多 ${MINIMAXH3_REF_LIMITS.images} 张，当前 ${refImages.length} 张`)
+    }
+    if (refVideos.length > MINIMAXH3_REF_LIMITS.videos) {
+      throw new Error(`自建 MiniMax-H3 最多支持 ${MINIMAXH3_REF_LIMITS.videos} 段参考视频，当前 ${refVideos.length} 段`)
+    }
+    if (refAudios.length > MINIMAXH3_REF_LIMITS.audios) {
+      throw new Error(`自建 MiniMax-H3 原生音频模式最多支持 ${MINIMAXH3_REF_LIMITS.audios} 段参考音色，当前 ${refAudios.length} 段`)
+    }
+
+    const hasRefs = refImages.length > 0 || refVideos.length > 0 || refAudios.length > 0
+    if (!prompt && !hasRefs && !firstFrame && !lastFrame) {
+      throw new Error('自建 MiniMax-H3 需要至少提供提示词或参考素材')
+    }
+
+    // 4090D TELA Route 1 的 INT8 权重（minimax_h3_ref2va_pruned_int8_convrot）挂载在 ref2v 管线上，
+    // 且同时兼容纯文生（零参考图）、首尾帧锁定（lock_first_frame / lock_last_frame）与 1~9 图 + 视频 + 3 音色全能参考；
+    // 而 fl2v/t2v 管线指向的 fp8_scaled 权重在 TELA spark INT8 模式下会报 F8_E4M3 expected I8，因此统一路由至 ref2v。
+    const mode: 'ref2v' = 'ref2v'
+
+    const rawDur = record.duration === null || record.duration === undefined ? 5 : Number(record.duration)
+    const seconds = Math.min(15, Math.max(1, Math.round(Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 5)))
+    const rawRes = String(record.resolution || '').trim().toLowerCase()
+    const resolution: '576p' | '720p' = (rawRes === '480p' || rawRes === '576p') ? '576p' : '720p'
+    const upscale720p = resolution === '720p'
+    const rawRatio = String(record.aspectRatio || '').trim()
+    const aspectRatio = MINIMAXH3_VALID_RATIOS.has(rawRatio) ? rawRatio : '9:16'
+    const generateAudio = record.generateAudio !== 0 && record.generateAudio !== false
+    const audioMode: 'native' | 'silent' = generateAudio ? 'native' : 'silent'
+
+    const mediaFields: Record<string, any> = {}
+    if (refImages.length) mediaFields.reference_images = refImages
+    if (refVideos.length) mediaFields.reference_video_url = refVideos[0]
+    if (refAudios.length) mediaFields.ref_audio_urls = refAudios
+    if (firstFrame) mediaFields.first_frame_url = firstFrame
+    if (lastFrame) mediaFields.last_frame_url = lastFrame
+
+    const seedFields: Record<string, number> = {}
+    if (record.seed !== null && record.seed !== undefined) {
+      const seed = Number(record.seed)
+      if (Number.isInteger(seed) && seed >= 0 && seed <= WAN_MAX_SEED) {
+        seedFields.seed = seed
+      }
+    }
+
+    const sharedFields: Record<string, any> = {
+      mode,
+      seconds,
+      duration: seconds,
+      resolution,
+      upscale_720p: upscale720p,
+      aspect_ratio: aspectRatio,
+      audio_mode: audioMode,
+      generate_audio: generateAudio,
+      ...mediaFields,
+      ...seedFields,
+    }
+
+    const body: Record<string, any> = {
+      model,
+      ...(prompt ? { prompt } : {}),
+      ...sharedFields,
+      metadata: {
+        ...(prompt ? { prompt } : {}),
+        ...sharedFields,
+      },
+    }
+
+    return {
+      url: joinProviderUrl(config.baseUrl, '/v1', '/videos'),
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${config.apiKey}`,
+      },
+      body,
+    }
   }
 
   private buildWan3Request(config: AIConfig, model: string, record: VideoGenerationRecord): ProviderRequest {
@@ -360,6 +504,7 @@ export class OpenAIVideoAdapter implements VideoProviderAdapter {
   }
 
   private normalizeDuration(duration?: number | null, isSeedance25 = false): number {
+    if (Number(duration) === -1) return -1
     const parsed = Math.round(Number(duration || 5))
     if (!Number.isFinite(parsed)) return 5
     const maxSec = isSeedance25 ? 30 : 15

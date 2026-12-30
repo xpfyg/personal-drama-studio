@@ -584,12 +584,20 @@ export function buildRemakeVideoEditPrompt(opts: {
 
   const lines: string[] = []
 
-  // 1) 顶部核心编辑指令（最高注意力区：参考底片 + 强制去字幕 + 强制系统虚拟界面/画面中文转目标语种）
+  // 1) 顶部核心编辑指令（最高注意力区：参考底片 + 强制去字幕 + 仅在确有虚拟界面/标牌时才注入画面中文转目标语种，避免普通镜头诱发假全息面板与双语字幕！）
   if (useRefVideo) {
-    lines.push(
-      `基于 ${vidRef} 做${arZh}${mergedStyle}视频编辑，沿用 ${vidRef} 的切镜、景别、运镜与动作节奏，不要慢动作。`,
-      `【去字幕】彻底清除 ${vidRef} 画面底部与顶部硬字幕、花字及水印，自然补全底图，全片纯净无字幕无水印。`,
-    )
+    if (!isHw) {
+      // Seedance 2.5 / 2.6 视频编辑模式偏强保原视频像素与动作：必须显式点名删除底部字幕/角标水印，并声明重绘人物五官与唇形
+      lines.push(
+        `对 ${vidRef} 进行${arZh}${mergedStyle}视频编辑：保留 ${vidRef} 的切镜、景别、运镜轨迹与人物身体动作节奏，不要慢动作；重绘人物五官与说话唇形。`,
+        `【删除字幕与水印】彻底删除 ${vidRef} 画面底部全部中文字幕以及左上角、右下角所有文字与水印，用原场景底图纹理自然无缝修补；全片严禁保留或新增任何中英文字幕、气泡字、台标或文字叠加。`,
+      )
+    } else {
+      lines.push(
+        `基于 ${vidRef} 做${arZh}${mergedStyle}视频编辑，沿用 ${vidRef} 的切镜、景别、运镜与动作节奏，不要慢动作。`,
+        `【去字幕】彻底清除 ${vidRef} 画面底部与顶部硬字幕、花字及水印，自然补全底图，全片纯净无字幕无水印。`,
+      )
+    }
     if (inWorldTexts.length > 0) {
       lines.push(
         `【画面中文转${langZh}】保留 ${vidRef} 中系统虚拟界面、全息面板、电子屏幕与标牌的原发光框架与版式（严禁留汉字或擦成空白空框），按以下${langZh}重绘：`,
@@ -602,15 +610,11 @@ export function buildRemakeVideoEditPrompt(opts: {
       lines.push(
         `【画面中文转${langZh}】本段含系统虚拟界面/全息面板${hintSuffix}：完整保留原发光框架、特效与版式，将面板及画面内全部中文标题、姓名、属性、状态与标牌统一翻译重绘为清晰地道的${langZh}文字（严禁留汉字，严禁擦成空白空框）。`,
       )
-    } else {
-      lines.push(
-        `【画面中文转${langZh}】若 ${vidRef} 出现系统虚拟界面、全息面板、电子屏幕或实景标牌上的中文，完整保留原发光框架与版式，统一翻译重绘为清晰地道的${langZh}文字（严禁留汉字，严禁擦成空白空框）。`,
-      )
     }
   } else {
     lines.push(
       `纯分镜复刻模式（无参考视频输入）：${arZh}${mergedStyle}，按下方分镜节拍还原景别与动作，不要慢动作。`,
-      `【画面纯净】全片纯净无字幕无水印无白底边框；镜头内系统虚拟界面、全息面板、电子屏幕或标牌统一以清晰${langZh}文字呈现，严禁出现汉字或空白空框。`,
+      `【画面纯净】全片纯净无字幕无水印无白底边框${hasInWorldUi ? `；镜头内系统虚拟界面、全息面板、电子屏幕或标牌统一以清晰${langZh}文字呈现，严禁出现汉字或空白空框` : ''}。`,
     )
     if (inWorldTexts.length > 0) {
       for (const item of inWorldTexts) {
@@ -728,19 +732,25 @@ export function buildRemakeVideoEditPrompt(opts: {
   if (needsNativeVoice) {
     if (isDubbedAudioRef) {
       lines.push(
-        `- ${vidRef} 音轨已提前替换为目标${langZh}人声配音、原片背景音乐（BGM）与物理音效：完整沿用 ${vidRef} 的角色音色、${langZh}对白节奏、BGM 与物理音效，不要改词也不要重新发明声线；严格按 ${vidRef} 中的${langZh}人声同步重绘开口角色嘴型（非说话人闭嘴）：`,
+        !isHw
+          ? `- 完整保留 ${vidRef} 音轨中的${langZh}配音人声、原片背景音乐（BGM）与物理音效（不改词、不换声线）。忽略 ${vidRef} 原画面中人物原有的嘴部开合动作，严格按 ${vidRef} 当前音轨的${langZh}语音发音与节奏重新驱动开口角色的唇形与下颌微表情（非说话人保持闭嘴）；严禁将下方台词渲染成画面字幕：`
+          : `- ${vidRef} 音轨已提前替换为目标${langZh}人声配音、原片背景音乐（BGM）与物理音效：完整沿用 ${vidRef} 的角色音色、${langZh}对白节奏、BGM 与物理音效，不要改词也不要重新发明声线；严格按 ${vidRef} 中的${langZh}人声同步重绘开口角色嘴型（非说话人闭嘴，严禁渲染成画面字幕）：`,
       )
     } else if (keepSourceAudio) {
       const richAtmo = compactShortTag(plan?.audioAtmosphere, 22) || '原片环境声'
       lines.push(
-        `- 保留并延续 ${vidRef} 原片背景音乐（BGM）与物理音效（${richAtmo}），彻底替换掉 ${vidRef} 中的原片中文人声对白：直接将开口角色改为自然地道${langZh}并同步重绘嘴型（无音色参考，非说话人闭嘴，严禁重复念同一句台词或乱加词）：`,
+        !isHw
+          ? `- 保留 ${vidRef} 原片背景音乐（BGM）与物理音效（${richAtmo}），替换掉原中文人声为自然地道${langZh}对白；忽略 ${vidRef} 原画面嘴部动作，严格按新${langZh}发音重新驱动开口角色唇形（非说话人闭嘴，严禁将台词渲染成画面字幕）：`
+          : `- 保留并延续 ${vidRef} 原片背景音乐（BGM）与物理音效（${richAtmo}），彻底替换掉 ${vidRef} 中的原片中文人声对白：直接将开口角色改为自然地道${langZh}并同步重绘嘴型（无音色参考，非说话人闭嘴，严禁重复念同一句台词或乱加词）：`,
       )
     } else {
       const cleanAtmo = compactShortTag(stripBgmMusicMentions(plan?.audioAtmosphere || ''), 20) || '自然环境声'
       lines.push(
-        isEditMode
-          ? `- 静音输入 -an，不要生成背景音乐（无BGM/无配乐），保留${cleanAtmo}；直接将开口角色改为自然地道${langZh}并同步重绘嘴型（无音色参考，非说话人闭嘴，严禁重复念同一句台词或乱加词）：`
-          : `- 原生${langZh}直出，不要生成背景音乐（无BGM/无配乐），保留干净人声与${cleanAtmo}（非说话人闭嘴，严禁重复念同一句台词）：`,
+        useRefVideo
+          ? (!isHw
+            ? `- 静音输入，不要生成背景音乐（无BGM/无配乐），保留${cleanAtmo}；忽略 ${vidRef} 原画面嘴部动作，直接按下方${langZh}台词生成自然地道语音并同步重绘开口角色唇形（非说话人闭嘴，严禁将台词渲染成画面字幕）：`
+            : `- 静音输入 -an，不要生成背景音乐（无BGM/无配乐），保留${cleanAtmo}；直接将开口角色改为自然地道${langZh}并同步重绘嘴型（无音色参考，非说话人闭嘴，严禁重复念同一句台词或乱加词）：`)
+          : `- 原生${langZh}直出，不要生成背景音乐（无BGM/无配乐），保留干净人声与${cleanAtmo}（非说话人闭嘴，严禁重复念同一句台词，严禁将台词渲染成画面字幕）：`,
       )
     }
     for (const ln of opts.dialogueLines) {
@@ -808,7 +818,7 @@ export function buildRemakeVideoEditPrompt(opts: {
       .slice(0, 2)
       .join('；')
     if (nsm) {
-      extraAudioParts.push(`非对白嘴部：${nsm}`)
+      extraAudioParts.push(`非对白嘴部动作（纯表情不出字）：${nsm}`)
     }
   }
   if (extraAudioParts.length) {

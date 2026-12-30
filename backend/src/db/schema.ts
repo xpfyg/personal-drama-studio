@@ -636,6 +636,31 @@ export const castLineups = sqliteTable('cast_lineups', {
   updatedAt: text('updated_at').notNull(),
 })
 
+// 火山方舟私域素材库（Volcengine Ark Asset Library）远端资产映射与状态同步表
+// 严格遵循：仅 status === 'Active' 的素材允许以 asset://<ark_asset_id> 参与 Seedance 推理
+export const volcengineArkAssets = sqliteTable('volcengine_ark_assets', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  arkAssetId: text('ark_asset_id').notNull().unique(),
+  arkGroupId: text('ark_group_id').notNull().default(''),
+  arkGroupName: text('ark_group_name').default(''),
+  groupType: text('group_type').notNull().default('AIGC'),
+  assetType: text('asset_type').notNull().default('Image'), // 'Image' | 'Video' | 'Audio'
+  name: text('name').default(''),
+  status: text('status').notNull().default('Processing'), // 'Processing' | 'Active' | 'Failed' | 'Deleted'
+  sourceUrl: text('source_url').default(''),
+  remoteUrl: text('remote_url').default(''),
+  errorCode: text('error_code').default(''),
+  errorMessage: text('error_message').default(''),
+  castAssetId: integer('cast_asset_id'),
+  localImagePath: text('local_image_path').default(''),
+  imageSha256: text('image_sha256').default(''),
+  projectName: text('project_name').notNull().default('default'),
+  remoteCreatedAt: text('remote_created_at').default(''),
+  lastSyncedAt: text('last_synced_at').notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
 // ─── 复刻工作室（视频编辑本土化翻拍 · 跨集服饰/场景/道具/音色资产圣经） ───
 
 export const remakeProjects = sqliteTable('remake_projects', {

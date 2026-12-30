@@ -118,6 +118,9 @@ function resolveSeedancePixels(resolution?: string | null, aspectRatio?: string 
 function normalizeBillingRes(model: string, resolution?: string | null): string {
   const m = model.toLowerCase()
   const r = (resolution || '720p').toLowerCase()
+  if (m === 'minimaxh3' || m.startsWith('minimaxh3-')) {
+    return (r === '480p' || r === '576p') ? '576p' : '720p'
+  }
   if (m.startsWith('minimax-h3-max') || m.startsWith('minimax-h3-lite') || m.startsWith('minimax-h3-highspeed')) {
     return r === '480p' ? '480P' : '768P'
   }

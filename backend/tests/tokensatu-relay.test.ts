@@ -14,6 +14,7 @@ const { OpenAIVideoAdapter } = await import('../src/services/adapters/openai-vid
 const { OpenAIImageAdapter } = await import('../src/services/adapters/openai-image.js')
 const { getVideoAdapter } = await import('../src/services/adapters/registry.js')
 const { isOfficialProvider } = await import('../src/services/ai.js')
+const { resolveVideoModelCapabilityBySpec } = await import('../src/services/video-model-capabilities.js')
 const { resolveSameOriginAuthHeaders } = await import('../src/services/video-download.js')
 const { prepareReferenceAudio } = await import('../src/services/reference-audio.js')
 const {
@@ -406,4 +407,129 @@ test('inferDiscoveredModelType and evaluateOpenAIModelProbe classify models and 
   )
   assert.equal(arrears400.available, false)
   assert.equal(arrears400.code, 'UpstreamUnavailable')
+})
+
+test('OpenAIVideoAdapter supports self-hosted minimaxh3 (t2v / fl2v / ref2v, <Picture N>, 576p/720p, usage & metadata outputs)', async () => {
+  const adapter = new OpenAIVideoAdapter()
+  const cfg = tokensatuCfg('minimaxh3')
+
+  // Capability resolution maps minimaxh3 to minimax-h3 family (4-15s, max 9 refs, minimax-h3 prompt skill)
+  const cap = resolveVideoModelCapabilityBySpec('openai', 'minimaxh3')
+  assert.equal(cap.family, 'minimax-h3')
+  assert.equal(cap.promptSkillId, 'library/minimax-h3-video-prompt')
+  assert.equal(cap.maxDurationSec, 15)
+  assert.equal(cap.maxReferenceImages, 9)
+
+  // Discovery classifies minimaxh3 as video even without relay metadata or when tags include "原生配音"
+  assert.equal(inferDiscoveredModelType('minimaxh3'), 'video')
+  assert.equal(inferDiscoveredModelType('minimaxh3', { tags: '视频生成、文生视频、图生视频、原生配音' }), 'video')
+
+  // ref2v with @图片N / 参考视频1 / 音色参考音频1 conversion -> <Picture N> / <Video 1> / <Audio 1>
+  const reqRef = adapter.buildGenerateRequest(cfg, {
+    id: 21,
+    model: 'minimaxh3',
+    prompt: '在@图片1（咖啡馆）中，@图片2（女主）参照参考视频1走位，女主（音色参考音频1）低声开口。',
+    referenceImageUrls: JSON.stringify(['data:image/png;base64,SCENE', 'data:image/png;base64,CHAR']),
+    referenceVideoUrls: JSON.stringify(['https://cdn.example.com/guide.mp4']),
+    referenceAudioUrls: JSON.stringify(['data:audio/wav;base64,VOICE1']),
+    duration: 20, // clamps to 15
+    resolution: '480p', // maps to native 576p
+    aspectRatio: '9:16',
+    generateAudio: 1,
+    seed: 42,
+  })
+  assert.equal(reqRef.url, 'https://tokensatu.cn/v1/videos')
+  assert.equal(reqRef.body.model, 'minimaxh3')
+  assert.equal(reqRef.body.mode, 'ref2v')
+  assert.equal(reqRef.body.seconds, 15)
+  assert.equal(reqRef.body.duration, 15)
+  assert.equal(reqRef.body.resolution, '576p')
+  assert.equal(reqRef.body.upscale_720p, false)
+  assert.equal(reqRef.body.aspect_ratio, '9:16')
+  assert.equal(reqRef.body.audio_mode, 'native')
+  assert.equal(reqRef.body.generate_audio, true)
+  assert.equal(reqRef.body.seed, 42)
+  assert.equal(reqRef.body.prompt, '在<Picture 1>（咖啡馆）中，<Picture 2>（女主）参照<Video 1>走位，女主（<Audio 1>）低声开口。')
+  assert.deepEqual(reqRef.body.reference_images, ['data:image/png;base64,SCENE', 'data:image/png;base64,CHAR'])
+  assert.equal(reqRef.body.reference_video_url, 'https://cdn.example.com/guide.mp4')
+  assert.deepEqual(reqRef.body.ref_audio_urls, ['data:audio/wav;base64,VOICE1'])
+  assert.equal(reqRef.body.images, undefined)
+  assert.equal(reqRef.body.metadata.mode, 'ref2v')
+  assert.deepEqual(reqRef.body.metadata.reference_images, ['data:image/png;base64,SCENE', 'data:image/png;base64,CHAR'])
+  assert.equal(reqRef.body.metadata.resolution, '576p')
+
+  // fl2v (first/last frame lock) routed through ref2v INT8 pipeline with 720p default & silent audio
+  const reqFl2v = adapter.buildGenerateRequest(cfg, {
+    id: 22,
+    model: 'minimaxh3',
+    prompt: 'She slowly lifts her gaze.',
+    firstFrameUrl: 'data:image/png;base64,FIRST',
+    lastFrameUrl: 'data:image/png;base64,LAST',
+    duration: 5,
+    resolution: '720p',
+    aspectRatio: '16:9',
+    generateAudio: 0,
+  })
+  assert.equal(reqFl2v.body.mode, 'ref2v')
+  assert.equal(reqFl2v.body.resolution, '720p')
+  assert.equal(reqFl2v.body.upscale_720p, true)
+  assert.equal(reqFl2v.body.audio_mode, 'silent')
+  assert.equal(reqFl2v.body.first_frame_url, 'data:image/png;base64,FIRST')
+  assert.equal(reqFl2v.body.last_frame_url, 'data:image/png;base64,LAST')
+
+  // prompt-only t2v also routes through ref2v INT8 pipeline
+  const reqT2v = adapter.buildGenerateRequest(cfg, {
+    id: 23,
+    model: 'minimaxh3',
+    prompt: 'Static medium close-up in sunlit cafe.',
+    duration: 6,
+    resolution: '1080p',
+    aspectRatio: '9:16',
+  })
+  assert.equal(reqT2v.body.mode, 'ref2v')
+  assert.equal(reqT2v.body.resolution, '720p')
+  assert.equal(reqT2v.body.audio_mode, 'native')
+
+  // Poll response parses string seconds ("5.167") and metadata.outputs.video_mp4_url
+  const completedFromMeta = adapter.parsePollResponse({
+    id: 'vid_20261229_abc',
+    status: 'completed',
+    seconds: '5.167',
+    metadata: {
+      duration_sec: 5.167,
+      outputs: { video_mp4_url: 'http://183.134.96.173:8090/files/vid_20261229_abc/minimaxh3_720p_native.mp4?token=xyz' },
+    },
+  }, cfg, 'vid_20261229_abc')
+  assert.equal(completedFromMeta.status, 'completed')
+  assert.equal(completedFromMeta.duration, 5.167)
+  assert.equal(completedFromMeta.videoUrl, 'http://183.134.96.173:8090/files/vid_20261229_abc/minimaxh3_720p_native.mp4?token=xyz')
+
+  // Pricing calculates both 576p and 720p tiers on TokenSatu
+  const cost576 = await calculateFiremuxVideoCost({
+    baseUrl: 'https://tokensatu.cn',
+    model: 'minimaxh3',
+    duration: 5,
+    resolution: '480p',
+  })
+  const cost720 = await calculateFiremuxVideoCost({
+    baseUrl: 'https://tokensatu.cn',
+    model: 'minimaxh3',
+    duration: 5,
+    resolution: '720p',
+  })
+  assert.ok(cost576 && cost576.billing_mode === 'second' && cost576.usage?.resolution === '576p')
+  assert.ok(cost720 && cost720.billing_mode === 'second' && cost720.usage?.resolution === '720p')
+  assert.ok(cost720.cost_cny > cost576.cost_cny, `expected 720p cost (${cost720.cost_cny}) > 576p cost (${cost576.cost_cny})`)
+
+  // Inline audio data URI is allowed for self-hosted minimaxh3 under openai provider
+  const prevPublic = process.env.PUBLIC_BASE_URL
+  delete process.env.PUBLIC_BASE_URL
+  try {
+    await assert.rejects(
+      () => prepareReferenceAudio(['static/uploads/nonexistent.wav'], 'openai', 'minimaxh3'),
+      /角色音色文件不存在/,
+    )
+  } finally {
+    if (prevPublic !== undefined) process.env.PUBLIC_BASE_URL = prevPublic
+  }
 })

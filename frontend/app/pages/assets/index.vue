@@ -10,6 +10,22 @@
           </p>
         </div>
         <div class="hero-actions">
+          <button class="btn btn-secondary" @click="openArkManagerModal">
+            <Cloud :size="15" />
+            字节素材库
+            <span v-if="arkSummary.total > 0" class="ark-hero-count">
+              {{ arkSummary.active }}/{{ arkSummary.total }}
+            </span>
+          </button>
+          <button
+            v-if="arkConfig?.configured"
+            class="btn btn-secondary"
+            :disabled="arkSyncingAll"
+            @click="handleArkSyncAll"
+          >
+            <RefreshCw :size="15" :class="{ 'animate-spin': arkSyncingAll }" />
+            {{ arkSyncingAll ? '同步状态中…' : '同步字节状态' }}
+          </button>
           <button class="btn btn-secondary" :disabled="syncing" @click="showSyncModal = true">
             <FolderSync :size="15" />
             {{ syncing ? '同步中…' : '本地目录同步' }}
@@ -52,6 +68,18 @@
             <span class="kpi-label">选角阵容</span>
             <strong class="kpi-val">{{ lineups.length }}</strong>
             <span class="kpi-sub">支持同屏对比选角</span>
+          </div>
+          <div class="kpi-card kpi-card-clickable" @click="openArkManagerModal">
+            <span class="kpi-label">字节 Active 资产</span>
+            <strong class="kpi-val ark-val">
+              {{ arkSummary.active }}
+              <span v-if="arkSummary.total > 0" class="kpi-val-sub">/ {{ arkConfig?.quota_limit ? arkConfig.quota_limit : arkSummary.total }}</span>
+            </strong>
+            <span class="kpi-sub">
+              <template v-if="arkSummary.processing > 0">审核中 {{ arkSummary.processing }} · </template>
+              <template v-if="arkSummary.failed > 0">失败 {{ arkSummary.failed }} · </template>
+              {{ arkConfig?.configured ? '点击管理额度与关联' : '点击配置火山方舟' }}
+            </span>
           </div>
         </div>
 
@@ -190,6 +218,16 @@
           有音色
         </button>
 
+        <button
+          type="button"
+          class="toggle-btn"
+          :class="{ active: onlyArkActive }"
+          @click="onlyArkActive = !onlyArkActive"
+        >
+          <Cloud :size="14" />
+          字节 Active
+        </button>
+
         <div class="view-switch">
           <button
             type="button"
@@ -255,6 +293,15 @@
             />
             <span class="role-badge" :style="{ background: roleColor(ch.role) }">{{ ch.role }}</span>
             <span v-if="ch.variant_label" class="variant-badge">{{ ch.variant_label }}</span>
+            <span
+              v-if="ch.ark_asset"
+              class="ark-card-badge"
+              :class="`is-${ch.ark_asset.status.toLowerCase()}`"
+              :title="arkStatusTooltip(ch.ark_asset)"
+            >
+              <Cloud :size="10" />
+              {{ arkStatusShortLabel(ch.ark_asset.status) }}
+            </span>
             <span v-if="ch.voice_audio_url" class="voice-badge" title="已绑定默认音色样本">
               <Volume2 :size="11" />
               音色
@@ -421,6 +468,125 @@
             <p v-else class="voice-empty">暂未绑定默认音色（视觉替换也可从译制干声自动切片提取）。</p>
           </div>
 
+          <!-- 火山方舟私域素材库（字节上传、状态同步、关联与删云释放额度） -->
+          <div class="ark-detail-box">
+            <div class="ark-detail-head">
+              <div class="ark-detail-title">
+                <Cloud :size="14" />
+                <span>火山方舟私域素材库（Seedance asset://）</span>
+              </div>
+              <span
+                v-if="activeAsset.ark_asset"
+                class="ark-status-pill"
+                :class="`is-${activeAsset.ark_asset.status.toLowerCase()}`"
+              >
+                {{ arkStatusLabel(activeAsset.ark_asset.status) }}
+              </span>
+              <span v-else class="ark-status-pill is-none">未上传</span>
+            </div>
+
+            <template v-if="activeAsset.ark_asset">
+              <div class="ark-meta-lines">
+                <div class="ark-meta-row">
+                  <span class="ark-meta-k">字节资产 ID：</span>
+                  <code class="ark-code">{{ activeAsset.ark_asset.ark_asset_id }}</code>
+                  <button
+                    v-if="activeAsset.ark_asset.is_usable && activeAsset.ark_asset.asset_uri"
+                    type="button"
+                    class="ark-copy-btn"
+                    title="复制 asset:// 引用地址"
+                    @click="copyText(activeAsset.ark_asset.asset_uri)"
+                  >
+                    <Copy :size="11" />
+                    复制 asset://
+                  </button>
+                </div>
+                <div class="ark-meta-row" v-if="activeAsset.ark_asset.ark_group_id">
+                  <span class="ark-meta-k">所属素材组：</span>
+                  <span>{{ activeAsset.ark_asset.ark_group_name || activeAsset.ark_asset.ark_group_id }}</span>
+                  <span class="ark-meta-sep">·</span>
+                  <span>同步于 {{ formatShortTime(activeAsset.ark_asset.last_synced_at) }}</span>
+                </div>
+                <div v-if="activeAsset.ark_asset.status === 'Processing'" class="ark-notice is-warn">
+                  字节云端审核/预处理中，状态变为 <strong>Active</strong> 后才可用于视频生成（后台每 5 秒自动同步）。
+                </div>
+                <div v-else-if="activeAsset.ark_asset.status === 'Active'" class="ark-notice is-ok">
+                  素材已就绪（Active），Seedance 官方通道将自动通过 <code>{{ activeAsset.ark_asset.asset_uri }}</code> 引用该角色。
+                </div>
+                <div v-else-if="activeAsset.ark_asset.status === 'Failed'" class="ark-notice is-err">
+                  审核失败{{ activeAsset.ark_asset.error_code ? ` [${activeAsset.ark_asset.error_code}]` : '' }}：{{ activeAsset.ark_asset.error_message || '请检查图片格式或更换定妆照后重新上传' }}
+                </div>
+              </div>
+
+              <div class="ark-detail-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :disabled="arkBusyId === activeAsset.id"
+                  @click="handleArkSyncSingle(activeAsset)"
+                >
+                  <RefreshCw :size="12" :class="{ 'animate-spin': arkBusyId === activeAsset.id }" />
+                  同步状态
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :disabled="arkBusyId === activeAsset.id"
+                  @click="handleArkUploadForCharacter(activeAsset, true)"
+                >
+                  <UploadCloud :size="12" />
+                  重新上传（删旧释额）
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  :disabled="arkBusyId === activeAsset.id"
+                  @click="handleArkUnbindCharacter(activeAsset)"
+                >
+                  <Unlink :size="12" />
+                  取消关联
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm ark-danger-btn"
+                  :disabled="arkBusyId === activeAsset.id"
+                  @click="handleArkDeleteForCharacter(activeAsset)"
+                >
+                  <Trash2 :size="12" />
+                  删除字节资产（释放额度）
+                </button>
+              </div>
+            </template>
+
+            <template v-else>
+              <p class="ark-empty-tip">
+                将当前角色定妆照上传至火山方舟私域素材库，审核变为 <strong>Active</strong> 后即可在 Seedance 中稳定引用；也可直接关联云端已有字节资产。
+              </p>
+              <div class="ark-detail-actions">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="arkBusyId === activeAsset.id"
+                  @click="handleArkUploadForCharacter(activeAsset, false)"
+                >
+                  <UploadCloud :size="12" />
+                  {{ arkBusyId === activeAsset.id ? '上传中…' : '上传到字节素材库' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  @click="openArkManagerModalForBind(activeAsset)"
+                >
+                  <Link2 :size="12" />
+                  关联已有字节资产
+                </button>
+                <NuxtLink v-if="!arkConfig?.configured" to="/settings" class="btn btn-ghost btn-sm">
+                  去设置页配置密钥 →
+                </NuxtLink>
+              </div>
+            </template>
+          </div>
+
           <div class="detail-footer">
             <label class="fav-check">
               <input v-model="editForm.favorite" type="checkbox" />
@@ -526,15 +692,250 @@
         </div>
       </div>
     </div>
+
+    <!-- 火山方舟私域素材库管理弹窗（查看云端额度占用、同步状态、关联本地人物、删除释额/重传） -->
+    <div v-if="showArkModal" class="modal-mask" @click.self="closeArkModal">
+      <div class="ark-modal">
+        <div class="detail-head">
+          <div>
+            <h3>火山方舟私域素材库 · 云端资产与人物关联</h3>
+            <span class="detail-sub">
+              素材状态必须变为 <strong>Active</strong> 后才可用于 Seedance 推理；有额度上限时可删除暂不用的云端资产释放额度，本地人物资产保留不变，随时可重新上传。
+            </span>
+          </div>
+          <div class="detail-head-btns">
+            <NuxtLink to="/settings" class="btn btn-ghost btn-sm" @click="closeArkModal">配置密钥</NuxtLink>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="arkSyncingAll || !arkConfig?.configured"
+              @click="handleArkSyncAll"
+            >
+              <RefreshCw :size="13" :class="{ 'animate-spin': arkSyncingAll }" />
+              {{ arkSyncingAll ? '同步中…' : '全量同步字节状态' }}
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" @click="closeArkModal">关闭</button>
+          </div>
+        </div>
+
+        <div v-if="!arkConfig?.configured" class="ark-unconfigured-banner">
+          <span>尚未启用或配置火山引擎 AccessKey ID / Secret Access Key。请先前往</span>
+          <NuxtLink to="/settings" class="ark-link" @click="closeArkModal">「设置 → 存储位置 → 火山方舟私域素材库」</NuxtLink>
+          <span>完成配置并测试连通性。</span>
+        </div>
+
+        <!-- 额度与状态概览 -->
+        <div class="ark-stats-grid">
+          <div class="ark-stat-item">
+            <span class="ark-stat-label">云端资产占用</span>
+            <strong class="ark-stat-val">
+              {{ arkSummary.total }}
+              <small v-if="arkConfig?.quota_limit">/ {{ arkConfig.quota_limit }}</small>
+            </strong>
+          </div>
+          <div class="ark-stat-item is-ok">
+            <span class="ark-stat-label">Active（可用）</span>
+            <strong class="ark-stat-val">{{ arkSummary.active }}</strong>
+          </div>
+          <div class="ark-stat-item is-warn">
+            <span class="ark-stat-label">Processing（审核中）</span>
+            <strong class="ark-stat-val">{{ arkSummary.processing }}</strong>
+          </div>
+          <div class="ark-stat-item is-err">
+            <span class="ark-stat-label">Failed（失败）</span>
+            <strong class="ark-stat-val">{{ arkSummary.failed }}</strong>
+          </div>
+          <div class="ark-stat-item">
+            <span class="ark-stat-label">已关联本地人物</span>
+            <strong class="ark-stat-val">{{ arkSummary.bound }}</strong>
+          </div>
+        </div>
+
+        <div v-if="arkBindTargetCharacter" class="ark-bind-banner">
+          <span>
+            正在为本地角色 <strong>「{{ arkBindTargetCharacter.name }}」</strong> 选择要关联的字节云端资产：
+            点击任意行右侧「关联到此角色」即可绑定，或直接
+          </span>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="arkBusyId === arkBindTargetCharacter.id"
+            @click="handleArkUploadForCharacter(arkBindTargetCharacter, false)"
+          >
+            <UploadCloud :size="12" />
+            直接上传「{{ arkBindTargetCharacter.name }}」
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" @click="arkBindTargetCharacter = null">取消指定</button>
+        </div>
+
+        <!-- 素材组与快速上传工具栏 -->
+        <div v-if="arkConfig?.configured" class="ark-toolbar">
+          <div class="ark-toolbar-group">
+            <span class="ark-tb-label">上传素材组：</span>
+            <select v-model="selectedArkGroupId" class="filter-select">
+              <option value="">默认素材组{{ arkConfig?.default_group_name ? ` (${arkConfig.default_group_name})` : '（自动）' }}</option>
+              <option v-for="g in arkGroups" :key="g.id" :value="g.id">{{ g.name }} ({{ g.id }})</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="arkCreatingGroup" @click="handleCreateArkGroup">
+              <Plus :size="12" />
+              新建 AIGC 组
+            </button>
+          </div>
+          <div class="ark-toolbar-group">
+            <select v-model="quickUploadCastId" class="filter-select">
+              <option :value="0">选择本地未上传角色快速入库…</option>
+              <option v-for="ch in unuploadedCharacters" :key="ch.id" :value="ch.id">
+                [{{ ch.role }}] {{ ch.name }}{{ ch.en_name ? ` (${ch.en_name})` : '' }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="!quickUploadCastId || arkQuickUploading"
+              @click="handleQuickUploadSelected"
+            >
+              <UploadCloud :size="12" />
+              {{ arkQuickUploading ? '上传中…' : '上传到字节' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 云端资产列表 -->
+        <div class="ark-list-wrap">
+          <div v-if="arkLoadingList" class="ark-empty-list">加载字节素材列表中…</div>
+          <div v-else-if="!arkRemoteAssets.length" class="ark-empty-list">
+            暂无已同步的字节云端资产。你可以点击右上角「全量同步字节状态」拉取已有资产，或在上方选择本地角色上传到字节。
+          </div>
+          <table v-else class="ark-table">
+            <thead>
+              <tr>
+                <th>预览 / 资产信息</th>
+                <th>状态（仅 Active 可用）</th>
+                <th>关联本地人物资产</th>
+                <th style="text-align: right">操作（同步 / 重传 / 释额）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in arkRemoteAssets" :key="item.ark_asset_id">
+                <td>
+                  <div class="ark-cell-main">
+                    <img
+                      v-if="item.cast_asset?.image_url || item.remote_url"
+                      :src="item.cast_asset?.image_url || item.remote_url"
+                      class="ark-thumb"
+                      alt=""
+                    />
+                    <div v-else class="ark-thumb ark-thumb-placeholder"><Cloud :size="16" /></div>
+                    <div class="ark-cell-info">
+                      <div class="ark-cell-name">{{ item.name || item.ark_asset_id }}</div>
+                      <div class="ark-cell-id">
+                        <code>{{ item.ark_asset_id }}</code>
+                        <button
+                          v-if="item.is_usable && item.asset_uri"
+                          type="button"
+                          class="ark-copy-btn"
+                          title="复制 asset:// URI"
+                          @click="copyText(item.asset_uri)"
+                        >
+                          <Copy :size="10" />
+                          asset://
+                        </button>
+                      </div>
+                      <div class="ark-cell-sub">
+                        {{ item.ark_group_name || item.ark_group_id || '默认组' }} · {{ item.asset_type }} · 同步 {{ formatShortTime(item.last_synced_at) }}
+                      </div>
+                    </div>
+                  </div>
+                </td>
+                <td>
+                  <span class="ark-status-pill" :class="`is-${item.status.toLowerCase()}`">
+                    {{ arkStatusLabel(item.status) }}
+                  </span>
+                  <div v-if="item.status === 'Failed' && (item.error_code || item.error_message)" class="ark-row-err">
+                    {{ item.error_code ? `[${item.error_code}] ` : '' }}{{ item.error_message }}
+                  </div>
+                </td>
+                <td>
+                  <div class="ark-bind-cell">
+                    <select
+                      class="filter-select ark-bind-select"
+                      :value="item.cast_asset_id ?? 0"
+                      :disabled="arkRowBusyId === item.ark_asset_id"
+                      @change="onChangeRowBind(item, $event)"
+                    >
+                      <option :value="0">未关联本地人物</option>
+                      <option v-for="ch in characters" :key="ch.id" :value="ch.id">
+                        [{{ ch.role }}] {{ ch.name }}{{ ch.en_name ? ` (${ch.en_name})` : '' }}
+                      </option>
+                    </select>
+                    <button
+                      v-if="arkBindTargetCharacter && item.cast_asset_id !== arkBindTargetCharacter.id"
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      :disabled="arkRowBusyId === item.ark_asset_id"
+                      @click="bindRemoteRowToCharacter(item.ark_asset_id, arkBindTargetCharacter.id)"
+                    >
+                      关联到此角色
+                    </button>
+                  </div>
+                </td>
+                <td class="ark-row-actions">
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    :disabled="arkRowBusyId === item.ark_asset_id"
+                    title="调用 GetAsset 立即刷新状态"
+                    @click="handleSyncRemoteRow(item)"
+                  >
+                    <RefreshCw :size="12" :class="{ 'animate-spin': arkRowBusyId === item.ark_asset_id }" />
+                    刷新
+                  </button>
+                  <button
+                    v-if="item.cast_asset_id"
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    :disabled="arkRowBusyId === item.ark_asset_id"
+                    title="删除字节旧资产并重新上传当前本地角色图"
+                    @click="handleReuploadRemoteRow(item)"
+                  >
+                    <UploadCloud :size="12" />
+                    重传
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm ark-danger-btn"
+                    :disabled="arkRowBusyId === item.ark_asset_id"
+                    title="删除火山方舟云端资产以释放额度（保留本地角色）"
+                    @click="handleDeleteRemoteRow(item)"
+                  >
+                    <Trash2 :size="12" />
+                    删云释额
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import {
-  Check, Columns2, Download, FolderSync, Plus, Search, Star, Trash2, UploadCloud, Users, Volume2,
+  Check, Cloud, Columns2, Copy, Download, FolderSync, Link2, Plus, RefreshCw, Search, Star, Trash2, Unlink, UploadCloud, Users, Volume2,
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
-import { castAssetsAPI, type CastAssetItem, type CastLineupItem } from '~/composables/useCastAssetsApi'
+import {
+  castAssetsAPI,
+  type ArkAssetBinding,
+  type ArkAssetConfig,
+  type ArkAssetGroupItem,
+  type ArkAssetStatus,
+  type ArkQuotaSummary,
+  type CastAssetItem,
+  type CastLineupItem,
+} from '~/composables/useCastAssetsApi'
 import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
 const ROLE_COLORS: Record<string, string> = {
@@ -565,9 +966,29 @@ const activeTag = ref('')
 const activeLineupId = ref<number | null>(null)
 const onlyFavorites = ref(false)
 const onlyWithVoice = ref(false)
+const onlyArkActive = ref(false)
 const searchQuery = ref('')
 const cardView = ref<'headshot' | 'sheet'>('headshot')
 const compareIds = ref<Set<number>>(new Set())
+
+// 火山方舟私域素材库状态
+const arkConfig = ref<ArkAssetConfig | null>(null)
+const arkSummary = ref<ArkQuotaSummary>({
+  total: 0, active: 0, processing: 0, failed: 0, deleted: 0, bound: 0, unbound: 0, quota_limit: 0,
+})
+const showArkModal = ref(false)
+const arkLoadingList = ref(false)
+const arkSyncingAll = ref(false)
+const arkRemoteAssets = ref<ArkAssetBinding[]>([])
+const arkGroups = ref<ArkAssetGroupItem[]>([])
+const selectedArkGroupId = ref('')
+const arkCreatingGroup = ref(false)
+const arkBusyId = ref<number | null>(null)
+const arkRowBusyId = ref<string | null>(null)
+const arkBindTargetCharacter = ref<CastAssetItem | null>(null)
+const quickUploadCastId = ref<number>(0)
+const arkQuickUploading = ref(false)
+let arkPollTimer: ReturnType<typeof setInterval> | null = null
 
 const activeAsset = ref<CastAssetItem | null>(null)
 const editForm = ref<any>({})
@@ -612,6 +1033,11 @@ useDismissibleLayer({
   open: showCompareModal,
   priority: LAYER_PRIORITY.MODAL,
   onDismiss: () => { showCompareModal.value = false },
+})
+useDismissibleLayer({
+  open: showArkModal,
+  priority: LAYER_PRIORITY.MODAL,
+  onDismiss: () => { if (!arkSyncingAll.value && !arkQuickUploading.value) closeArkModal() },
 })
 
 const roleStats = computed(() => {
@@ -666,6 +1092,7 @@ const filteredCharacters = computed(() => {
     if (activeGender.value !== 'ALL' && ch.gender !== activeGender.value) return false
     if (onlyFavorites.value && !ch.favorite) return false
     if (onlyWithVoice.value && !ch.voice_audio_url) return false
+    if (onlyArkActive.value && !ch.ark_asset?.is_usable) return false
     if (activeTag.value && !(ch.tags || []).includes(activeTag.value)) return false
     if (lineupSet && !lineupSet.has(ch.id)) return false
     if (q) {
@@ -680,16 +1107,107 @@ const comparedAssets = computed(() =>
   characters.value.filter(c => compareIds.value.has(c.id)),
 )
 
+const unuploadedCharacters = computed(() =>
+  characters.value.filter(c => !c.ark_asset || c.ark_asset.status === 'Failed' || c.ark_asset.status === 'Deleted'),
+)
+
+function arkStatusShortLabel(status: ArkAssetStatus): string {
+  if (status === 'Active') return '字节 Active'
+  if (status === 'Processing') return '审核中…'
+  if (status === 'Failed') return '审核失败'
+  return '已删'
+}
+
+function arkStatusLabel(status: ArkAssetStatus): string {
+  if (status === 'Active') return 'Active · 已就绪可用'
+  if (status === 'Processing') return 'Processing · 审核中'
+  if (status === 'Failed') return 'Failed · 审核失败'
+  return 'Deleted · 已删除'
+}
+
+function arkStatusTooltip(binding: ArkAssetBinding): string {
+  if (binding.status === 'Active') return `火山方舟已就绪：${binding.asset_uri || binding.ark_asset_id}`
+  if (binding.status === 'Processing') return `火山方舟审核中（${binding.ark_asset_id}），变为 Active 后方可使用`
+  if (binding.status === 'Failed') return `火山方舟审核失败：${binding.error_message || binding.error_code || '未知错误'}`
+  return '火山方舟云端已删除'
+}
+
+function formatShortTime(iso?: string): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast.success(`已复制：${text}`)
+  } catch {
+    toast.info(text)
+  }
+}
+
+function applyCharacterUpdate(updated: CastAssetItem | null | undefined) {
+  if (!updated) return
+  const idx = characters.value.findIndex(c => c.id === updated.id)
+  if (idx >= 0) characters.value[idx] = updated
+  if (activeAsset.value?.id === updated.id) activeAsset.value = updated
+}
+
+function ensureArkAutoPolling() {
+  const hasProcessing = arkSummary.value.processing > 0
+    || characters.value.some(c => c.ark_asset?.status === 'Processing')
+    || arkRemoteAssets.value.some(a => a.status === 'Processing')
+
+  if (hasProcessing && !arkPollTimer) {
+    arkPollTimer = setInterval(() => {
+      void pollArkProcessingStates()
+    }, 5000)
+  } else if (!hasProcessing && arkPollTimer) {
+    clearInterval(arkPollTimer)
+    arkPollTimer = null
+  }
+}
+
+async function pollArkProcessingStates() {
+  try {
+    const prevProcessing = arkSummary.value.processing
+    const res = await castAssetsAPI.arkListAssets()
+    arkRemoteAssets.value = res.items || []
+    arkSummary.value = res.summary
+    arkConfig.value = res.config
+    if (res.summary.processing !== prevProcessing || res.items.some(a => a.status === 'Active' || a.status === 'Failed')) {
+      const refreshed = await castAssetsAPI.list()
+      characters.value = refreshed.characters || characters.value
+      if (activeAsset.value) {
+        activeAsset.value = characters.value.find(c => c.id === activeAsset.value?.id) || activeAsset.value
+      }
+      if (prevProcessing > 0 && res.summary.processing < prevProcessing) {
+        toast.success('字节素材状态已更新，请查看最新审核结果')
+      }
+    }
+    ensureArkAutoPolling()
+  } catch {}
+}
+
 async function loadAssets() {
   loading.value = true
   try {
     const res = await castAssetsAPI.list()
     characters.value = res.characters || []
     lineups.value = res.lineups || []
+    if (res.ark_config) arkConfig.value = res.ark_config
+    if (res.ark_summary) arkSummary.value = res.ark_summary
+    if (activeAsset.value) {
+      activeAsset.value = characters.value.find(c => c.id === activeAsset.value?.id) || null
+    }
     if (res.default_source_dir) {
       defaultSourceDir.value = res.default_source_dir
       syncDirPath.value = res.default_source_dir
     }
+    ensureArkAutoPolling()
   } catch (err: any) {
     toast.error(err?.message || '加载资产库失败')
   } finally {
@@ -705,7 +1223,263 @@ function resetFilters() {
   activeLineupId.value = null
   onlyFavorites.value = false
   onlyWithVoice.value = false
+  onlyArkActive.value = false
   searchQuery.value = ''
+}
+
+function closeArkModal() {
+  showArkModal.value = false
+  arkBindTargetCharacter.value = null
+}
+
+async function openArkManagerModal() {
+  showArkModal.value = true
+  arkLoadingList.value = true
+  try {
+    const res = await castAssetsAPI.arkListAssets()
+    arkRemoteAssets.value = res.items || []
+    arkSummary.value = res.summary
+    arkConfig.value = res.config
+    if (res.config?.configured) {
+      const grpRes = await castAssetsAPI.arkListGroups().catch(() => null)
+      if (grpRes?.groups) arkGroups.value = grpRes.groups
+    }
+    ensureArkAutoPolling()
+  } catch (err: any) {
+    toast.error(err?.message || '加载字节云端资产列表失败')
+  } finally {
+    arkLoadingList.value = false
+  }
+}
+
+function openArkManagerModalForBind(ch: CastAssetItem) {
+  arkBindTargetCharacter.value = ch
+  void openArkManagerModal()
+}
+
+async function handleArkSyncAll() {
+  arkSyncingAll.value = true
+  try {
+    const res = await castAssetsAPI.arkSyncAll()
+    arkRemoteAssets.value = res.items || []
+    arkGroups.value = res.groups || arkGroups.value
+    arkSummary.value = res.summary
+    arkConfig.value = res.config
+    await loadAssets()
+    toast.success(`字节资产已同步：共 ${res.summary.total} 个（Active ${res.summary.active} / 审核中 ${res.summary.processing} / 失败 ${res.summary.failed}）`)
+  } catch (err: any) {
+    toast.error(err?.message || '同步字节云端资产失败')
+  } finally {
+    arkSyncingAll.value = false
+  }
+}
+
+async function handleCreateArkGroup() {
+  const name = window.prompt('请输入新建火山方舟 AIGC 素材组名称：', `拓途短剧工作台-${new Date().toISOString().slice(0, 10)}`)
+  if (!name || !name.trim()) return
+  arkCreatingGroup.value = true
+  try {
+    const res = await castAssetsAPI.arkCreateGroup({ name: name.trim(), group_type: 'AIGC', set_default: true })
+    arkGroups.value.unshift(res.group)
+    selectedArkGroupId.value = res.group.id
+    arkConfig.value = res.config
+    toast.success(`已创建素材组「${res.group.name}」并设为默认组`)
+  } catch (err: any) {
+    toast.error(err?.message || '创建素材组失败')
+  } finally {
+    arkCreatingGroup.value = false
+  }
+}
+
+async function handleArkUploadForCharacter(ch: CastAssetItem, replaceExisting: boolean) {
+  if (replaceExisting && ch.ark_asset) {
+    const ok = window.confirm(`确定先删除字节云端旧资产（${ch.ark_asset.ark_asset_id}）以释放额度，再重新上传「${ch.name}」吗？`)
+    if (!ok) return
+  }
+  arkBusyId.value = ch.id
+  try {
+    const res = await castAssetsAPI.arkUploadCastAsset({
+      cast_asset_id: ch.id,
+      group_id: selectedArkGroupId.value || undefined,
+      replace_existing: replaceExisting,
+    })
+    applyCharacterUpdate(res.character)
+    arkSummary.value = res.summary
+    if (showArkModal.value) {
+      const latest = await castAssetsAPI.arkListAssets()
+      arkRemoteAssets.value = latest.items || []
+    }
+    ensureArkAutoPolling()
+    toast.success(`已上传「${ch.name}」至火山方舟（${res.ark_asset.ark_asset_id}），等待状态变为 Active 后即可使用`)
+  } catch (err: any) {
+    toast.error(err?.message || '上传至火山方舟失败')
+  } finally {
+    arkBusyId.value = null
+  }
+}
+
+async function handleQuickUploadSelected() {
+  if (!quickUploadCastId.value) return
+  const target = characters.value.find(c => c.id === quickUploadCastId.value)
+  if (!target) return
+  arkQuickUploading.value = true
+  try {
+    const res = await castAssetsAPI.arkUploadCastAsset({
+      cast_asset_id: target.id,
+      group_id: selectedArkGroupId.value || undefined,
+      replace_existing: Boolean(target.ark_asset),
+    })
+    applyCharacterUpdate(res.character)
+    arkSummary.value = res.summary
+    quickUploadCastId.value = 0
+    const latest = await castAssetsAPI.arkListAssets()
+    arkRemoteAssets.value = latest.items || []
+    ensureArkAutoPolling()
+    toast.success(`已上传「${target.name}」至字节素材库，正在等待审核变为 Active`)
+  } catch (err: any) {
+    toast.error(err?.message || '上传失败')
+  } finally {
+    arkQuickUploading.value = false
+  }
+}
+
+async function handleArkSyncSingle(ch: CastAssetItem) {
+  if (!ch.ark_asset) return
+  arkBusyId.value = ch.id
+  try {
+    const res = await castAssetsAPI.arkSyncOne(ch.ark_asset.ark_asset_id)
+    arkSummary.value = res.summary
+    await loadAssets()
+    toast.success(`状态已同步：${arkStatusLabel(res.ark_asset.status)}`)
+  } catch (err: any) {
+    toast.error(err?.message || '同步状态失败')
+  } finally {
+    arkBusyId.value = null
+  }
+}
+
+async function handleArkUnbindCharacter(ch: CastAssetItem) {
+  if (!ch.ark_asset) return
+  arkBusyId.value = ch.id
+  try {
+    await castAssetsAPI.arkBindAsset(ch.ark_asset.ark_asset_id, null)
+    await loadAssets()
+    if (showArkModal.value) {
+      const latest = await castAssetsAPI.arkListAssets()
+      arkRemoteAssets.value = latest.items || []
+    }
+    toast.success(`已解除「${ch.name}」与字节资产的关联（字节云端资产仍保留）`)
+  } catch (err: any) {
+    toast.error(err?.message || '解除关联失败')
+  } finally {
+    arkBusyId.value = null
+  }
+}
+
+async function handleArkDeleteForCharacter(ch: CastAssetItem) {
+  if (!ch.ark_asset) return
+  const ok = window.confirm(`确定从火山方舟云端删除资产 ${ch.ark_asset.ark_asset_id} 以释放额度吗？\n（本地人物「${ch.name}」不会受影响，日后随时可重新上传）`)
+  if (!ok) return
+  arkBusyId.value = ch.id
+  try {
+    const res = await castAssetsAPI.arkDeleteAsset(ch.ark_asset.ark_asset_id)
+    applyCharacterUpdate(res.character)
+    arkSummary.value = res.summary
+    if (showArkModal.value) {
+      const latest = await castAssetsAPI.arkListAssets()
+      arkRemoteAssets.value = latest.items || []
+    }
+    ensureArkAutoPolling()
+    toast.success('已删除字节云端资产并释放额度')
+  } catch (err: any) {
+    toast.error(err?.message || '删除字节云端资产失败')
+  } finally {
+    arkBusyId.value = null
+  }
+}
+
+async function bindRemoteRowToCharacter(arkAssetId: string, castAssetId: number | null) {
+  arkRowBusyId.value = arkAssetId
+  try {
+    const res = await castAssetsAPI.arkBindAsset(arkAssetId, castAssetId)
+    arkSummary.value = res.summary
+    await loadAssets()
+    const latest = await castAssetsAPI.arkListAssets()
+    arkRemoteAssets.value = latest.items || []
+    if (arkBindTargetCharacter.value && arkBindTargetCharacter.value.id === castAssetId) {
+      arkBindTargetCharacter.value = null
+    }
+    toast.success(castAssetId ? '已关联到本地人物资产' : '已解除本地人物关联')
+  } catch (err: any) {
+    toast.error(err?.message || '更新关联失败')
+  } finally {
+    arkRowBusyId.value = null
+  }
+}
+
+function onChangeRowBind(item: ArkAssetBinding, ev: Event) {
+  const val = Number((ev.target as HTMLSelectElement).value)
+  void bindRemoteRowToCharacter(item.ark_asset_id, val > 0 ? val : null)
+}
+
+async function handleSyncRemoteRow(item: ArkAssetBinding) {
+  arkRowBusyId.value = item.ark_asset_id
+  try {
+    const res = await castAssetsAPI.arkSyncOne(item.ark_asset_id)
+    arkSummary.value = res.summary
+    const latest = await castAssetsAPI.arkListAssets()
+    arkRemoteAssets.value = latest.items || []
+    await loadAssets()
+    toast.success(`状态已刷新：${arkStatusLabel(res.ark_asset.status)}`)
+  } catch (err: any) {
+    toast.error(err?.message || '刷新失败')
+  } finally {
+    arkRowBusyId.value = null
+  }
+}
+
+async function handleReuploadRemoteRow(item: ArkAssetBinding) {
+  if (!item.cast_asset_id) return
+  const ch = characters.value.find(c => c.id === item.cast_asset_id)
+  if (!ch) return
+  const ok = window.confirm(`确定先删除字节旧资产 ${item.ark_asset_id} 释放额度，再重新上传「${ch.name}」吗？`)
+  if (!ok) return
+  arkRowBusyId.value = item.ark_asset_id
+  try {
+    const res = await castAssetsAPI.arkUploadCastAsset({
+      cast_asset_id: ch.id,
+      group_id: selectedArkGroupId.value || item.ark_group_id || undefined,
+      replace_existing: true,
+    })
+    applyCharacterUpdate(res.character)
+    arkSummary.value = res.summary
+    const latest = await castAssetsAPI.arkListAssets()
+    arkRemoteAssets.value = latest.items || []
+    ensureArkAutoPolling()
+    toast.success(`已重新上传「${ch.name}」，等待审核变为 Active`)
+  } catch (err: any) {
+    toast.error(err?.message || '重新上传失败')
+  } finally {
+    arkRowBusyId.value = null
+  }
+}
+
+async function handleDeleteRemoteRow(item: ArkAssetBinding) {
+  const ok = window.confirm(`确定删除火山方舟云端资产 ${item.ark_asset_id} 以释放额度吗？\n（不可撤销，但不会删除本地人物资产库数据）`)
+  if (!ok) return
+  arkRowBusyId.value = item.ark_asset_id
+  try {
+    const res = await castAssetsAPI.arkDeleteAsset(item.ark_asset_id)
+    arkSummary.value = res.summary
+    const latest = await castAssetsAPI.arkListAssets()
+    arkRemoteAssets.value = latest.items || []
+    await loadAssets()
+    toast.success('已删除云端资产并释放额度')
+  } catch (err: any) {
+    toast.error(err?.message || '删除失败')
+  } finally {
+    arkRowBusyId.value = null
+  }
 }
 
 function toggleCompare(id: number) {
@@ -882,6 +1656,12 @@ async function openSaveLineupModal() {
 }
 
 onMounted(loadAssets)
+onBeforeUnmount(() => {
+  if (arkPollTimer) {
+    clearInterval(arkPollTimer)
+    arkPollTimer = null
+  }
+})
 </script>
 
 <style scoped>
@@ -927,9 +1707,33 @@ onMounted(loadAssets)
 }
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(120px, 1fr));
+  grid-template-columns: repeat(6, minmax(110px, 1fr));
   gap: 10px;
   margin-bottom: 14px;
+}
+.kpi-card-clickable {
+  cursor: pointer;
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+.kpi-card-clickable:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+.kpi-val-sub {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+.ark-val {
+  color: #10b981;
+}
+.ark-hero-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+  font-size: 11px;
+  font-weight: 600;
 }
 .kpi-card {
   padding: 10px 12px;
@@ -1209,6 +2013,27 @@ onMounted(loadAssets)
   font-size: 10.5px;
   font-weight: 600;
 }
+.ark-card-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #fff;
+  backdrop-filter: blur(4px);
+}
+.ark-card-badge.is-active { background: rgba(5, 150, 105, 0.92); }
+.ark-card-badge.is-processing { background: rgba(217, 119, 6, 0.92); }
+.ark-card-badge.is-failed { background: rgba(220, 38, 38, 0.92); }
+.ark-card-badge.is-deleted { background: rgba(100, 116, 139, 0.85); }
+.variant-badge + .ark-card-badge {
+  bottom: 34px;
+}
 .card-top-right {
   position: absolute;
   right: 8px;
@@ -1313,12 +2138,14 @@ onMounted(loadAssets)
 .detail-modal {
   width: 1120px;
   max-width: 96vw;
+  height: min(860px, 90vh);
   max-height: 90vh;
   background: var(--bg-0);
   border: 1px solid var(--border);
   border-radius: 16px;
   display: grid;
   grid-template-columns: 1.25fr 1fr;
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }
 .detail-left {
@@ -1329,10 +2156,12 @@ onMounted(loadAssets)
   justify-content: center;
   padding: 16px;
   min-height: 0;
+  overflow: hidden;
 }
 .detail-full-img {
   max-width: 100%;
-  max-height: 76vh;
+  max-height: calc(100% - 28px);
+  min-height: 0;
   object-fit: contain;
   border-radius: 8px;
 }
@@ -1345,7 +2174,10 @@ onMounted(loadAssets)
 }
 .detail-right {
   padding: 18px 20px;
+  min-height: 0;
+  height: 100%;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1471,8 +2303,301 @@ onMounted(loadAssets)
   color: #fff;
   font-size: 10.5px;
 }
+
+/* 火山方舟私域素材库详情区块与云端管理弹窗 */
+.ark-detail-box {
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ark-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ark-detail-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+.ark-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ark-status-pill.is-active { background: rgba(16, 185, 129, 0.14); color: #059669; }
+.ark-status-pill.is-processing { background: rgba(245, 158, 11, 0.16); color: #d97706; }
+.ark-status-pill.is-failed { background: rgba(239, 68, 68, 0.14); color: #dc2626; }
+.ark-status-pill.is-deleted,
+.ark-status-pill.is-none { background: var(--bg-2); color: var(--text-3); }
+.ark-meta-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.ark-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ark-meta-k { color: var(--text-3); }
+.ark-meta-sep { opacity: 0.5; }
+.ark-code {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  color: var(--text-0);
+  user-select: text;
+}
+.ark-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--accent);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.ark-copy-btn:hover { border-color: var(--accent); }
+.ark-notice {
+  padding: 6px 9px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  user-select: text;
+}
+.ark-notice.is-ok { background: rgba(16, 185, 129, 0.1); color: #059669; }
+.ark-notice.is-warn { background: rgba(245, 158, 11, 0.12); color: #b45309; }
+.ark-notice.is-err { background: rgba(239, 68, 68, 0.1); color: #dc2626; }
+.ark-empty-tip {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.ark-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.ark-danger-btn {
+  color: #dc2626;
+}
+.ark-danger-btn:hover {
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.ark-modal {
+  width: 1120px;
+  max-width: 96vw;
+  height: min(820px, 88vh);
+  max-height: 88vh;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+.ark-unconfigured-banner {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: var(--text-1);
+  font-size: 12px;
+}
+.ark-link {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
+  margin: 0 4px;
+}
+.ark-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(100px, 1fr));
+  gap: 8px;
+}
+.ark-stat-item {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ark-stat-label { font-size: 11px; color: var(--text-3); }
+.ark-stat-val { font-size: 20px; font-weight: 700; color: var(--text-0); }
+.ark-stat-val small { font-size: 12px; font-weight: 500; color: var(--text-3); }
+.ark-stat-item.is-ok .ark-stat-val { color: #059669; }
+.ark-stat-item.is-warn .ark-stat-val { color: #d97706; }
+.ark-stat-item.is-err .ark-stat-val { color: #dc2626; }
+.ark-bind-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(79, 70, 229, 0.08);
+  border: 1px solid rgba(79, 70, 229, 0.28);
+  font-size: 12px;
+  color: var(--text-1);
+}
+.ark-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+}
+.ark-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ark-tb-label { font-size: 12px; color: var(--text-2); }
+.ark-list-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.ark-empty-list {
+  padding: 36px 20px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+.ark-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.ark-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-1);
+  text-align: left;
+  padding: 9px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  border-bottom: 1px solid var(--border);
+  z-index: 1;
+}
+.ark-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.ark-table tr:last-child td { border-bottom: none; }
+.ark-cell-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ark-thumb {
+  width: 46px;
+  height: 46px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--bg-2);
+  flex-shrink: 0;
+}
+.ark-thumb-placeholder {
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+}
+.ark-cell-info { min-width: 0; }
+.ark-cell-name { font-weight: 600; color: var(--text-0); }
+.ark-cell-id {
+  margin-top: 3px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.ark-cell-id code {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text-2);
+  user-select: text;
+}
+.ark-cell-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.ark-row-err {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #dc2626;
+  max-width: 240px;
+  line-height: 1.35;
+  user-select: text;
+}
+.ark-bind-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ark-bind-select {
+  height: 30px;
+  max-width: 220px;
+  font-size: 12px;
+}
+.ark-row-actions {
+  text-align: right;
+  white-space: nowrap;
+}
 @media (max-width: 900px) {
   .kpi-grid { grid-template-columns: repeat(2, 1fr); }
-  .detail-modal { grid-template-columns: 1fr; }
+  .ark-stats-grid { grid-template-columns: repeat(2, 1fr); }
+  .detail-modal {
+    height: auto;
+    grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    overflow-y: auto;
+  }
+  .detail-right {
+    height: auto;
+    overflow-y: visible;
+  }
 }
 </style>

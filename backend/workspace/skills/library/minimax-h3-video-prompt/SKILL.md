@@ -1,17 +1,18 @@
 ---
 name: minimax-h3-video-prompt
-description: MiniMax H3（海螺）视频提示词指南 — 电影运镜指令优先、主体动作清晰因果、精炼紧凑结构与原生台词音效控制
-trigger-words: [minimax-h3, minimax, hailuo, 海螺h3]
+description: MiniMax H3（海螺 / 自建 minimaxh3）视频提示词指南 — 电影运镜指令优先、主体动作清晰因果、精炼紧凑结构与原生台词音效控制
+trigger-words: [minimax-h3, minimaxh3, minimax, hailuo, 海螺h3]
 ---
 
 # MiniMax H3（海螺）视频提示词指南
 
-适用于用户选择 `MiniMax-H3` / `minimax-h3-max` / `minimax-h3-highspeed` / `minimax-h3-lite` 系列视频模型时编写、重写或审查 `video_prompt`。
+适用于用户选择 `minimaxh3`（中转站自建 MiniMax-H3 720p/576p）及官方 `MiniMax-H3` / `minimax-h3-max` / `minimax-h3-highspeed` / `minimax-h3-lite` 系列视频模型时编写、重写或审查 `video_prompt`。
 
 ## 一、模型能力边界
 
-- **时长能力**：支持 **4–15 秒**（推荐按节奏在 **4–12 秒** 间错落分布，复杂对白或情绪爆发镜可至 15 秒）。
-- **参考能力**：支持最多 **9 张参考图**与参考音色（`@场景名/@角色名/@道具名/@上一镜尾帧` 自动映射为 `@图片N`，`#角色名` 自动映射为参考音频）。
+- **时长能力**：支持 **4–15 秒**（推荐按节奏在 **4–12 秒** 间错落分布，复杂对白或情绪爆发镜可至 15 秒；自建 `minimaxh3` 自动对齐 24fps `17k+5` 帧网格，如 5s=124 帧、8s=192 帧、10s=243 帧、12s=294 帧）。
+- **参考能力**：支持最多 **9 张参考图**与 **3 段参考音色**（`@场景名/@角色名/@道具名/@上一镜尾帧` 自动映射为 `@图片N`，自建 `minimaxh3` 适配器自动转换为 `<Picture N>` / `<Video 1>` / `<Audio N>`；`#角色名` 自动映射为参考音频）。
+- **画质与光照（自建 `minimaxh3`）**：支持 `576p`（原生直出）与 `720p`（默认，人像友好清晰化）；网关默认注入 5500K 顺光白皙肤色与防青绿规则，提示词内切勿写 `golden-teal` 青橙色调词。
 
 ## 二、MiniMax H3 核心写作法则
 

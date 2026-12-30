@@ -10,6 +10,7 @@ import { downloadVideo, resolveSameOriginAuthHeaders, safeTaskError } from './vi
 import { fetchWithConnectRetry } from '../utils/http-client.js'
 import { prepareReferenceAudio, resolveReferenceAudioUrls } from './reference-audio.js'
 import { isMediaRelayReady, uploadLocalMediaToRelay } from './media-relay.js'
+import { resolveActiveArkAssetUri } from './volcengine-ark-assets.js'
 import { getActiveConfig, getConfigById } from './ai.js'
 import { now } from '../utils/response.js'
 import { downloadFile, fetchImageAsCompressedDataUrl, generateImageThumb, readImageAsCompressedDataUrl, readImageAsDataUrl, saveBase64Image } from '../utils/storage.js'
@@ -393,10 +394,12 @@ async function processTask(id: number, config: AIConfig) {
       }))
     } else {
       const adapter = getVideoAdapter(config.provider)
-      const resolvedImageUrl = await normalizeVideoReferenceUrl(params.imageUrl)
-      const resolvedFirstFrameUrl = await normalizeVideoReferenceUrl(params.firstFrameUrl)
-      const resolvedLastFrameUrl = await normalizeVideoReferenceUrl(params.lastFrameUrl)
-      const resolvedReferenceImageUrls = await normalizeVideoReferenceUrls(params.referenceImageUrls)
+      const effectiveModel = String(record.model || config.model || '').trim()
+      const useArkAssetUri = config.provider === 'volcengine' || /seedance/i.test(effectiveModel)
+      const resolvedImageUrl = await normalizeVideoReferenceUrl(params.imageUrl, { useArkAssetUri, taskId: id })
+      const resolvedFirstFrameUrl = await normalizeVideoReferenceUrl(params.firstFrameUrl, { useArkAssetUri, taskId: id })
+      const resolvedLastFrameUrl = await normalizeVideoReferenceUrl(params.lastFrameUrl, { useArkAssetUri, taskId: id })
+      const resolvedReferenceImageUrls = await normalizeVideoReferenceUrls(params.referenceImageUrls, { useArkAssetUri, taskId: id })
       // 视频使用公网地址或云存储临时中转；短音色按厂商能力使用 data URL 或公网/中转地址。
       const resolvedReferenceVideoUrls = await resolvePublicMediaUrls(params.referenceVideoUrls, 'video')
       const resolvedReferenceAudioUrls = await resolveReferenceAudioUrls(params.referenceAudioUrls, config.provider, record.model || config.model)
@@ -486,7 +489,50 @@ async function processTask(id: number, config: AIConfig) {
       record.taskId = gatewayTaskId
     }
 
-    if (!resp.ok) throw new Error(`API error ${resp.status}: ${await resp.text()}`)
+    if (!resp.ok) {
+      let errText = await resp.text()
+      // Seedance 自动识别为视频编辑任务（TaskTypeConstraint）时要求 ratio=adaptive 且 duration=-1：自动按官方约束原地补齐重试一次
+      const isSeedanceEditConstraint = type === 'video'
+        && !isMultipart
+        && body && typeof body === 'object'
+        && (config.provider === 'volcengine' || /seedance/i.test(String(record.model || config.model || '')))
+        && /TaskTypeConstraint/i.test(errText)
+        && /adaptive/i.test(errText)
+        && /-1/.test(errText)
+        && ((body as any).duration !== -1 || ((body as any).metadata && (body as any).metadata.duration !== -1))
+
+      if (isSeedanceEditConstraint) {
+        const patchedBody: any = structuredClone(body)
+        patchedBody.duration = -1
+        if ('ratio' in patchedBody) patchedBody.ratio = 'adaptive'
+        if ('aspect_ratio' in patchedBody) patchedBody.aspect_ratio = 'adaptive'
+        if (patchedBody.metadata && typeof patchedBody.metadata === 'object') {
+          patchedBody.metadata.duration = -1
+          patchedBody.metadata.ratio = 'adaptive'
+        }
+        logTaskWarn(label, 'seedance-edit-constraint-retry', { id, provider: config.provider, model: record.model })
+        resp = await fetchWithConnectRetry(
+          url,
+          {
+            method,
+            headers,
+            body: JSON.stringify(patchedBody),
+            signal: AbortSignal.timeout(600_000),
+          },
+          { maxRetries: 1, backoffMs: [800], allowFiremuxFailover: true },
+        )
+        if (!resp.ok) {
+          errText = await resp.text()
+        }
+      }
+
+      if (!resp.ok) {
+        const hint = type === 'video' && /InputImageSensitiveContentDetected\.PrivacyInformation/i.test(errText)
+          ? buildSeedancePrivacyErrorHint(errText, params)
+          : ''
+        throw new Error(`API error ${resp.status}: ${errText}${hint}`)
+      }
+    }
     const result = await resp.json() as any
     logTaskPayload(label, 'response payload', { id, provider: config.provider, result })
 
@@ -1014,10 +1060,41 @@ async function normalizeReferenceImages(refs: string[] | null | undefined): Prom
   return normalized.filter((item): item is string => !!item).slice(0, 8)
 }
 
-async function normalizeVideoReferenceUrl(value: string | null | undefined): Promise<string | null> {
+export async function normalizeVideoReferenceUrl(
+  value: string | null | undefined,
+  opts?: { useArkAssetUri?: boolean; taskId?: number },
+): Promise<string | null> {
   const raw = String(value || '').trim()
   if (!raw) return null
+  if (raw.startsWith('asset://')) {
+    const check = resolveActiveArkAssetUri(raw, { ignoreConfigFlag: true })
+    if (!check.uri) {
+      throw new Error(check.skippedReason || `字节资产 ${raw} 未处于 Active 状态，无法用于视频生成`)
+    }
+    return check.uri
+  }
   if (raw.startsWith('data:image/')) return raw
+  if (opts?.useArkAssetUri) {
+    const arkResolved = resolveActiveArkAssetUri(raw)
+    if (arkResolved.uri) {
+      logTaskProgress('VideoTask', 'ark-asset-uri-resolved', {
+        id: opts.taskId,
+        path: raw,
+        arkAssetId: arkResolved.matchedArkAssetId,
+        assetUri: arkResolved.uri,
+      })
+      return arkResolved.uri
+    }
+    if (arkResolved.matchedArkAssetId && arkResolved.skippedReason) {
+      logTaskWarn('VideoTask', 'ark-asset-not-active-fallback', {
+        id: opts.taskId,
+        path: raw,
+        arkAssetId: arkResolved.matchedArkAssetId,
+        status: arkResolved.matchedStatus,
+        reason: arkResolved.skippedReason,
+      })
+    }
+  }
   if (raw.startsWith('static/') || raw.startsWith('/static/')) {
     const localPath = raw.startsWith('/static/') ? raw.slice(1) : raw
     try {
@@ -1031,10 +1108,13 @@ async function normalizeVideoReferenceUrl(value: string | null | undefined): Pro
   return raw
 }
 
-async function normalizeVideoReferenceUrls(refs: string[] | null | undefined): Promise<string[]> {
+async function normalizeVideoReferenceUrls(
+  refs: string[] | null | undefined,
+  opts?: { useArkAssetUri?: boolean; taskId?: number },
+): Promise<string[]> {
   if (!Array.isArray(refs) || !refs.length) return []
   const normalized = await Promise.all(
-    Array.from(new Set(refs.map((item) => String(item || '').trim()).filter(Boolean))).map((item) => normalizeVideoReferenceUrl(item)),
+    Array.from(new Set(refs.map((item) => String(item || '').trim()).filter(Boolean))).map((item) => normalizeVideoReferenceUrl(item, opts)),
   )
   return normalized.filter((item): item is string => !!item)
 }
@@ -1073,9 +1153,23 @@ async function resolvePublicMediaUrls(refs: string[] | null | undefined, kind: '
   return resolved.filter((item): item is string => !!item)
 }
 
+function buildSeedancePrivacyErrorHint(errText: string, params: Record<string, any>): string {
+  const m = errText.match(/content\[(\d+)\]/i)
+  const rawRefs: string[] = Array.isArray(params.referenceImageUrls)
+    ? params.referenceImageUrls.map((x: any) => String(x || '').trim()).filter(Boolean)
+    : []
+  const idx = m ? Number(m[1]) : -1
+  // content[0] 可能是文本项或首张图；把对应位置的参考图路径给出来辅助定位
+  const candidatePath = idx >= 0 && rawRefs[idx]
+    ? rawRefs[idx]
+    : (idx > 0 && rawRefs[idx - 1] ? rawRefs[idx - 1] : rawRefs[0] || '')
+  const targetTip = candidatePath ? `（关联参考图：${candidatePath}）` : ''
+  return `\n💡 排查建议${targetTip}：字节 Seedance 拦截了含写实人脸的参考图。请先将该角色定妆照/造型图上传至「火山方舟私域素材库」并等待状态变为 Active（系统会自动以 asset:// 协议提交）；若为分镜故事板或上一镜尾帧等动态图触发拦截，可改用 HappyWan / 自建 MiniMax-H3 或关闭尾帧串联。`
+}
+
 function normalizeStoredVideoResolution(resolution: string | null | undefined): string | undefined {
   const value = String(resolution || '').trim().toLowerCase()
-  if (value === '480p' || value === '720p' || value === '1080p') return value
+  if (value === '480p' || value === '576p' || value === '720p' || value === '1080p') return value
   if (value === '2k') return '2K'
   return undefined
 }

@@ -662,6 +662,33 @@ export const sqliteSchemaStatements = [
     updated_at TEXT NOT NULL
   )`,
 
+  // 火山方舟私域素材库（Volcengine Ark Asset Library）远端资产映射与状态同步
+  `CREATE TABLE IF NOT EXISTS volcengine_ark_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ark_asset_id TEXT NOT NULL UNIQUE,
+    ark_group_id TEXT NOT NULL DEFAULT '',
+    ark_group_name TEXT DEFAULT '',
+    group_type TEXT NOT NULL DEFAULT 'AIGC',
+    asset_type TEXT NOT NULL DEFAULT 'Image',
+    name TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Processing',
+    source_url TEXT DEFAULT '',
+    remote_url TEXT DEFAULT '',
+    error_code TEXT DEFAULT '',
+    error_message TEXT DEFAULT '',
+    cast_asset_id INTEGER,
+    local_image_path TEXT DEFAULT '',
+    image_sha256 TEXT DEFAULT '',
+    project_name TEXT NOT NULL DEFAULT 'default',
+    remote_created_at TEXT DEFAULT '',
+    last_synced_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_volcengine_ark_assets_cast ON volcengine_ark_assets (cast_asset_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_volcengine_ark_assets_status ON volcengine_ark_assets (status)`,
+  `CREATE INDEX IF NOT EXISTS idx_volcengine_ark_assets_local_path ON volcengine_ark_assets (local_image_path)`,
+
   `CREATE TABLE IF NOT EXISTS remake_projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -1196,6 +1223,39 @@ export function initSqliteSchema(sqlite: Database.Database) {
     sqlite.prepare('INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run(dramadubMigKey, '1', ts)
   }
 
+  // 一次性幂等升级：为已接入的拓途办公（tokensatu.cn）视频配置补充自建 minimaxh3 模型
+  const minimaxh3MigKey = 'migration_tokensatu_minimaxh3_v1'
+  const minimaxh3Migrated = sqlite.prepare('SELECT value FROM app_settings WHERE key = ?').get(minimaxh3MigKey) as { value?: string } | undefined
+  if (!minimaxh3Migrated) {
+    const videoRows = sqlite.prepare(
+      "SELECT id, base_url, model FROM ai_service_configs WHERE service_type = 'video'",
+    ).all() as Array<{ id: number; base_url: string | null; model: string | null }>
+    const tokensatuRe = /^https?:\/\/(?:www\.)?tokensatu\.cn(?:[:/]|$)/i
+    const ts = new Date().toISOString()
+    const updateVideoStmt = sqlite.prepare('UPDATE ai_service_configs SET model = ?, updated_at = ? WHERE id = ?')
+    for (const row of videoRows) {
+      if (!tokensatuRe.test(String(row.base_url || '').trim())) continue
+      let existingModels: string[] = []
+      const raw = String(row.model || '').trim()
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw)
+          if (Array.isArray(parsed)) existingModels = parsed.map(x => String(x || '').trim()).filter(Boolean)
+          else if (typeof parsed === 'string' && parsed.trim()) existingModels = [parsed.trim()]
+        } catch {
+          existingModels = [raw]
+        }
+      }
+      if (!existingModels.some(m => m.toLowerCase() === 'minimaxh3')) {
+        const insertAt = Math.min(2, existingModels.length)
+        existingModels.splice(insertAt, 0, 'minimaxh3')
+        updateVideoStmt.run(JSON.stringify(existingModels), ts, row.id)
+        console.log(`🎬 拓途办公视频配置 #${row.id} 已补充自建 minimaxh3 模型`)
+      }
+    }
+    sqlite.prepare('INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run(minimaxh3MigKey, '1', ts)
+  }
+
   // 复刻工作室跨集导演记忆 + 全模态导演模型 + 提示词槽位映射列平滑迁移（幂等）
   const remakeProjCols = new Set((sqlite.prepare('PRAGMA table_info(remake_projects)').all() as { name: string }[]).map(c => c.name))
   if (!remakeProjCols.has('director_model')) {
@@ -1215,6 +1275,11 @@ export function initSqliteSchema(sqlite: Database.Database) {
   if (!remakeSegCols.has('compiled_inputs_json')) {
     sqlite.exec('ALTER TABLE remake_segments ADD COLUMN compiled_inputs_json TEXT')
   }
+  const arkAssetCols = new Set((sqlite.prepare('PRAGMA table_info(volcengine_ark_assets)').all() as { name: string }[]).map(c => c.name))
+  if (!arkAssetCols.has('image_sha256')) {
+    sqlite.exec("ALTER TABLE volcengine_ark_assets ADD COLUMN image_sha256 TEXT DEFAULT ''")
+  }
+  sqlite.exec('CREATE INDEX IF NOT EXISTS idx_volcengine_ark_assets_sha256 ON volcengine_ark_assets (image_sha256)')
   })
   runInit()
 }

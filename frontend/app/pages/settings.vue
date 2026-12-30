@@ -879,6 +879,7 @@
           </section>
           <StorageGcCard @cleaned="loadStorage" />
           <MediaRelayCard />
+          <VolcengineArkAssetCard />
         </div>
 
         <!-- ===== 关于更新 ===== -->
@@ -1557,6 +1558,7 @@ import { Plus, Pencil, Trash2, FileText, ChevronDown, Check, Loader2, Bot, Cpu, 
 import BaseSelect from '~/components/BaseSelect.vue'
 import StorageGcCard from '~/components/StorageGcCard.vue'
 import MediaRelayCard from '~/components/MediaRelayCard.vue'
+import VolcengineArkAssetCard from '~/components/VolcengineArkAssetCard.vue'
 import { toast } from 'vue-sonner'
 import { toastError } from '~/composables/useToast'
 import { useI18n } from 'vue-i18n'
@@ -1794,7 +1796,7 @@ const tokensatuQuickConfigs = [
     provider: 'openai',
     name: '拓途办公 · HappyWan & Seedance 视频生成',
     base_url: TOKENSATU_BASE_URL,
-    model: ['happywan', 'happywan-prime', 'wan3.0-video-prime', 'wan3.0-video', 'seedance-2-6-flash-261215', 'seedance-2-6-261215', 'seedance-2-5-260628', 'seedance-2-0-fast-260128', 'seedance-2-0-260128', 'seedance-2-0-mini-260615'],
+    model: ['happywan', 'happywan-prime', 'minimaxh3', 'wan3.0-video-prime', 'wan3.0-video', 'seedance-2-6-flash-261215', 'seedance-2-6-261215', 'seedance-2-5-260628', 'seedance-2-0-fast-260128', 'seedance-2-0-260128', 'seedance-2-0-mini-260615'],
     priority: 201,
   },
   {

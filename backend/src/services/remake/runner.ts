@@ -370,6 +370,8 @@ async function submitSingleTakeAttempt(
     }).returning()
 
     try {
+      const isSeedanceSubmit = /seedance/i.test(resolvedCfg.submitModel)
+      const isEditMode = refMode === 'edit' && Boolean(refVideoUrls?.length)
       const maxConcurrency = clampRemakeConcurrency(opts.concurrency ?? settings.concurrency)
       const sysTaskId = await generateVideo({
         configId: resolvedCfg.configId,
@@ -380,8 +382,8 @@ async function submitSingleTakeAttempt(
         referenceVideoUrls: refVideoUrls,
         referenceAudioUrls: refAudioUrls,
         generateAudio: true,
-        duration: durationParam,
-        aspectRatio: (isHw && refMode === 'edit') ? 'adaptive' : (episode.aspectRatio || '9:16'),
+        duration: (isSeedanceSubmit && isEditMode) ? -1 : durationParam,
+        aspectRatio: (isEditMode && (isHw || isSeedanceSubmit)) ? 'adaptive' : (episode.aspectRatio || '9:16'),
         resolution: settings.resolution,
         watermark: false,
         forceNew: true,

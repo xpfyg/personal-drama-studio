@@ -189,6 +189,14 @@ export interface RemakeLookAsset {
   outfitDesc: string
   sourceRefPath?: string | null
   imagePath?: string | null
+  ark_asset?: {
+    ark_asset_id: string
+    asset_uri: string | null
+    status: 'Processing' | 'Active' | 'Failed' | 'Deleted'
+    is_usable: boolean
+    error_code: string
+    error_message: string
+  } | null
   createdInEpisodeNo: number
   usedEpisodes?: number[]
   updatedAt: string
@@ -241,6 +249,14 @@ export interface RemakeCharacterItem {
   original_visual_locator: string
   source_thumb_path: string | null
   base_image_path: string | null
+  ark_asset?: {
+    ark_asset_id: string
+    asset_uri: string | null
+    status: 'Processing' | 'Active' | 'Failed' | 'Deleted'
+    is_usable: boolean
+    error_code: string
+    error_message: string
+  } | null
   voice_sample_path: string | null
   look_sheets: RemakeLookAsset[]
   first_episode_no: number
@@ -474,6 +490,15 @@ export const remakeAPI = {
   },
   deleteLook: (projectId: number, charId: number, lookId: string) =>
     api.delete<RemakeCharacterItem>(`/remake/${projectId}/characters/${charId}/looks/${encodeURIComponent(lookId)}`),
+
+  arkUploadCharacter: (projectId: number, charId: number, payload: { look_id?: string; replace_existing?: boolean } = {}) =>
+    api.post<{ ark_asset: any; character: RemakeCharacterItem }>(`/remake/${projectId}/characters/${charId}/ark-upload`, payload),
+  arkSyncCharacter: (projectId: number, charId: number, payload: { look_id?: string } = {}) =>
+    api.post<{ ark_asset: any; character: RemakeCharacterItem }>(`/remake/${projectId}/characters/${charId}/ark-sync`, payload),
+  arkDeleteCharacter: (projectId: number, charId: number, lookId?: string) =>
+    api.delete<{ deleted: boolean; character: RemakeCharacterItem }>(
+      `/remake/${projectId}/characters/${charId}/ark-asset${lookId ? `?look_id=${encodeURIComponent(lookId)}` : ''}`,
+    ),
 
   updateScene: (projectId: number, sceneId: number, payload: Record<string, any>) =>
     api.patch<RemakeSceneItem>(`/remake/${projectId}/scenes/${sceneId}`, payload),

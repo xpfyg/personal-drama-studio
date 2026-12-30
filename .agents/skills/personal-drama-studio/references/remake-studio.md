@@ -150,13 +150,26 @@ pds remake export \
 
 ## 二、附录：仅在用户明确指定时才按需执行的辅助命令（勿自行主动发起）
 
-### A. 用户主动提供了本地演员/场景/道具图目录要入库（`pds cast-assets`）
+### A. 用户主动提供了本地演员/场景/道具图目录要入库，或管理火山方舟（字节）私域素材库（`pds cast-assets`）
 
 ```bash
 pds cast-assets list [--role "女主"] [--series "欧美"] [--q "Ava"] --json
 pds cast-assets import-dir --dir "/abs/path/to/assets_dir" [--metadata "/abs/path/meta.json"] [--force] --json
 pds cast-assets create --file "/abs/path/to/actor.png" --name "角色名" --role "女主" --gender "女" --series "剧名" --appearance "..." --outfit "..." --json
+
+# 火山方舟私域素材库（仅 Active 可供 Seedance 以 asset:// 引用；详读 ./volcengine-ark-assets.md）
+pds cast-assets ark-config --json
+pds cast-assets ark-list --json
+pds cast-assets ark-sync [--group <groupId>] --json
+pds cast-assets ark-upload <castAssetId> [--group <groupId>] [--replace] [--wait] --json
+pds cast-assets ark-status <arkAssetId> --json
+pds cast-assets ark-bind <arkAssetId> (--cast-asset <castAssetId> | --unbind) --json
+pds cast-assets ark-delete <arkAssetId> --json
 ```
+
+> **字节素材库自动化权限与 Seedance 风控边界**：
+> - **自动化上传免确认、删除必确认**：当自动化任务使用 Seedance 模型且出场人物尚未入字节库时，允许外部 Agent **自主调用 `ark-upload <castAssetId> --wait` 上传并同步至 `Active`（无需提前找用户确认）**；但**删除字节云端素材（`ark-delete` 或会删除已有 `Active/Processing` 资产的 `--replace`）必须先经用户明确确认**（遇额度满时先列出云端列表由用户决定删哪几个）。
+> - **真人实拍视频限制**：若复刻的是**真人实拍原片视频**，Seedance 2.x 会拦截含真人脸的输入视频（`InputVideoSensitiveContentDetected.PrivacyInformation`），请保持默认 `happywan` / `happywan-prime` 或切为无原片视频的 `reference` 模式；3D/漫剧原片使用 Seedance 时，先将出场角色/造型上传字节并等变为 `Active`（后端按路径与 SHA-256 跨目录自动替换为 `asset://`）。
 
 ### B. 用户明确点名修改项目设置、手动替换某个资产或微调某一段
 

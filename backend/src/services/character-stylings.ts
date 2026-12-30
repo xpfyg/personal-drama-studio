@@ -10,6 +10,7 @@
 import { and, asc, inArray, isNull } from 'drizzle-orm'
 import { db, schema } from '../db/index.js'
 import { toSnakeCase } from '../utils/transform.js'
+import { getArkAssetByLocalImage } from './volcengine-ark-assets.js'
 
 type CharacterRow = typeof schema.characters.$inferSelect
 type StylingRow = typeof schema.characterStylings.$inferSelect
@@ -39,7 +40,11 @@ export async function serializeCharactersWithStylings(chars: CharacterRow[]) {
   const stylingsMap = await getStylingsByCharacterIds(chars.map(c => c.id))
   return chars.map(char => ({
     ...toSnakeCase(char),
-    stylings: (stylingsMap.get(char.id) || []).map(s => toSnakeCase(s)),
+    ark_asset: getArkAssetByLocalImage(char.imageUrl || char.localPath),
+    stylings: (stylingsMap.get(char.id) || []).map(s => ({
+      ...toSnakeCase(s),
+      ark_asset: getArkAssetByLocalImage(s.imageUrl || s.localPath),
+    })),
   }))
 }
 

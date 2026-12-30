@@ -79,12 +79,13 @@ export class VolcEngineVideoAdapter implements VideoProviderAdapter {
       content.push({ type: 'audio_url', audio_url: { url }, role: 'reference_audio' })
     }
 
+    const isSeedanceEdit = (record.referenceMode === 'edit' && refVideos.length > 0) || Number(record.duration) === -1
     const body: any = {
       model,
       content,
       generate_audio: record.generateAudio !== 0 && record.generateAudio !== false,
-      ratio: record.aspectRatio || 'adaptive',
-      duration: this.normalizeDuration(record.duration, is25),
+      ratio: isSeedanceEdit ? 'adaptive' : (record.aspectRatio || 'adaptive'),
+      duration: isSeedanceEdit ? -1 : this.normalizeDuration(record.duration, is25),
       resolution: this.normalizeResolution(record.resolution, is25),
       watermark: false,
     }
@@ -151,6 +152,7 @@ export class VolcEngineVideoAdapter implements VideoProviderAdapter {
   }
 
   private normalizeDuration(duration?: number | null, isSeedance25 = false): number {
+    if (Number(duration) === -1) return -1
     const parsed = Math.round(Number(duration || 5))
     if (!Number.isFinite(parsed)) return 5
     // Seedance 2.5 支持 4-30 秒；Seedance 2.0 支持 4-15 秒

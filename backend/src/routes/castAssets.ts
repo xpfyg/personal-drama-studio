@@ -21,6 +21,22 @@ import {
 import { DATA_ROOT, STORAGE_ROOT } from '../utils/paths.js'
 import { badRequest, created, notFound, now, success } from '../utils/response.js'
 import { AudioUploadError, saveAudioUpload } from '../utils/audio-upload.js'
+import {
+  bindArkAssetToCastAsset,
+  createRemoteAssetGroup,
+  deleteArkAssetAndFreeQuota,
+  deleteRemoteAssetGroup,
+  detachCastAssetArkBindings,
+  getArkAssetForCastAsset,
+  getRedactedVolcengineArkAssetConfig,
+  listLocalMirroredArkAssets,
+  listRemoteAssetGroups,
+  saveVolcengineArkAssetConfig,
+  syncAllArkAssets,
+  syncArkAssetStatus,
+  testVolcengineArkConnection,
+  uploadCastAssetToArk,
+} from '../services/volcengine-ark-assets.js'
 
 const app = new Hono()
 
@@ -44,6 +60,165 @@ app.get('/export', async (c) => {
   const data = await listCastAssetsAndLineups()
   c.header('Content-Disposition', 'attachment; filename="cast_assets_database.json"')
   return c.json(data)
+})
+
+// ─── 火山方舟（Volcengine Ark）私域素材库配置、上传、关联、状态同步与删云释额度 ───
+
+app.get('/ark/config', (c) => {
+  const mirrored = listLocalMirroredArkAssets()
+  return success(c, {
+    ...mirrored.config,
+    summary: mirrored.summary,
+  })
+})
+
+app.put('/ark/config', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const saved = saveVolcengineArkAssetConfig(body)
+  return success(c, saved)
+})
+
+app.post('/ark/test', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const res = await testVolcengineArkConnection(Object.keys(body || {}).length ? body : undefined)
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '火山方舟素材库连通性测试失败')
+  }
+})
+
+app.get('/ark/groups', async (c) => {
+  try {
+    const groups = await listRemoteAssetGroups()
+    return success(c, { groups, config: getRedactedVolcengineArkAssetConfig() })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '获取火山方舟素材组失败')
+  }
+})
+
+app.post('/ark/groups', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const group = await createRemoteAssetGroup({
+      name: String(body?.name || '').trim(),
+      description: typeof body?.description === 'string' ? body.description : undefined,
+      groupType: typeof body?.group_type === 'string' ? body.group_type : undefined,
+      projectName: typeof body?.project_name === 'string' ? body.project_name : undefined,
+    })
+    if (body?.set_default !== false) {
+      saveVolcengineArkAssetConfig({ default_group_id: group.id, default_group_name: group.name })
+    }
+    return created(c, { group, config: getRedactedVolcengineArkAssetConfig() })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '创建火山方舟素材组失败')
+  }
+})
+
+app.delete('/ark/groups/:groupId', async (c) => {
+  const groupId = c.req.param('groupId')
+  try {
+    const res = await deleteRemoteAssetGroup(groupId)
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '删除火山方舟素材组失败')
+  }
+})
+
+app.get('/ark/assets', (c) => {
+  const includeDeleted = c.req.query('include_deleted') === '1'
+  return success(c, listLocalMirroredArkAssets({ includeDeleted }))
+})
+
+app.post('/ark/sync', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  try {
+    const res = await syncAllArkAssets({
+      groupId: typeof body?.group_id === 'string' && body.group_id.trim() ? body.group_id.trim() : undefined,
+    })
+    return success(c, res)
+  } catch (err: any) {
+    return badRequest(c, err?.message || '同步火山方舟云端素材失败')
+  }
+})
+
+app.post('/ark/assets/:arkAssetId/sync', async (c) => {
+  const arkAssetId = c.req.param('arkAssetId')
+  try {
+    const item = await syncArkAssetStatus(arkAssetId)
+    return success(c, {
+      ark_asset: item,
+      summary: listLocalMirroredArkAssets().summary,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '同步素材状态失败')
+  }
+})
+
+app.post('/ark/upload', async (c) => {
+  const body = await c.req.json().catch(() => ({}))
+  const castAssetId = Number(body?.cast_asset_id)
+  if (!Number.isSafeInteger(castAssetId) || castAssetId <= 0) {
+    return badRequest(c, 'cast_asset_id 无效')
+  }
+  try {
+    const arkAsset = await uploadCastAssetToArk(castAssetId, {
+      groupId: typeof body?.group_id === 'string' ? body.group_id : undefined,
+      name: typeof body?.name === 'string' ? body.name : undefined,
+      replaceExisting: Boolean(body?.replace_existing),
+    })
+    const [castRow] = await db.select().from(schema.castAssets).where(eq(schema.castAssets.id, castAssetId))
+    return created(c, {
+      ark_asset: arkAsset,
+      character: castRow ? formatCastAsset(castRow, arkAsset) : null,
+      summary: listLocalMirroredArkAssets().summary,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '上传角色至火山方舟素材库失败')
+  }
+})
+
+app.post('/ark/assets/:arkAssetId/bind', async (c) => {
+  const arkAssetId = c.req.param('arkAssetId')
+  const body = await c.req.json().catch(() => ({}))
+  const rawId = body?.cast_asset_id
+  const castAssetId = rawId === null || rawId === '' || rawId === undefined
+    ? null
+    : Number(rawId)
+  if (castAssetId !== null && (!Number.isSafeInteger(castAssetId) || castAssetId <= 0)) {
+    return badRequest(c, 'cast_asset_id 无效')
+  }
+  try {
+    const arkAsset = bindArkAssetToCastAsset(arkAssetId, castAssetId)
+    const castRow = castAssetId
+      ? db.select().from(schema.castAssets).where(eq(schema.castAssets.id, castAssetId)).get()
+      : null
+    return success(c, {
+      ark_asset: arkAsset,
+      character: castRow ? formatCastAsset(castRow, arkAsset) : null,
+      summary: listLocalMirroredArkAssets().summary,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '关联字节资产失败')
+  }
+})
+
+app.delete('/ark/assets/:arkAssetId', async (c) => {
+  const arkAssetId = c.req.param('arkAssetId')
+  const localOnly = c.req.query('local_only') === '1'
+  try {
+    const res = await deleteArkAssetAndFreeQuota(arkAssetId, { localOnly })
+    const castRow = res.cast_asset_id
+      ? db.select().from(schema.castAssets).where(eq(schema.castAssets.id, res.cast_asset_id)).get()
+      : null
+    return success(c, {
+      ...res,
+      character: castRow ? formatCastAsset(castRow, getArkAssetForCastAsset(castRow.id)) : null,
+      summary: listLocalMirroredArkAssets().summary,
+    })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '删除火山方舟云端资产失败')
+  }
 })
 
 // POST /api/v1/cast-assets/import-dir — 从本地演职员表目录同步/导入
@@ -256,11 +431,19 @@ app.post('/:id/voice', async (c) => {
   }
 })
 
-// DELETE /api/v1/cast-assets/:id — 删除人物资产（并从选角阵容移除）
+// DELETE /api/v1/cast-assets/:id — 删除人物资产（并从选角阵容移除，默认解除字节资产关联不误删远端）
 app.delete('/:id', async (c) => {
   const id = Number(c.req.param('id'))
   const [row] = await db.select().from(schema.castAssets).where(eq(schema.castAssets.id, id))
   if (!row) return notFound(c, '资产不存在')
+  const deleteRemote = c.req.query('delete_remote') === '1'
+  if (deleteRemote) {
+    const linked = getArkAssetForCastAsset(id)
+    if (linked) {
+      await deleteArkAssetAndFreeQuota(linked.ark_asset_id).catch(() => {})
+    }
+  }
+  detachCastAssetArkBindings(id)
   await db.delete(schema.castAssets).where(eq(schema.castAssets.id, id))
   const lineups = await db.select().from(schema.castLineups)
   for (const lp of lineups) {

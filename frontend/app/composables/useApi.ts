@@ -149,6 +149,13 @@ export const characterAPI = {
   delStyling: (charId: number, stylingId: number) => api.del(`/characters/${charId}/stylings/${stylingId}`),
   generateStylingPrompt: (charId: number, stylingId: number, episodeId: number, force = false, textModel?: string, textConfigId?: number) => api.post(`/characters/${charId}/stylings/${stylingId}/generate-prompt`, { episode_id: episodeId, force, text_model: textModel || undefined, text_config_id: textConfigId || undefined }),
   generateStylingImage: (charId: number, stylingId: number, episodeId: number, model?: string, configId?: number, textModel?: string, textConfigId?: number) => api.post(`/characters/${charId}/stylings/${stylingId}/generate-image`, { episode_id: episodeId, model: model || undefined, config_id: configId || undefined, text_model: textModel || undefined, text_config_id: textConfigId || undefined }),
+  // 火山方舟私域素材库（Seedance asset://）一键上传、状态同步与删云释额
+  arkUpload: (charId: number, payload: { styling_id?: number | null; replace_existing?: boolean } = {}) =>
+    api.post<{ ark_asset: any }>(`/characters/${charId}/ark-upload`, payload),
+  arkSync: (charId: number, payload: { styling_id?: number | null } = {}) =>
+    api.post<{ ark_asset: any }>(`/characters/${charId}/ark-sync`, payload),
+  arkDelete: (charId: number, stylingId?: number | null) =>
+    api.del<{ deleted: boolean; ark_asset: null }>(`/characters/${charId}/ark-asset${stylingId ? `?styling_id=${stylingId}` : ''}`),
 }
 
 export interface CharacterVoice {

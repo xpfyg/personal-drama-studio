@@ -12,6 +12,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const tmpWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'huobao-skills-toggle-'))
 fs.cpSync(path.resolve(__dirname, '../workspace'), tmpWorkspace, { recursive: true })
 process.env.WORKSPACE_PATH = tmpWorkspace
+process.env.HUOBAO_DATA_DIR = tmpWorkspace
+process.env.SQLITE_PATH = path.join(tmpWorkspace, 'test.sqlite3')
 
 const { default: skillsRoute } = await import('../src/routes/skills.js')
 const {

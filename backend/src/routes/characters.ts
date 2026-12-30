@@ -15,6 +15,12 @@ import { logTaskError, logTaskStart, logTaskSuccess } from '../utils/task-logger
 import { designAndBindCharacterVoice } from '../services/tts-voice.js'
 import { bindVoiceTrackToCharacter, ensureVoiceInLibraryFromCharacter } from '../services/voice-library.js'
 import { VolcengineModelNotOpenError } from '../services/volcengine-ark-audio.js'
+import {
+  deleteArkAssetAndFreeQuota,
+  getArkAssetByLocalImage,
+  syncArkAssetStatus,
+  uploadLocalImageToArk,
+} from '../services/volcengine-ark-assets.js'
 
 const app = new Hono()
 const CHARACTER_IMAGE_SIZE = '1920x1080'
@@ -485,6 +491,90 @@ app.post('/:id/stylings/:stylingId/generate-image', async (c) => {
   } catch (err: any) {
     logTaskError('CharacterStylingImage', 'generate', { characterId: charId, stylingId, error: err.message })
     return badRequest(c, err.message)
+  }
+})
+
+// POST /characters/:id/ark-upload — 将剧集角色（或指定造型卡）定妆照一键直传火山方舟私域素材库
+app.post('/:id/ark-upload', async (c) => {
+  const charId = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const [char] = await db.select().from(schema.characters)
+    .where(and(eq(schema.characters.id, charId), isNull(schema.characters.deletedAt)))
+  if (!char) return notFound(c, '角色不存在')
+
+  const stylingId = body?.styling_id != null && Number(body.styling_id) > 0 ? Number(body.styling_id) : null
+  let imgPath = char.imageUrl || char.localPath || ''
+  let label = char.name
+  if (stylingId) {
+    const [card] = await db.select().from(schema.characterStylings)
+      .where(and(eq(schema.characterStylings.id, stylingId), eq(schema.characterStylings.characterId, charId), isNull(schema.characterStylings.deletedAt)))
+    if (!card) return notFound(c, '造型卡不存在')
+    imgPath = card.imageUrl || card.localPath || ''
+    label = `${char.name}_${card.name}`
+  }
+  if (!imgPath) return badRequest(c, '当前角色/造型暂无定妆照，请先生成或上传图片')
+
+  try {
+    const arkAsset = await uploadLocalImageToArk({
+      localImagePath: imgPath,
+      name: label,
+      replaceExisting: Boolean(body?.replace_existing),
+    })
+    return created(c, { ark_asset: arkAsset })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '上传角色至火山方舟失败')
+  }
+})
+
+// POST /characters/:id/ark-sync — 同步剧集角色（或指定造型卡）对应的字节素材状态
+app.post('/:id/ark-sync', async (c) => {
+  const charId = Number(c.req.param('id'))
+  const body = await c.req.json().catch(() => ({}))
+  const [char] = await db.select().from(schema.characters)
+    .where(and(eq(schema.characters.id, charId), isNull(schema.characters.deletedAt)))
+  if (!char) return notFound(c, '角色不存在')
+
+  const stylingId = body?.styling_id != null && Number(body.styling_id) > 0 ? Number(body.styling_id) : null
+  let imgPath = char.imageUrl || char.localPath || ''
+  if (stylingId) {
+    const [card] = await db.select().from(schema.characterStylings)
+      .where(and(eq(schema.characterStylings.id, stylingId), eq(schema.characterStylings.characterId, charId), isNull(schema.characterStylings.deletedAt)))
+    if (!card) return notFound(c, '造型卡不存在')
+    imgPath = card.imageUrl || card.localPath || ''
+  }
+  const existing = getArkAssetByLocalImage(imgPath)
+  if (!existing) return badRequest(c, '当前角色/造型尚未上传至火山方舟')
+  try {
+    const synced = await syncArkAssetStatus(existing.ark_asset_id)
+    return success(c, { ark_asset: synced })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '同步字节素材状态失败')
+  }
+})
+
+// DELETE /characters/:id/ark-asset — 删除字节云端资产以释放额度（保留本地角色定妆照）
+app.delete('/:id/ark-asset', async (c) => {
+  const charId = Number(c.req.param('id'))
+  const stylingIdRaw = c.req.query('styling_id')
+  const stylingId = stylingIdRaw ? Number(stylingIdRaw) : null
+  const [char] = await db.select().from(schema.characters)
+    .where(and(eq(schema.characters.id, charId), isNull(schema.characters.deletedAt)))
+  if (!char) return notFound(c, '角色不存在')
+
+  let imgPath = char.imageUrl || char.localPath || ''
+  if (stylingId && Number.isInteger(stylingId) && stylingId > 0) {
+    const [card] = await db.select().from(schema.characterStylings)
+      .where(and(eq(schema.characterStylings.id, stylingId), eq(schema.characterStylings.characterId, charId), isNull(schema.characterStylings.deletedAt)))
+    if (!card) return notFound(c, '造型卡不存在')
+    imgPath = card.imageUrl || card.localPath || ''
+  }
+  const existing = getArkAssetByLocalImage(imgPath)
+  if (!existing) return success(c, { deleted: true, ark_asset: null })
+  try {
+    const res = await deleteArkAssetAndFreeQuota(existing.ark_asset_id)
+    return success(c, { ...res, ark_asset: null })
+  } catch (err: any) {
+    return badRequest(c, err?.message || '删除字节云端资产失败')
   }
 })
 

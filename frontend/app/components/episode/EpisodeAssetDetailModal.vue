@@ -127,6 +127,51 @@
               :character="assetDetail.item"
               @updated="(id, voice) => $emit('voiceUpdated', id, voice)"
             />
+
+            <!-- 火山方舟私域素材库（Seedance asset:// 一键直传 / 同步 / 删云释额） -->
+            <div v-if="assetDetail.type === 'character' && currentPreviewSrc" class="char-ark-box">
+              <div class="char-ark-head">
+                <span class="char-ark-label">
+                  <Cloud :size="12" />
+                  字节私域素材
+                </span>
+                <span
+                  v-if="currentArkAsset"
+                  class="char-ark-pill"
+                  :class="`is-${String(currentArkAsset.status || '').toLowerCase()}`"
+                  :title="currentArkAsset.asset_uri || currentArkAsset.error_message || currentArkAsset.ark_asset_id"
+                >
+                  {{ currentArkAsset.status === 'Active' ? 'Active · 可用' : currentArkAsset.status === 'Processing' ? '审核中…' : currentArkAsset.status === 'Failed' ? '审核失败' : currentArkAsset.status }}
+                </span>
+                <span v-else class="char-ark-pill is-none">未上传</span>
+              </div>
+              <div v-if="currentArkAsset?.status === 'Failed' && currentArkAsset.error_message" class="char-ark-err">
+                {{ currentArkAsset.error_code ? `[${currentArkAsset.error_code}] ` : '' }}{{ currentArkAsset.error_message }}
+              </div>
+              <div class="char-ark-actions">
+                <template v-if="!currentArkAsset">
+                  <button type="button" class="btn btn-sm" :disabled="arkBusy" @click="handleCharArkUpload(false)">
+                    <Loader2 v-if="arkBusy" :size="11" class="animate-spin" />
+                    <UploadCloud v-else :size="11" />
+                    上传字节
+                  </button>
+                </template>
+                <template v-else>
+                  <button type="button" class="btn btn-sm btn-ghost" :disabled="arkBusy" @click="handleCharArkSync">
+                    <RefreshCw :size="11" :class="{ 'animate-spin': arkBusy }" />
+                    同步
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost" :disabled="arkBusy" @click="handleCharArkUpload(true)">
+                    <UploadCloud :size="11" />
+                    重传
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost char-ark-del" :disabled="arkBusy" @click="handleCharArkDelete">
+                    <Trash2 :size="11" />
+                    删云释额
+                  </button>
+                </template>
+              </div>
+            </div>
           </aside>
 
           <section class="asset-detail-editor-panel">
@@ -287,9 +332,11 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Loader2, Plus, Trash2 } from 'lucide-vue-next'
+import { Cloud, Loader2, Plus, RefreshCw, Trash2, UploadCloud } from 'lucide-vue-next'
+import { toast } from 'vue-sonner'
 import { useI18n } from 'vue-i18n'
 import CharacterVoice from '~/components/CharacterVoice.vue'
+import { characterAPI } from '~/composables/useApi'
 import { thumbFallback, thumbOf } from '~/composables/useMedia'
 import { LAYER_PRIORITY, useDismissibleLayer } from '~/composables/useLayerStack'
 
@@ -331,6 +378,81 @@ const { t } = useI18n()
 
 const addingNewCard = ref(false)
 const newCardName = ref('')
+const arkBusy = ref(false)
+
+const currentArkAsset = computed<any>(() => {
+  if (props.assetDetail.type !== 'character' || !props.assetDetail.item) return null
+  if (activeStylingCard.value) return activeStylingCard.value.ark_asset || null
+  return props.assetDetail.item.ark_asset || null
+})
+
+function applyCharArkAsset(ark: any) {
+  if (props.assetDetail.type !== 'character' || !props.assetDetail.item) return
+  if (activeStylingCard.value) {
+    activeStylingCard.value.ark_asset = ark
+  } else {
+    props.assetDetail.item.ark_asset = ark
+  }
+}
+
+async function handleCharArkUpload(replaceExisting: boolean) {
+  const charId = Number(props.assetDetail.item?.id)
+  if (!charId) return
+  if (replaceExisting && currentArkAsset.value) {
+    if (!window.confirm(`确定先删除旧字节资产 ${currentArkAsset.value.ark_asset_id} 释放额度，再重新上传当前角色图吗？`)) return
+  }
+  arkBusy.value = true
+  try {
+    const res = await characterAPI.arkUpload(charId, {
+      styling_id: activeStylingCard.value?.id ?? null,
+      replace_existing: replaceExisting,
+    })
+    applyCharArkAsset(res?.ark_asset || null)
+    toast.success('已上传至火山方舟，等待状态变为 Active 后 Seedance 将自动使用 asset:// 引用')
+    // 4 秒后自动同步一次状态，方便快速看到变为 Active
+    setTimeout(() => { void handleCharArkSync(true) }, 4000)
+  } catch (err: any) {
+    toast.error(err?.message || '上传至火山方舟失败')
+  } finally {
+    arkBusy.value = false
+  }
+}
+
+async function handleCharArkSync(silent = false) {
+  const charId = Number(props.assetDetail.item?.id)
+  if (!charId) return
+  if (!silent) arkBusy.value = true
+  try {
+    const res = await characterAPI.arkSync(charId, {
+      styling_id: activeStylingCard.value?.id ?? null,
+    })
+    applyCharArkAsset(res?.ark_asset || null)
+    if (!silent) {
+      const st = res?.ark_asset?.status
+      toast.success(st === 'Active' ? '字节素材已就绪（Active）' : `当前状态：${st || '未知'}`)
+    }
+  } catch (err: any) {
+    if (!silent) toast.error(err?.message || '同步字节状态失败')
+  } finally {
+    if (!silent) arkBusy.value = false
+  }
+}
+
+async function handleCharArkDelete() {
+  const charId = Number(props.assetDetail.item?.id)
+  if (!charId || !currentArkAsset.value) return
+  if (!window.confirm(`确定删除火山方舟云端资产 ${currentArkAsset.value.ark_asset_id} 以释放额度吗？（保留本地角色图）`)) return
+  arkBusy.value = true
+  try {
+    await characterAPI.arkDelete(charId, activeStylingCard.value?.id ?? null)
+    applyCharArkAsset(null)
+    toast.success('已删除字节云端资产并释放额度')
+  } catch (err: any) {
+    toast.error(err?.message || '删除字节云端资产失败')
+  } finally {
+    arkBusy.value = false
+  }
+}
 
 useDismissibleLayer({
   open: () => Boolean(props.assetDetail?.open && props.assetDetail?.item),
@@ -425,3 +547,52 @@ const generateImageButtonLabel = computed(() => {
   return hasImg ? t('episode.asset.regenProp') : (props.isImagePending ? t('episode.asset.generating') : t('episode.asset.genProp'))
 })
 </script>
+
+<style scoped>
+.char-ark-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.char-ark-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.char-ark-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.char-ark-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.char-ark-pill.is-active { background: rgba(16, 185, 129, 0.14); color: #059669; }
+.char-ark-pill.is-processing { background: rgba(245, 158, 11, 0.16); color: #d97706; }
+.char-ark-pill.is-failed { background: rgba(239, 68, 68, 0.14); color: #dc2626; }
+.char-ark-pill.is-none { background: var(--bg-2); color: var(--text-3); }
+.char-ark-err {
+  font-size: 11px;
+  color: #dc2626;
+  line-height: 1.35;
+  user-select: text;
+}
+.char-ark-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.char-ark-del { color: #dc2626; }
+</style>

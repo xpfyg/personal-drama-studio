@@ -1769,6 +1769,68 @@ test('Prompt compiler preserves diegetic holographic/virtual UI screens and tran
   assert.match(denseRes.prompt, /【多人防串脸锁】/)
   assert.doesNotMatch(denseRes.prompt, /替换 视频1 中「[^」]*欧美|冰蓝眼眸/, 'source locator must not carry target Western traits')
   assert.doesNotMatch(denseRes.prompt, /内搭脏污浅灰色翻领衬衫，深色多口袋工装裤/, 'locked look sheet should not repeat verbose outfit wall')
+
+  // 4) Seedance 2.6 视频编辑普通对白段（无虚拟界面/标牌）必须：
+  //    - 严禁无中生有注入「全息面板 / 画面中文转英文」（防止凭空画全息屏与双语字幕）；
+  //    - 显式点名删除底部中文字幕与角标水印；
+  //    - 显式声明忽略 @视频1 原画面嘴部动作、按英文音轨重新驱动唇形，且严禁将台词渲染为字幕
+  const seedanceNormalEdit = buildRemakeVideoEditPrompt({
+    model: 'seedance-2-6-flash-261215',
+    referenceMode: 'edit',
+    aspectRatio: '16:9',
+    targetLanguage: 'English',
+    targetLocale: '欧美写实电影质感短剧',
+    sceneStyle: '',
+    episodeGenreAndTone: '废土生存交易题材',
+    segmentIndex: 1,
+    startSec: 0,
+    endSec: 10.6,
+    durationSec: 10.6,
+    audioMode: 'native_spoken',
+    sourceSilentClipPath: 'static/remake/13/ep_37/segments/seg01_dubbed.mp4',
+    editAudioSource: 'dubbed',
+    characters: [
+      {
+        characterId: 8,
+        charKey: 'char_xiao_su',
+        name: 'Silas',
+        lookId: 'look_xiao_su_dorm',
+        lookAsset: {
+          lookId: 'look_xiao_su_dorm',
+          label: '游民区日常工装造型',
+          sceneTags: ['dorm'],
+          outfitDesc: '棕色旧皮夹克',
+          imagePath: 'static/remake/13/looks/char_8.jpeg',
+          createdInEpisodeNo: 1,
+          updatedAt: '2026-12-29T00:00:00Z',
+        },
+        imagePath: 'static/remake/13/looks/char_8.jpeg',
+        voiceSamplePath: null,
+        originalLocator: '穿棕色皮夹克躺铁架床的年轻男性',
+      },
+    ],
+    scenes: [{ sceneId: 8, sceneKey: 'dorm', name: '游民区破旧单人宿舍', lightingMood: '昏暗', masterImagePath: 'static/dorm.jpeg' }],
+    props: [],
+    dialogueLines: [
+      { id: 1, startSec: 4.2, endSec: 5.5, speaker: 'Silas', mode: 'spoken', visibility: 'onscreen', visibleSpeakerCharId: 8, sourceText: '大部分时间都在睡觉', targetText: 'I slept most of the time.', isochronicText: 'I slept most of the time.', emotion: '疲惫' },
+    ],
+    directorPlan: {
+      isUnmannedShot: false,
+      shotBeats: ['[0-4s] 近景：Silas 躺在铁架床上醒来', '[4-7s] 近景：Silas 疲惫开口说话'],
+      sfxBeats: ['低沉环境轰鸣'],
+      nonSpeechMouthEvents: [{ t: '3.2s', character: 'Silas', action: '轻抿嘴唇' }],
+      visualToneShifts: '',
+      audioAtmosphere: '低沉底噪',
+      keyPropsSummary: '',
+      chineseTextToErase: '底部中文字幕',
+      actionSummary: 'Silas 醒来后疲惫开口',
+    },
+  })
+
+  assert.doesNotMatch(seedanceNormalEdit.prompt, /全息面板|画面中文转英文/, 'normal dialogue segment must NOT inject hologram/in-world UI instructions')
+  assert.match(seedanceNormalEdit.prompt, /【删除字幕与水印】/)
+  assert.match(seedanceNormalEdit.prompt, /忽略 @视频1 原画面中人物原有的嘴部开合动作/)
+  assert.match(seedanceNormalEdit.prompt, /严禁将下方台词渲染成画面字幕/)
 })
 
 test('Remake watcher timeout does not penalize local queue wait time and starts active clock only after leaving queued stage', async () => {
